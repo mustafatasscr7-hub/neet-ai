@@ -8878,6 +8878,38 @@ async def merge_guest_usage(req: MergeGuestUsageRequest, request: Request, verif
         print(f"MERGE GUEST USAGE ERROR (user_id={req.user_id}): {e}", flush=True)
         return {"merged": 0, "error": "Something went wrong. Please try again."}
 
+# Cross-device chat sync, polled by chat.html -- tells a tab whether anything about its owner's
+# chats changed on another device (new chat, rename, new message, delete) without shipping any
+# chat content. Deliberately outside log_token_usage/enforce_daily_budget entirely (it never calls
+# either), and on its own rate_limit bucket well above any real polling cadence, so polling itself
+# can never cost quota or trip a 429. The one query below (indexed on user_id) returns every chat's
+# id/updated_at for the caller; the response and ETag are derived from that in Python rather than
+# with a second round trip.
+@app.get("/chats/sync")
+async def chats_sync(chat_id: Optional[str] = Query(None), if_none_match: Optional[str] = Header(None),
+                      _: None = Depends(rate_limit(120, 60, by="account")),
+                      verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    resp = await async_client.get(
+        f"{SUPABASE_URL}/rest/v1/chats", headers=ADMIN_HEADERS,
+        params={"user_id": f"eq.{verified_user_id}", "select": "id,updated_at", "order": "updated_at.desc"},
+    )
+    rows = resp.json() if resp.status_code == 200 else []
+    chat_count = len(rows)
+    latest_updated_at = rows[0]["updated_at"] if rows else None
+    chat = None
+    if chat_id:
+        match = next((r for r in rows if r["id"] == chat_id), None)
+        chat = {"id": chat_id, "updated_at": match["updated_at"]} if match else None
+
+    etag_source = f"{latest_updated_at}|{chat_count}|{chat['updated_at'] if chat else ''}"
+    etag = '"' + hashlib.sha256(etag_source.encode()).hexdigest()[:16] + '"'
+    if if_none_match and if_none_match.strip() == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+    body = json.dumps({"latest_updated_at": latest_updated_at, "chat_count": chat_count, "chat": chat})
+    return Response(content=body, media_type="application/json", headers={"ETag": etag})
+
 USAGE_PROVIDER_BREAKDOWN_DAYS = 30  # no real billing-cycle concept exists yet (flat subscription,
                                      # Razorpay not live) -- a rolling 30-day window is used as the
                                      # closest honest stand-in for "current billing period" and is

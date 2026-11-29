@@ -7908,6 +7908,7 @@ function plainTextFromMarkdown(text) {
       if (wasOpenChat) {
         currentConversation = [];
         currentId = null;
+        lastSeenOpenChatUpdatedAt = null;
         showWelcome();
       }
     }
@@ -8568,6 +8569,7 @@ function plainTextFromMarkdown(text) {
       oldestRenderedIndex = startIndex;
       currentConversation = messages;
       currentId = chat.supabaseId || chat.id;
+      lastSeenOpenChatUpdatedAt = chat.updated_at || null;
       updateHeaderTitle(chat.title);
       scrollBottom();
       focusMessageInput({ skipOnMobile: true });
@@ -8583,6 +8585,7 @@ function plainTextFromMarkdown(text) {
       oldestRenderedIndex = startIndex;
       currentConversation = messages;
       currentId = id;
+      lastSeenOpenChatUpdatedAt = conv.updatedAt || null;
       updateHeaderTitle(conv.title);
       inputArea.style.display = 'block';
       scrollBottom();
@@ -8629,6 +8632,7 @@ function plainTextFromMarkdown(text) {
     document.getElementById('newChatBtn').addEventListener('click', function() {
       currentConversation = [];
       currentId = null;
+      lastSeenOpenChatUpdatedAt = null;
       document.querySelectorAll('.history-item').forEach(i => i.classList.remove('active'));
       showWelcome();
     });
@@ -9385,6 +9389,7 @@ function plainTextFromMarkdown(text) {
             addMessageRow('ai', 'Something went wrong. Please try again.', undefined, aiIndex);
           }
           isStreaming = false;
+          tryApplyPendingOpenChatAction();
           streamController = null;
           document.getElementById('sendIcon').style.display = 'block';
           document.getElementById('stopIcon').style.display = 'none';
@@ -10094,6 +10099,7 @@ function plainTextFromMarkdown(text) {
       }
 
       isStreaming = false;
+      tryApplyPendingOpenChatAction();
       streamController = null;
       document.getElementById('sendIcon').style.display = 'block';
       document.getElementById('stopIcon').style.display = 'none';
@@ -10165,6 +10171,213 @@ function plainTextFromMarkdown(text) {
       deviceHeartbeatInterval = setInterval(() => sendDeviceHeartbeat(userId, false), DEVICE_HEARTBEAT_INTERVAL_MS);
     }
 
+    // ---------- Cross-device chat sync (GET /chats/sync, polling) ----------
+    // Tells this tab whether anything about its owner's chats changed on another device --
+    // never ships chat content itself, just a count + timestamps. Logged-in only (see where
+    // this is started/stopped below); guests never poll at all.
+    const CHAT_SYNC_ACTIVE_INTERVAL_MS = 25000;
+    const CHAT_SYNC_IDLE_INTERVAL_MS = 60000;
+    const CHAT_SYNC_IDLE_AFTER_MS = 5 * 60 * 1000;
+    const CHAT_SYNC_JITTER_MS = 4000;
+    const CHAT_SYNC_MAX_BACKOFF_MS = 10 * 60 * 1000;
+
+    let chatSyncUserId = null;
+    let chatSyncTimer = null;
+    let chatSyncInFlight = false;
+    let chatSyncEtag = null;
+    let chatSyncBackoffMs = 0;
+    let chatSyncLastActivity = Date.now();
+    // The open chat's own updated_at as of the last time we either opened it or polled it --
+    // null whenever nothing is open, or right after opening (a mismatch against this is only
+    // ever acted on once a real baseline is known, so a fresh open never false-triggers).
+    let lastSeenOpenChatUpdatedAt = null;
+    // Set when the open chat changed or was deleted elsewhere but it wasn't safe to act on it
+    // yet (mid-stream / unsent draft); re-checked on every poll and right as a stream ends.
+    let pendingOpenChatAction = null; // 'modified' | 'deleted' | null
+
+    ['keydown', 'pointerdown', 'wheel'].forEach(evt =>
+      document.addEventListener(evt, () => { chatSyncLastActivity = Date.now(); }, { passive: true }));
+
+    function hasUnsentDraft() {
+      return !!(input && input.value.trim());
+    }
+
+    function canApplyOpenChatChangeNow() {
+      return !isStreaming && !hasUnsentDraft();
+    }
+
+    // async so doChatSync can await it -- that keeps chatSyncInFlight true, and the next poll
+    // unscheduled, until whichever apply it kicks off has actually finished. The other call
+    // sites (right as a stream ends) call this without awaiting, which is fine: those are
+    // fire-and-forget UI cleanup spots with nothing after them that depends on completion.
+    async function tryApplyPendingOpenChatAction() {
+      if (!pendingOpenChatAction || !canApplyOpenChatChangeNow()) return;
+      const action = pendingOpenChatAction;
+      pendingOpenChatAction = null;
+      if (action === 'deleted') applyOpenChatDeletedElsewhere();
+      else await applyRemoteMessagesUpdate();
+    }
+
+    // Only appends messages that arrived after what's already rendered -- never clears or
+    // rebuilds chatWindow, so scroll position and any in-progress reading are untouched. If our
+    // OWN last save is what bumped updated_at, freshMessages is no longer than what's already
+    // rendered and this is a harmless no-op (just re-confirms the baseline).
+    async function applyRemoteMessagesUpdate() {
+      if (!currentId) return;
+      try {
+        const { data: { session } } = await client.auth.getSession();
+        if (!session) return;
+        const { data: row, error } = await client.from('chats').select('messages, title, updated_at')
+          .eq('id', currentId).eq('user_id', session.user.id).single();
+        if (error || !row) return;
+        const freshMessages = row.messages || [];
+        if (freshMessages.length > currentConversation.length) {
+          renderMessageRange(freshMessages, currentConversation.length, freshMessages.length, null);
+          if (!userScrolled) scrollBottom();
+        }
+        currentConversation = freshMessages;
+        const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
+        if (conv) {
+          conv.messages = freshMessages;
+          if (row.title && row.title !== conv.title) {
+            conv.title = row.title;
+            const span = document.querySelector('#conv-' + currentId + ' .item-title');
+            if (span) span.textContent = displayableTitle(row.title);
+            updateHeaderTitle(row.title);
+          }
+        }
+        lastSeenOpenChatUpdatedAt = row.updated_at;
+      } catch (e) { /* next poll retries */ }
+    }
+
+    function applyOpenChatDeletedElsewhere() {
+      document.getElementById('conv-' + currentId)?.remove();
+      document.getElementById('menu-' + currentId)?.remove();
+      conversations = conversations.filter(c => c.id !== currentId && c.supabaseId !== currentId);
+      refreshPinnedSectionVisibility();
+      currentConversation = [];
+      currentId = null;
+      lastSeenOpenChatUpdatedAt = null;
+      showWelcome();
+      alert('This chat was deleted on another device.');
+    }
+
+    // Reconciles the sidebar with the server's chat list: new chats, renames and deletes. Only
+    // called after a changed sync token (never on a 304), and skipped on error -- the next
+    // changed token will reconcile whatever was missed. The currently open chat's own deletion
+    // is deliberately left to pendingOpenChatAction instead (gated on stream/draft), not removed
+    // from the sidebar here out from under an active view.
+    async function refreshChatListDiff() {
+      const { data: { session } } = await client.auth.getSession();
+      if (!session) return;
+      const { data: rows, error } = await client.from('chats').select('id,title,is_pinned,sort_order')
+        .eq('user_id', session.user.id).order('sort_order', { ascending: true });
+      if (error || !rows) return;
+
+      const seen = new Set(rows.map(r => r.id));
+      for (const conv of conversations.slice()) {
+        const sid = conv.supabaseId || conv.id;
+        if (seen.has(sid)) continue;
+        if (currentId === conv.id || currentId === conv.supabaseId) continue; // deferred
+        document.getElementById('conv-' + conv.id)?.remove();
+        document.getElementById('menu-' + conv.id)?.remove();
+        conversations = conversations.filter(c => c !== conv);
+      }
+
+      for (const row of rows) {
+        const conv = conversations.find(c => c.id === row.id || c.supabaseId === row.id);
+        if (conv && conv.title !== row.title) {
+          conv.title = row.title;
+          const span = document.querySelector('#conv-' + conv.id + ' .item-title');
+          if (span) span.textContent = displayableTitle(row.title);
+          if (currentId === row.id) updateHeaderTitle(row.title);
+        }
+      }
+
+      const newIds = rows.filter(r => !conversations.some(c => c.id === r.id || c.supabaseId === r.id)).map(r => r.id);
+      if (newIds.length) {
+        const { data: fullRows } = await client.from('chats').select('*').in('id', newIds).eq('user_id', session.user.id);
+        (fullRows || []).forEach(chat => {
+          const item = createHistoryItem(chat.id, chat.title, () => loadConversationFromSupabase(chat), chat.is_pinned);
+          document.getElementById(chat.is_pinned ? 'pinnedList' : 'historyList').appendChild(item);
+          conversations.push({ id: chat.id, title: chat.title, messages: chat.messages, supabaseId: chat.id, sortOrder: chat.sort_order, isPinned: !!chat.is_pinned, updatedAt: chat.updated_at });
+        });
+      }
+      refreshPinnedSectionVisibility();
+    }
+
+    async function doChatSync() {
+      await tryApplyPendingOpenChatAction();
+      if (!chatSyncUserId || document.hidden || chatSyncInFlight) { scheduleNextChatSync(); return; }
+      chatSyncInFlight = true;
+      try {
+        const { data: { session } } = await client.auth.getSession();
+        if (!session) { stopChatSync(); return; }
+        const qs = currentId ? ('?chat_id=' + encodeURIComponent(currentId)) : '';
+        const headers = { 'Authorization': `Bearer ${session.access_token}` };
+        if (chatSyncEtag) headers['If-None-Match'] = chatSyncEtag;
+        const res = await fetch(`${API_BASE}/chats/sync${qs}`, { headers });
+        if (res.status === 304) {
+          chatSyncBackoffMs = 0;
+        } else if (res.ok) {
+          chatSyncBackoffMs = 0;
+          chatSyncEtag = res.headers.get('ETag') || chatSyncEtag;
+          const data = await res.json();
+          await refreshChatListDiff();
+          if (currentId) {
+            if (data.chat === null) {
+              pendingOpenChatAction = 'deleted';
+            } else if (lastSeenOpenChatUpdatedAt && data.chat.updated_at !== lastSeenOpenChatUpdatedAt) {
+              pendingOpenChatAction = pendingOpenChatAction || 'modified';
+            }
+            if (data.chat) lastSeenOpenChatUpdatedAt = data.chat.updated_at;
+            await tryApplyPendingOpenChatAction();
+          }
+        } else {
+          throw new Error('chats/sync ' + res.status);
+        }
+      } catch (e) {
+        chatSyncBackoffMs = chatSyncBackoffMs ? Math.min(chatSyncBackoffMs * 2, CHAT_SYNC_MAX_BACKOFF_MS) : CHAT_SYNC_ACTIVE_INTERVAL_MS;
+      } finally {
+        chatSyncInFlight = false;
+        scheduleNextChatSync();
+      }
+    }
+
+    function scheduleNextChatSync() {
+      clearTimeout(chatSyncTimer);
+      chatSyncTimer = null;
+      if (!chatSyncUserId || document.hidden) return;
+      const idle = Date.now() - chatSyncLastActivity > CHAT_SYNC_IDLE_AFTER_MS;
+      const base = Math.max(idle ? CHAT_SYNC_IDLE_INTERVAL_MS : CHAT_SYNC_ACTIVE_INTERVAL_MS, chatSyncBackoffMs);
+      chatSyncTimer = setTimeout(doChatSync, base + Math.random() * CHAT_SYNC_JITTER_MS);
+    }
+
+    function startChatSync(userId) {
+      chatSyncUserId = userId;
+      chatSyncLastActivity = Date.now();
+      chatSyncBackoffMs = 0;
+      if (!document.hidden) doChatSync();
+    }
+
+    function stopChatSync() {
+      chatSyncUserId = null;
+      clearTimeout(chatSyncTimer);
+      chatSyncTimer = null;
+      chatSyncInFlight = false;
+      chatSyncEtag = null;
+      pendingOpenChatAction = null;
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!chatSyncUserId) return;
+      if (document.hidden) { clearTimeout(chatSyncTimer); chatSyncTimer = null; }
+      else doChatSync();
+    });
+    window.addEventListener('focus', () => {
+      if (chatSyncUserId && !document.hidden) doChatSync();
+    });
+
     function dismissDeviceWarningBanner() {
       deviceWarningDismissed = true;
       hideDeviceWarningBanner();
@@ -10217,6 +10430,7 @@ function plainTextFromMarkdown(text) {
       if (document.getElementById('deviceKickedModal')) return; // already showing, don't stack
       if (deviceHeartbeatInterval) { clearInterval(deviceHeartbeatInterval); deviceHeartbeatInterval = null; }
       if (deviceWarningCountdownInterval) { clearInterval(deviceWarningCountdownInterval); deviceWarningCountdownInterval = null; }
+      stopChatSync();
       hideDeviceWarningBanner();
 
       const modal = document.createElement('div');
@@ -11884,6 +12098,7 @@ function plainTextFromMarkdown(text) {
       if (session) {
         const user = session.user;
         initDeviceSessionTracking(user.id);
+        startChatSync(user.id);
         syncSettingsFromServer(session);
         const name = user.user_metadata.full_name || user.email || user.phone || 'Student';
         const initial = name[0].toUpperCase();
@@ -11920,7 +12135,7 @@ function plainTextFromMarkdown(text) {
           chats.forEach(chat => {
             const item = createHistoryItem(chat.id, chat.title, () => loadConversationFromSupabase(chat), chat.is_pinned);
             document.getElementById(chat.is_pinned ? 'pinnedList' : 'historyList').appendChild(item);
-            conversations.push({ id: chat.id, title: chat.title, messages: chat.messages, supabaseId: chat.id, sortOrder: chat.sort_order, isPinned: !!chat.is_pinned });
+            conversations.push({ id: chat.id, title: chat.title, messages: chat.messages, supabaseId: chat.id, sortOrder: chat.sort_order, isPinned: !!chat.is_pinned, updatedAt: chat.updated_at });
           });
           refreshPinnedSectionVisibility();
           makeHistoryListSortable(document.getElementById('pinnedList'), document.getElementById('historyList'));
@@ -12055,6 +12270,7 @@ function plainTextFromMarkdown(text) {
       if (isStreaming) {
         if (streamController) { streamController.abort(); streamController = null; }
         isStreaming = false;
+        tryApplyPendingOpenChatAction();
         document.getElementById('sendIcon').style.display = 'block';
         document.getElementById('stopIcon').style.display = 'none';
         document.querySelectorAll('.typing-row').forEach(r => { clearInterval(r._thinkingInterval); r.remove(); });
@@ -12925,6 +13141,7 @@ function openSettings() {
         }
       });
       if (!deleted) return;
+      stopChatSync();
       // The auth user no longer exists, so only clear the local session (a server-side sign-out
       // would just fail).
       try { await client.auth.signOut({ scope: 'local' }); } catch (e) { /* session already invalid */ }
@@ -12957,6 +13174,7 @@ function openSettings() {
     });
 
     document.getElementById('logoutBtn').addEventListener('click', async () => {
+      stopChatSync();
       await client.auth.signOut();
       window.location.href = './login.html';
     });
