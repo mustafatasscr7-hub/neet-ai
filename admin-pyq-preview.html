@@ -446,6 +446,21 @@
     .star-rating-input .star-choice.star-filled { color: #f5c518; }
     .star-rating-input .star-choice:hover { color: #f5c518; }
     .diagram-stars-view { font-size: 12px; letter-spacing: 1px; color: #f5c518; margin-top: 4px; }
+
+    /* Mocks panel click-through (subject segment / No answer / Not approved numbers) -- plain
+       text links in the Mocks table, same blue-text-no-box treatment as
+       .dup-select-all-but-one-btn, not a bordered pill (the table is dense enough already). */
+    .mock-link { color: #4f8ef7; cursor: pointer; background: none; border: none; padding: 0; font: inherit; text-decoration: none; }
+    .mock-link:hover { text-decoration: underline; }
+
+    /* Scope bar shown above the results list once a mock is selected (filterMock) -- reuses
+       .status-pill-row/.status-pill for the scoped status buttons so they look identical to the
+       global ones, just fed scoped counts instead. */
+    .mock-scope-bar { display: none; flex-direction: column; gap: 8px; background: #111; border: 1px solid #1e1e1e; border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; }
+    .mock-scope-header { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #ececec; font-weight: 600; flex-wrap: wrap; }
+    .mock-scope-header button { background: none; border: none; color: #4f8ef7; font-size: 12px; cursor: pointer; padding: 0; font-family: 'Inter', sans-serif; }
+    .mock-scope-header button:hover { text-decoration: underline; }
+    .mock-scope-gaps { font-size: 11px; color: #888; }
   </style>
 </head>
 <body>
@@ -660,6 +675,14 @@
     </div>
 
     <div class="pdf-filename-chip" id="pdfFilenameChip"></div>
+    <div class="mock-scope-bar" id="mockScopeBar">
+      <div class="mock-scope-header">
+        <span id="mockScopeHeaderText"></span>
+        <button type="button" onclick="clearMockScope()">Clear</button>
+      </div>
+      <div class="status-pill-row" id="mockScopeStatusRow"></div>
+      <div class="mock-scope-gaps" id="mockScopeGapsNote"></div>
+    </div>
     <div id="resultsArea"><div class="loading-text">Loading...</div></div>
 
     <div class="pagination" id="paginationBar">
@@ -1390,6 +1413,7 @@
         renderPagination();
         updateResultCountText();
         updateApproveCleanBtn();
+        syncMockScope(false);
       } catch (e) {
         area.innerHTML = '<div class="empty-text">Could not reach server.</div>';
       }
@@ -1764,6 +1788,8 @@
       // Always (not just in Contractor Queue mode) -- the Approved/Deleted tiles in the
       // consolidated status row are fed by this cache regardless of which mode is active.
       loadContractorCounts();
+      syncMockScope(true);
+      loadMocks();
     }
 
     async function reviewApprove(id, btnEl) {
@@ -2204,17 +2230,31 @@
       return reasons.join(' · ');
     }
 
+    // Clickable subject segment / No answer / Not approved cell -- mock_name goes into a
+    // data-* attribute rather than inlined into the onclick string (same reasoning as
+    // openMockAddAbove/Below just below: a mock_name with a quote or apostrophe in it can't
+    // break the handler that way).
+    function mockLinkHtml(mockName, subject, status, label) {
+      return `<span class="mock-link" data-mock-name="${escapeHtml(mockName)}" data-subject="${escapeHtml(subject || '')}" data-status="${escapeHtml(status || '')}" onclick="goToMockScopeFromEl(this)">${escapeHtml(label)}</span>`;
+    }
+
     function mockRowHtml(m) {
       const targets = m.subject_targets || {};
-      const subjParts = Object.keys(targets).map(s => `${s.slice(0, 3)} ${(m.subjects && m.subjects[s]) || 0}/${targets[s]}`).join(' · ');
+      // Clears the status filter (shows every non-rejected row for that subject) -- "No answer"
+      // and "Not approved" below instead jump to the one status filter that's the closest match
+      // for what the number actually counts (missing_answer is approved-only in _mock_exam_stats;
+      // not_approved has no single matching status, pending is the largest/most actionable share).
+      const subjParts = Object.keys(targets).map(s => mockLinkHtml(m.mock_name, s, '', `${s.slice(0, 3)} ${(m.subjects && m.subjects[s]) || 0}/${targets[s]}`)).join(' · ');
       const reasons = mockReasonsText(m);
+      const noAnswerCell = m.missing_answer > 0 ? mockLinkHtml(m.mock_name, '', 'approved', String(m.missing_answer)) : m.missing_answer;
+      const notApprovedCell = m.not_approved > 0 ? mockLinkHtml(m.mock_name, '', 'pending', String(m.not_approved)) : m.not_approved;
       return `<tr data-mock-name="${escapeHtml(m.mock_name)}">
         <td><input type="text" class="mock-title-input" value="${escapeHtml(m.title || m.mock_name)}"/>
           <div style="font-size:10px;color:#555;margin-top:2px;">${escapeHtml(m.mock_name)}</div></td>
-        <td>${escapeHtml(subjParts)}</td>
+        <td>${subjParts}</td>
         <td>${m.approved}</td>
-        <td>${m.missing_answer}</td>
-        <td>${m.not_approved}</td>
+        <td>${noAnswerCell}</td>
+        <td>${notApprovedCell}</td>
         <td>
           <span class="${m.ready ? 'mock-ready-badge' : 'mock-notready-badge'}">${m.ready ? 'Ready' : 'Not ready'}</span>
           ${m.published ? '<span class="mock-published-badge" style="margin-left:6px;">Published</span>' : ''}
@@ -2239,16 +2279,20 @@
     // itself carries mock_name/position as data attributes (not inlined into the onclick string)
     // so a mock_name with a quote or apostrophe in it can't break the handler, same reasoning as
     // publishMock/unpublishMock's own tr.dataset.mockName just below.
+    // onSaved forces the scoped counts/gaps refresh (syncMockScope(true), loadMocks()) rather
+    // than relying on loadResults()'s own syncMockScope(false) -- the mock/subject scope itself
+    // doesn't change when a question is added to it, so that cheaper path would otherwise skip
+    // the refetch and leave the new question's status out of every scoped count.
     function openMockAddAbove(btn) {
       MockQuestionAdd.open({
         mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'above',
-        addEndpoint: '/admin/mock-question-add', onSaved: () => loadResults()
+        addEndpoint: '/admin/mock-question-add', onSaved: () => { loadResults(); syncMockScope(true); loadMocks(); }
       });
     }
     function openMockAddBelow(btn) {
       MockQuestionAdd.open({
         mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'below',
-        addEndpoint: '/admin/mock-question-add', onSaved: () => loadResults()
+        addEndpoint: '/admin/mock-question-add', onSaved: () => { loadResults(); syncMockScope(true); loadMocks(); }
       });
     }
 
@@ -2280,6 +2324,9 @@
         }
         renderMocksBody();
         populateMockFilter();
+        // Keeps the scope bar's "Missing positions" note (gaps come from mocksData) current
+        // whenever this refetches after an approve/reject/add/delete elsewhere on the page.
+        renderMockScopeBar();
       } catch (e) {
         body.textContent = 'Could not reach server.';
         if (headerSummary) headerSummary.textContent = 'unavailable';
@@ -2289,6 +2336,148 @@
     function toggleMocksPanelOpen() {
       mocksPanelOpen = !mocksPanelOpen;
       document.getElementById('mocksPanel').classList.toggle('open', mocksPanelOpen);
+    }
+
+    // ---------------- Mocks panel click-through -- jump the main review queue to one mock
+    // (+ optional subject/status), scoped status buttons, "Missing positions" note ----------------
+    // Physics 1-45, Chemistry 46-90, Biology 91-180 -- mirrors _mock_subject_for_position in
+    // server.py and subjectForPosition in mock-question-add.js (same fixed layout, duplicated
+    // client-side the same way those two already duplicate it rather than share it over a call).
+    const MOCK_POSITION_RANGES = { Physics: [1, 45], Chemistry: [46, 90], Biology: [91, 180] };
+    const MOCK_SCOPE_STATUS_LABELS = { '': 'All', approved: 'Approved', pending: 'Pending', needs_fix: 'Needs fix', rejected: 'Rejected' };
+
+    // Four small counts (mock_name + optional subject, one per review_status) for the scoped
+    // status buttons -- no new backend endpoint, /admin/pyq-search already supports every filter
+    // needed and its Prefer:count=exact `total` is accurate regardless of page size.
+    let mockScopeCounts = null; // null while loading/unavailable, else {approved, pending, needs_fix, rejected}
+    let mockScopeCountsError = null;
+    let mockScopeCountsKey = null; // `${mockName}|${subject}` mockScopeCounts was last fetched for
+
+    // Plain flag/UI resets, not the real toggle* functions -- those are async and kick off their
+    // own data load (loadDiagramReview, loadDuplicates, ...) that would otherwise race the
+    // mock-scoped loadResults() call right after this. resetModeToggleUi() (called by the caller,
+    // goToMockScope) already restores every display:none these modes set.
+    function exitSpecialModesForMockScope() {
+      if (!(duplicatesMode || reportsMode || diagramMode || contractorMode)) return;
+      duplicatesMode = false; reportsMode = false; diagramMode = false; contractorMode = false;
+      contractorDiagramFilter = null; contractorDupData = null; contractorDupFilterOn = false;
+      contractorDupLoading = false; contractorDupError = null; pdfFilenameFilter = null;
+      renderPdfFilenameChip();
+      document.getElementById('resultNote').textContent = '';
+    }
+
+    function goToMockScopeFromEl(el) {
+      goToMockScope(el.dataset.mockName, el.dataset.subject, el.dataset.status);
+    }
+
+    function goToMockScope(mockName, subject, status) {
+      exitSpecialModesForMockScope();
+      resetModeToggleUi();
+      document.getElementById('filterReviewStatus').value = status || '';
+      document.getElementById('filterSearch').value = '';
+      document.getElementById('filterChapter').value = '';
+      document.getElementById('filterLanguage').value = '';
+      document.getElementById('filterDiagram').checked = false;
+      document.getElementById('filterMock').value = mockName || '';
+      document.getElementById('filterSubject').value = subject || '';
+      currentPage = 1;
+      loadResults();
+      const area = document.getElementById('resultsArea');
+      if (area) area.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }
+
+    function clearMockScope() {
+      document.getElementById('filterMock').value = '';
+      document.getElementById('filterSubject').value = '';
+      document.getElementById('filterReviewStatus').value = '';
+      currentPage = 1;
+      loadResults();
+    }
+
+    function setMockScopeStatus(status) {
+      document.getElementById('filterReviewStatus').value = status;
+      currentPage = 1;
+      loadResults();
+    }
+
+    async function fetchMockScopeStatusTotal(mockName, subject, status) {
+      const params = new URLSearchParams({ mock_name: mockName, review_status: status, page: '1' });
+      if (subject) params.set('subject', subject);
+      const res = await fetch(`${API_BASE}/admin/pyq-search?${params.toString()}`, { headers: authHeaders() });
+      if (res.status === 401) throw new Error('unauthorized');
+      if (!res.ok) throw new Error(await describeHttpError(res));
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      return data.total || 0;
+    }
+
+    // Re-fetches the four scoped status counts only when the mock/subject scope actually
+    // changed (or `force`, after an approve/reject/add/delete changes the underlying numbers
+    // without changing the scope itself) -- called from loadResults() on every list refresh, so
+    // paging/searching within the same scope stays a single cheap re-render.
+    async function syncMockScope(force) {
+      const mockName = document.getElementById('filterMock').value;
+      if (!mockName) {
+        mockScopeCounts = null; mockScopeCountsError = null; mockScopeCountsKey = null;
+        renderMockScopeBar();
+        return;
+      }
+      const subject = document.getElementById('filterSubject').value;
+      const key = mockName + '|' + subject;
+      if (!force && key === mockScopeCountsKey) { renderMockScopeBar(); return; }
+      mockScopeCountsKey = key;
+      mockScopeCountsError = null;
+      try {
+        const [pending, approved, needs_fix, rejected] = await Promise.all(
+          ['pending', 'approved', 'needs_fix', 'rejected'].map(s => fetchMockScopeStatusTotal(mockName, subject, s))
+        );
+        mockScopeCounts = { pending, approved, needs_fix, rejected };
+      } catch (e) {
+        if (e.message === 'unauthorized') return logout();
+        mockScopeCounts = null;
+        mockScopeCountsError = e.message || 'Could not reach server.';
+      }
+      renderMockScopeBar();
+    }
+
+    function mockScopeMissingPositions(mockName, subject) {
+      const mock = mocksData.find(m => m.mock_name === mockName);
+      if (!mock || !mock.gaps || !mock.gaps.length) return [];
+      if (!subject) return mock.gaps;
+      const range = MOCK_POSITION_RANGES[subject];
+      if (!range) return [];
+      return mock.gaps.filter(p => p >= range[0] && p <= range[1]);
+    }
+
+    function renderMockScopeBar() {
+      const bar = document.getElementById('mockScopeBar');
+      const mockName = document.getElementById('filterMock').value;
+      if (!mockName) { bar.style.display = 'none'; return; }
+      bar.style.display = 'flex';
+      const subject = document.getElementById('filterSubject').value;
+      const status = document.getElementById('filterReviewStatus').value;
+      const mock = mocksData.find(m => m.mock_name === mockName);
+      const title = mock ? (mock.title || mock.mock_name) : mockName;
+      const headerText = [title, subject || 'All Subjects', MOCK_SCOPE_STATUS_LABELS[status] || 'All',
+        `${totalRows} question${totalRows === 1 ? '' : 's'}`].join(' - ');
+      document.getElementById('mockScopeHeaderText').textContent = headerText;
+
+      const row = document.getElementById('mockScopeStatusRow');
+      if (mockScopeCountsError) {
+        row.innerHTML = `<span class="status-pill has-error">Counts unavailable: ${escapeHtml(mockScopeCountsError)}</span>`;
+      } else if (!mockScopeCounts) {
+        row.innerHTML = `<span class="status-pill">Loading counts...</span>`;
+      } else {
+        const c = mockScopeCounts;
+        const all = c.pending + c.approved + c.needs_fix + c.rejected;
+        const pill = (value, label, count) =>
+          `<span class="status-pill${status === value ? ' active' : ''}" onclick="setMockScopeStatus('${value}')">${escapeHtml(label)} <span class="status-pill-num">${count}</span></span>`;
+        row.innerHTML = pill('', 'All', all) + pill('approved', 'Approved', c.approved) + pill('pending', 'Pending', c.pending)
+          + pill('needs_fix', 'Needs fix', c.needs_fix) + pill('rejected', 'Rejected', c.rejected);
+      }
+
+      const gaps = mockScopeMissingPositions(mockName, subject);
+      document.getElementById('mockScopeGapsNote').textContent = gaps.length ? `Missing positions: ${gaps.join(', ')}` : '';
     }
 
     async function publishMock(btn) {
@@ -2572,6 +2761,8 @@
       renderPagination();
       updateResultCountText();
       updateBulkBar();
+      syncMockScope(true);
+      loadMocks();
       btn.disabled = false;
       btn.textContent = originalLabel;
       if (failures.length) alert(`${failures.length} question${failures.length === 1 ? '' : 's'} failed to approve: ${failures.slice(0, 3).join(' / ')}${failures.length > 3 ? '...' : ''}. They remain selected -- try again.`);
@@ -2614,6 +2805,8 @@
         renderPagination();
         updateResultCountText();
         loadContractorCounts();
+        syncMockScope(true);
+        loadMocks();
       }
       pushUndoEntry(deletedRows);
       updateBulkBar();
@@ -4979,6 +5172,8 @@
         updateResultCountText();
         updateBulkBar();
         loadContractorCounts();
+        syncMockScope(true);
+        loadMocks();
       }
     }
 
@@ -5003,6 +5198,8 @@
       renderPagination();
       updateResultCountText();
       updateBulkBar();
+      syncMockScope(true);
+      loadMocks();
     }
 
     function renderPagination() {
