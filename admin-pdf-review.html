@@ -15,7 +15,7 @@
 <script src="https://cdn.jsdelivr.net/npm/mathlive@0.110.0/mathlive.min.js"></script>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: 'Inter', sans-serif; background: #0d0d0d; color: #ececec; min-height: 100vh; }
+  body { font-family: 'Inter', sans-serif; background: #0d0d0d; color: #ececec; min-height: 100vh; overflow-x: hidden; }
 
   /* Password gate (same pattern as admin-dashboard.html) */
   #gateOverlay { position: fixed; inset: 0; background: #0d0d0d; display: flex; align-items: center; justify-content: center; z-index: 999; }
@@ -97,8 +97,14 @@
   .q-field-label-row label { margin-bottom: 0; }
   .formula-btn { background: transparent; border: 1px solid #2a2a2a; color: #888; padding: 2px 8px; border-radius: 5px; font-size: 10px; font-weight: 600; cursor: pointer; font-family: 'Inter', sans-serif; white-space: nowrap; }
   .formula-btn:hover { border-color: #4f8ef7; color: #4f8ef7; }
-  .math-preview { margin-top: 6px; padding: 8px 10px; background: #0d0d0d; border: 1px dashed #2a2a2a; border-radius: 6px; font-size: 13px; color: #ececec; overflow-x: auto; display: none; }
+  .math-preview { margin-top: 6px; padding: 8px 10px; background: #0d0d0d; border: 1px dashed #2a2a2a; border-radius: 6px; font-size: 13px; color: #ececec; overflow-x: auto; display: none; overflow-wrap: anywhere; }
   .math-preview .katex-display { margin: 4px 0; }
+  /* A single formula wider than the preview box can't break mid-formula (KaTeX renders with
+     white-space:nowrap) -- this gives the formula itself its own scroll box so only it scrolls,
+     instead of the whole box, and nothing overflows past the box (or the page) uncut. KaTeX's own
+     CSS leaves inline .katex at the browser default display:inline, on which max-width/overflow
+     have no effect at all (CSS spec) -- inline-block is what actually gives it a scrollable box. */
+  .math-preview .katex { display: inline-block; max-width: 100%; overflow-x: auto; overflow-y: hidden; vertical-align: middle; }
   .q-field textarea, .q-field input[type="text"], .q-field input[type="number"], .q-field select {
     width: 100%; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 6px; padding: 8px 10px;
     color: #ececec; font-size: 13px; font-family: 'Inter', sans-serif; outline: none; resize: vertical;

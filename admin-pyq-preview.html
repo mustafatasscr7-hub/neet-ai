@@ -18,7 +18,7 @@
   <script src="https://cdn.jsdelivr.net/npm/mathlive@0.110.0/mathlive.min.js"></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
-    body { font-family: 'Inter', sans-serif; background: #0d0d0d; color: #ececec; min-height: 100vh; }
+    body { font-family: 'Inter', sans-serif; background: #0d0d0d; color: #ececec; min-height: 100vh; overflow-x: hidden; }
 
     /* Password gate -- same pattern as admin-dashboard.html / admin-pdf-review.html */
     #gateOverlay { position: fixed; inset: 0; background: #0d0d0d; display: flex; align-items: center; justify-content: center; z-index: 999; }
@@ -98,7 +98,17 @@
     .q-meta-primary { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
     .q-meta-secondary { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 10px; color: #555; }
     .q-year { color: #4f8ef7; font-weight: 600; }
-    .q-text { font-size: 14px; color: #ececec; line-height: 1.7; margin-bottom: 16px; }
+    .q-text { font-size: 14px; color: #ececec; line-height: 1.7; margin-bottom: 16px; overflow-wrap: anywhere; min-width: 0; }
+    /* A single KaTeX formula renders with white-space:nowrap internally (KaTeX's own CSS) and
+       won't break mid-formula -- normal text around it wraps fine on overflow-wrap above, but a
+       formula wider than the card itself would otherwise run past the card edge uncut. Scoped to
+       the read-only/edit-preview text containers (not global) so it never touches the formula
+       editor's own MathLive field. */
+    .katex-display { overflow-x: auto; overflow-y: hidden; max-width: 100%; }
+    /* KaTeX's own CSS leaves inline .katex at the browser's default display:inline, on which
+       max-width/overflow have no effect at all (CSS spec) -- inline-block is what actually gives
+       it a box that can be capped and scrolled. */
+    .q-text .katex, .q-option .katex, .edit-math-preview .katex { display: inline-block; max-width: 100%; overflow-x: auto; overflow-y: hidden; vertical-align: middle; }
     /* The global `* { margin: 0 }` reset at the top of this file zeroes out marked.parse()'s
        default <p> spacing, so a genuine blank-line paragraph break in a question/option (e.g.
        an intro sentence followed by a lettered list marked's own paragraph logic split into two
@@ -139,7 +149,7 @@
        with its own digit (e.g. "1. (i) (iv)...") read as running straight into the label. */
     .q-option { padding: 10px 14px; border-radius: 8px; font-size: 13px; background: #1a1a1a; color: #888; border: 1px solid #2a2a2a; display: flex; align-items: flex-start; gap: 8px; }
     .q-option > strong { flex: 0 0 30px; min-width: 30px; }
-    .q-option > span { flex: 1; min-width: 0; }
+    .q-option > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
     .q-option.correct { background: #4ade8020; border-color: #4ade80; color: #4ade80; }
     .q-diagram-img { max-width: 100%; height: auto; border-radius: 8px; margin: 12px 0; border: 1px solid #2a2a2a; display: block; }
     /* An <img> occasionally shows up embedded directly inside question/option text itself
@@ -2795,7 +2805,7 @@
         <div class="question-card">
           <div class="q-meta">
             <span class="q-year">${q.year || ''}</span>
-            <span>${escapeHtml(q.subject || '')}</span>
+            ${subjectLabelHtml(q)}
             ${q.chapter ? `<span>${escapeHtml(q.chapter)}</span>` : ''}
           </div>
           <div class="q-edit-field">
@@ -2954,6 +2964,14 @@
       }
     }
 
+    // Mock questions carry no subject-level grouping of their own (mock_name/position live
+    // alongside subject on the row) -- showing the mock name next to the subject chip lets a
+    // reviewer tell which mock a question belongs to without opening the mock filter.
+    function subjectLabelHtml(q) {
+      const mockSuffix = (q.source === 'mock' && q.mock_name) ? ' - ' + escapeHtml(q.mock_name) : '';
+      return `<span>${escapeHtml(q.subject || '')}${mockSuffix}</span>`;
+    }
+
     function computeFlags(q) {
       const flags = [];
       if (!q.correct_answer || !['a', 'b', 'c', 'd'].includes(q.correct_answer.toLowerCase().trim())) {
@@ -3010,7 +3028,7 @@
           <div class="q-meta">
             <div class="q-meta-primary">
               <span class="q-year">${q.year || ''}</span>
-              <span>${escapeHtml(q.subject || '')}</span>
+              ${subjectLabelHtml(q)}
               ${q.chapter ? `<span>${escapeHtml(q.chapter)}</span>` : ''}
               ${q.source_tag ? `<span>${escapeHtml(q.source_tag)}</span>` : ''}
               ${!q.is_active ? '<span class="q-inactive-flag">Inactive</span>' : ''}
