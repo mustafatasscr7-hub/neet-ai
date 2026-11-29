@@ -1,4 +1,4 @@
-"""Guards the "Sourced from NCERT" footer line added under the existing
+"""Guards the "Based on NCERT textbook content" footer line added under the existing
 "NEET-AI can make mistakes." disclaimer in chat.html (web only, no mobile app).
 
 Checks:
