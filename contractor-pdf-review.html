@@ -2537,6 +2537,10 @@
   // populateMockFilter just above, which reads mock_name back off a <select>, not a template
   // string). currentUploaderName is this page's existing "Who is uploading?" picker -- the same
   // attribution label every other save on this page already sends.
+  // loadFixList() here only refreshes the needs-fix badge/count -- the new row itself always
+  // starts review_status "pending" (not needs_fix), so it never appears in this list, by design.
+  // mock-question-add.js's own success message is what actually tells the contractor the save
+  // went through; without it this looked exactly like Save did nothing.
   function openMockAddAbove(btn) {
     MockQuestionAdd.open({
       mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'above',

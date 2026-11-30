@@ -869,10 +869,10 @@
       }
     }
 
-    // Deep link from admin-dashboard.html's Reported Questions view ("Open in PYQ editor") --
-    // fetches just that one row and jumps straight into its edit form, skipping the normal
-    // filtered/paginated list entirely.
-    async function loadSingleQuestionFromUrl(id) {
+    // Fetches just one row by id and jumps straight into its edit form, skipping the normal
+    // filtered/paginated list entirely -- so it shows up whether or not it would actually match
+    // whatever filters (status, mock, subject...) happen to be active right now.
+    async function openSingleQuestionById(id, noteText, countText) {
       const area = document.getElementById('resultsArea');
       area.innerHTML = '<div class="loading-text">Loading...</div>';
       try {
@@ -886,12 +886,29 @@
         currentRows = data.rows;
         totalRows = data.rows.length;
         document.getElementById('paginationBar').style.display = 'none';
-        document.getElementById('resultNote').textContent = 'Opened directly from a report link.';
-        document.getElementById('resultCount').textContent = '1 question (opened via direct link)';
+        document.getElementById('resultNote').textContent = noteText;
+        document.getElementById('resultCount').textContent = countText;
         await startEdit(data.rows[0].id);
       } catch (e) {
         area.innerHTML = '<div class="empty-text">Could not reach server.</div>';
       }
+    }
+
+    // Deep link from admin-dashboard.html's Reported Questions view ("Open in PYQ editor").
+    function loadSingleQuestionFromUrl(id) {
+      return openSingleQuestionById(id, 'Opened directly from a report link.', '1 question (opened via direct link)');
+    }
+
+    // A question just added via "Add question above/below" (mock-question-add.js) always starts
+    // review_status "pending" -- if the queue is scoped to a different status (the Mocks panel's
+    // own status pills, setMockScopeStatus, or any manual status filter), the plain loadResults()
+    // below would filter that brand-new row straight back out, which looks exactly like Save did
+    // nothing even though the row is already saved. Opening it directly by id sidesteps whatever
+    // scope is active, the same way a report link does, so the admin actually sees what they just
+    // added.
+    function openAddedMockQuestion(created) {
+      if (!created || !created.id) { loadResults(); return; }
+      return openSingleQuestionById(created.id, 'Just added -- showing it here regardless of the active filter.', '1 question (just added)');
     }
 
     async function onSubjectChange() {
@@ -2279,20 +2296,25 @@
     // itself carries mock_name/position as data attributes (not inlined into the onclick string)
     // so a mock_name with a quote or apostrophe in it can't break the handler, same reasoning as
     // publishMock/unpublishMock's own tr.dataset.mockName just below.
-    // onSaved forces the scoped counts/gaps refresh (syncMockScope(true), loadMocks()) rather
-    // than relying on loadResults()'s own syncMockScope(false) -- the mock/subject scope itself
-    // doesn't change when a question is added to it, so that cheaper path would otherwise skip
-    // the refetch and leave the new question's status out of every scoped count.
+    // onSaved opens the new row directly (openAddedMockQuestion, see its own comment above) instead
+    // of a plain loadResults() -- a status-scoped queue would otherwise filter the new "pending"
+    // row straight back out. Also forces the scoped counts/gaps refresh (syncMockScope(true),
+    // loadMocks()) rather than relying on loadResults()'s own syncMockScope(false) -- the
+    // mock/subject scope itself doesn't change when a question is added to it, so that cheaper
+    // path would otherwise skip the refetch and leave the new question's status out of every
+    // scoped count.
     function openMockAddAbove(btn) {
       MockQuestionAdd.open({
         mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'above',
-        addEndpoint: '/admin/mock-question-add', onSaved: () => { loadResults(); syncMockScope(true); loadMocks(); }
+        addEndpoint: '/admin/mock-question-add',
+        onSaved: (created) => { openAddedMockQuestion(created); syncMockScope(true); loadMocks(); }
       });
     }
     function openMockAddBelow(btn) {
       MockQuestionAdd.open({
         mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'below',
-        addEndpoint: '/admin/mock-question-add', onSaved: () => { loadResults(); syncMockScope(true); loadMocks(); }
+        addEndpoint: '/admin/mock-question-add',
+        onSaved: (created) => { openAddedMockQuestion(created); syncMockScope(true); loadMocks(); }
       });
     }
 

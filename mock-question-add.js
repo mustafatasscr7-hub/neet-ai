@@ -35,6 +35,7 @@
       '.mqa-image-row img { max-width: 120px; max-height: 80px; border-radius: 6px; border: 1px solid #2a2a2a; }' +
       '.mqa-remove-img { background: transparent; border: 1px solid #2a2a2a; color: #999; padding: 4px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; font-family: "Inter", sans-serif; }' +
       '.mqa-error { font-size: 12px; color: #ef4444; margin-top: 10px; min-height: 0; }' +
+      '.mqa-error.mqa-success { color: #22c55e; }' +
       '.mqa-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }' +
       '.mqa-cancel { background: transparent; border: 1px solid #2a2a2a; color: #999; padding: 8px 16px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; font-family: "Inter", sans-serif; }' +
       '.mqa-cancel:hover { border-color: #3a3a3a; color: #ccc; }' +
@@ -73,6 +74,20 @@
         return { res: res, data: data };
       });
     });
+  }
+
+  // A plain {"error": "..."} string is the normal shape every real rejection in this feature's
+  // own endpoints uses -- but FastAPI's own 422 (a malformed request this code never sends on
+  // purpose, only ever seen by accident) answers with {"detail": [{"msg": ..., ...}, ...]}, a
+  // list of objects. Assigning that straight to .textContent used to render "[object Object]",
+  // which looks exactly like nothing happened. This covers both shapes, never the raw object.
+  function describeError(data, status) {
+    if (data && typeof data.error === 'string' && data.error) return data.error;
+    if (data && typeof data.detail === 'string' && data.detail) return data.detail;
+    if (data && Array.isArray(data.detail) && data.detail.length) {
+      return data.detail.map(function (d) { return (d && d.msg) ? d.msg : JSON.stringify(d); }).join('; ');
+    }
+    return 'HTTP ' + status;
   }
 
   window.MockQuestionAdd = {
@@ -158,7 +173,7 @@
           if (r.res.status === 401) { overlay.remove(); return; }
           if (!r.res.ok || r.data.error) {
             hintEl.className = 'mqa-hint taken';
-            hintEl.textContent = 'Could not load positions: ' + (r.data.error || r.data.detail || ('HTTP ' + r.res.status));
+            hintEl.textContent = 'Could not load positions: ' + describeError(r.data, r.res.status);
             return;
           }
           positionsUsed = r.data.positions_used || [];
@@ -189,7 +204,7 @@
           });
         }).then(function (r) {
           if (!r.res.ok || r.data.error) {
-            imageStatusEl.textContent = 'Upload failed: ' + (r.data.error || r.data.detail || ('HTTP ' + r.res.status));
+            imageStatusEl.textContent = 'Upload failed: ' + describeError(r.data, r.res.status);
             return;
           }
           diagramUrl = r.data.url;
@@ -253,13 +268,26 @@
         }).then(function (r) {
           if (r.res.status === 401) { closeModal(); return; }
           if (!r.res.ok || r.data.error) {
-            errorEl.textContent = r.data.error || r.data.detail || ('HTTP ' + r.res.status);
+            errorEl.className = 'mqa-error';
+            errorEl.textContent = describeError(r.data, r.res.status);
             saveBtn.disabled = false;
             saveBtn.textContent = 'Add question';
             return;
           }
-          closeModal();
-          onSaved(r.data.created);
+          // The row is saved at this point -- always review_status "pending", regardless of
+          // whatever status the surrounding page's list is currently scoped to (the main review
+          // queue's own status filter, or the Needs-fix queue, which only ever shows needs_fix
+          // rows). A plain refresh under an unrelated scope silently filters the new row right
+          // back out, which reads exactly like Save did nothing. This message is the one place
+          // guaranteed to show regardless of that, so a save is never silent.
+          var created = r.data.created;
+          saveBtn.textContent = 'Added';
+          errorEl.className = 'mqa-error mqa-success';
+          errorEl.textContent = 'Added as question ' + created.mock_position + '. Opening it...';
+          setTimeout(function () {
+            closeModal();
+            onSaved(created);
+          }, 700);
         }).catch(function () {
           errorEl.textContent = 'Could not reach server.';
           saveBtn.disabled = false;
