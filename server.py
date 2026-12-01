@@ -219,6 +219,11 @@ _BODY_SIZE_OVERRIDES = {
     "/admin/diagram-upload": 15 * 1024 * 1024,
     "/admin/ncert-content/preview": 21 * 1024 * 1024,
     "/admin/ncert-content/verify": 21 * 1024 * 1024,
+    # /admin/ncert-content/apply -> plain text only (no base64 PDF), but since the stateless
+    # fallback (see admin_ncert_content_apply) can carry a whole chapter's edited sections in the
+    # body instead of just a preview_id, it needs more than the 1 MB default -- still far below
+    # the PDF routes above since this is unencoded text, not a base64 PDF.
+    "/admin/ncert-content/apply": 3 * 1024 * 1024,
 }
 
 def _max_body_bytes_for_path(path: str) -> int:
@@ -16763,16 +16768,27 @@ NCERT_CONTENT_MAX_PDF_BYTES = 15 * 1024 * 1024  # decoded; see the base64 body-s
 NCERT_CONTENT_APPLY_COST_CAP = 0.10  # DeepSeek keyword-generation spend cap per Apply request
 NCERT_CONTENT_PREVIEW_TTL_SECONDS = 1800  # how long a /preview result can still be /apply'd
 NCERT_CONTENT_MAX_PREVIEW_SESSIONS = 5  # oldest is evicted to make room for a new preview past this
+# Cap on total heading+text characters when /apply falls back to writing directly from
+# client-submitted sections (no cached preview -- see admin_ncert_content_apply). Generous for any
+# real NCERT chapter (a full chapter's plain text runs well under 1% of this); same spirit as
+# NCERT_CONTENT_MAX_PDF_BYTES, just measured on the extracted text instead of the raw PDF.
+NCERT_CONTENT_MAX_APPLY_SECTION_CHARS = 2_000_000
 NCERT_CONTENT_KEYWORDS_COST_CAP = 0.10  # DeepSeek spend cap per /keywords request (see below)
 NCERT_CONTENT_KEYWORDS_SECTION_CAP = 60  # section-count cap per /keywords request
 NCERT_CONTENT_KEYWORDS_CONCURRENCY = 6  # DeepSeek keyword calls in flight at once (see below)
 
 # preview_id -> {class, subject, chapter_title, sections, flags, verify, pdf_bytes, edited,
 # created_at}. In-memory only (one worker today, same caveat as _scan_jobs/_admin_login_attempts
-# elsewhere in this file) -- losing a pending preview on a restart just means re-uploading, never a
-# data-correctness issue. pdf_bytes is kept only so the editable-preview endpoints below can re-run
-# the PDF cross-check after each edit -- never written to disk/database, never logged, and it (like
-# every other field here) is gone the moment the preview is pruned, applied, or evicted.
+# elsewhere in this file) -- gone on a restart/redeploy, past NCERT_CONTENT_PREVIEW_TTL_SECONDS, or
+# past NCERT_CONTENT_MAX_PREVIEW_SESSIONS concurrent previews, whichever comes first. This used to
+# mean Apply would hard-fail with "preview expired" in all of those cases even though the admin
+# page still holds every edited section in memory -- admin_ncert_content_apply below now treats
+# this dict as an optional cache (its pdf_bytes/verify let a *present* preview keep re-running the
+# PDF cross-check, same as always) and falls back to writing straight from the request body's own
+# class/subject/chapter_title/sections when the preview is gone, re-validating exactly as if it
+# still had it. Losing a pending preview is still never a data-correctness issue: nothing here is
+# written to disk/database, never logged, and it's gone the moment it's pruned, applied, or
+# evicted regardless.
 _ncert_content_previews = {}
 
 def _prune_ncert_content_previews(now: float):
@@ -17877,17 +17893,70 @@ async def admin_ncert_content_apply(request: Request, _: None = Depends(verify_a
     now = time.time()
     _prune_ncert_content_previews(now)
     preview = _ncert_content_previews.get(preview_id)
-    if not preview:
-        return {"error": "This preview has expired or was not found. Upload and preview the PDF again."}
-    if preview["flags"]:
-        return {"error": "This chapter failed validation and cannot be applied from the PDF route: " + "; ".join(preview["flags"]) + ". Use the manual section editor instead."}
 
-    verify = preview.get("verify")
+    if preview:
+        cls, subject, chapter_title = preview["class"], preview["subject"], preview["chapter_title"]
+        sections = preview["sections"]
+        flags = preview["flags"]
+        verify = preview.get("verify")
+        pages, extract_seconds = preview.get("pages"), preview.get("extract_seconds")
+        source = "pdf (edited)" if preview.get("edited") else "pdf"
+    else:
+        # The preview is gone -- expired (NCERT_CONTENT_PREVIEW_TTL_SECONDS), evicted
+        # (NCERT_CONTENT_MAX_PREVIEW_SESSIONS), or lost to a restart/redeploy of this in-memory,
+        # single-worker store. The admin page still holds every edited section client-side, so
+        # fall back to writing straight from the request body instead of forcing a re-upload --
+        # re-running the exact same structural validation (validate_sections) the live preview's
+        # own section editor already re-runs after every edit. Only the PDF text cross-check
+        # (verify) is unavailable here: it needs the original PDF's bytes, which never left the
+        # server to begin with, so it is simply skipped rather than re-requested from the client.
+        cls = (body.get("class") or "").strip()
+        subject = (body.get("subject") or "").strip()
+        chapter_title = (body.get("chapter_title") or "").strip()
+        raw_sections = body.get("sections")
+        if not chapter_title or not isinstance(raw_sections, list) or not raw_sections:
+            return {"error": "This preview has expired or was not found. Upload and preview the PDF again."}
+        if cls not in NCERT_CONTENT_CLASSES:
+            return {"error": f"class must be one of {', '.join(NCERT_CONTENT_CLASSES)}"}
+        if subject not in NCERT_CONTENT_SUBJECTS:
+            return {"error": f"subject must be one of {', '.join(NCERT_CONTENT_SUBJECTS)}"}
+
+        sections = []
+        seen_ordinals = set()
+        total_chars = 0
+        for i, s in enumerate(raw_sections):
+            if not isinstance(s, dict):
+                return {"error": f"Section {i + 1} is malformed."}
+            heading = (s.get("heading") or "").strip()
+            if not heading:
+                return {"error": f"Section {i + 1}: heading is required."}
+            raw_ordinal = s.get("ordinal")
+            if raw_ordinal is not None:
+                if not isinstance(raw_ordinal, int) or isinstance(raw_ordinal, bool):
+                    return {"error": f"Section {i + 1} has an invalid ordinal."}
+                if raw_ordinal in seen_ordinals:
+                    return {"error": f"Duplicate ordinal {raw_ordinal} in the submitted sections."}
+                seen_ordinals.add(raw_ordinal)
+            text = s.get("text") or ""
+            total_chars += len(heading) + len(text)
+            if total_chars > NCERT_CONTENT_MAX_APPLY_SECTION_CHARS:
+                return {"error": f"This chapter's edited text is too large to re-apply directly (over {NCERT_CONTENT_MAX_APPLY_SECTION_CHARS} characters). Upload and preview the PDF again."}
+            # ordinal/word_count always come from this array's own position/text, never trusted
+            # from the client -- same rule _write_chapter_sections_safely and
+            # _apply_section_edit_action already follow for an already-loaded chapter's sections.
+            sections.append({"heading": heading, "text": text, "ordinal": i, "word_count": len(text.split())})
+
+        flags = ncert_ingest_core_mod.validate_sections(sections)
+        verify = None
+        pages = extract_seconds = None
+        source = "pdf (edited)"
+
+    if flags:
+        return {"error": "This chapter failed validation and cannot be applied from the PDF route: " + "; ".join(flags) + ". Use the manual section editor instead."}
+
     if verify and verify.get("status") == "FAIL" and not override_verify_fail:
         return {"error": "This chapter's text cross-check failed: " + verify.get("summary", "") + ". Check \"Apply anyway\" to override, or fix the chapter and re-upload."}
 
-    cls, subject, chapter_title = preview["class"], preview["subject"], preview["chapter_title"]
-    sections = preview["sections"]
     if not chapter_title:
         return {"error": "No chapter title was found in this PDF."}
     if not sections:
@@ -17970,7 +18039,8 @@ async def admin_ncert_content_apply(request: Request, _: None = Depends(verify_a
         except Exception:
             pass
 
-    del _ncert_content_previews[preview_id]
+    if preview:
+        del _ncert_content_previews[preview_id]
     _invalidate_ncert_content_sections_cache()
 
     verify_to_log = dict(verify) if verify else None
@@ -17978,9 +18048,9 @@ async def admin_ncert_content_apply(request: Request, _: None = Depends(verify_a
         verify_to_log["summary"] = (verify_to_log.get("summary") or "") + " - applied anyway (override used)"
 
     await _log_ncert_chapter_event(
-        cls, subject, chapter_title, source=("pdf (edited)" if preview.get("edited") else "pdf"), cost=kw_cost,
+        cls, subject, chapter_title, source=source, cost=kw_cost,
         model_calls=len(kw_results), model=(DEEPSEEK_MODEL if kw_results else None),
-        pages=preview.get("pages"), extract_seconds=preview.get("extract_seconds"),
+        pages=pages, extract_seconds=extract_seconds,
         sections=len(inserted), words=sum(s.get("word_count") or 0 for s in inserted),
         verify=verify_to_log,
     )

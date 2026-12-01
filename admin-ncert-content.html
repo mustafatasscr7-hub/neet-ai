@@ -236,6 +236,7 @@
 
   <div class="panel">
     <h2>Upload a chapter PDF</h2>
+    <div class="exists-warning" id="draftRestoreNotice" style="display:none"></div>
     <div class="form-row">
       <div class="q-field">
         <label>Class</label>
@@ -336,6 +337,94 @@
   const API_BASE = 'https://neet-ai-production.up.railway.app';
   let adminKey = sessionStorage.getItem('admin_key') || '';
   let currentPreview = null; // last /preview response, held until Apply or Cancel
+
+  // ---------------- Unsaved-preview draft safety net ----------------
+  // The in-memory preview this page's Apply button relies on lives server-side (see
+  // _ncert_content_previews in server.py) and can disappear well before the admin is done editing
+  // -- a 30-minute TTL, a 5-concurrent-preview eviction, or a Railway restart/redeploy mid-edit.
+  // Apply itself now tolerates that (it falls back to writing straight from the sections this page
+  // already holds), but a page reload/crash would still lose those in-memory edits outright without
+  // this: every successful preview/edit response is mirrored into localStorage, so a reload can
+  // offer to restore exactly where the admin left off.
+  const NCERT_DRAFT_PREFIX = 'ncert_content_draft:';
+
+  function draftKey(cls, subject, chapterTitle) {
+    return `${NCERT_DRAFT_PREFIX}${cls}:${subject}:${chapterTitle}`;
+  }
+
+  function saveDraft() {
+    if (!currentPreview || !currentPreview.chapter_title) return;
+    try {
+      const key = draftKey(currentPreview.class, currentPreview.subject, currentPreview.chapter_title);
+      localStorage.setItem(key, JSON.stringify({
+        class: currentPreview.class, subject: currentPreview.subject, chapter_title: currentPreview.chapter_title,
+        preview_id: currentPreview.preview_id, sections: currentPreview.sections, saved_at: Date.now(),
+      }));
+    } catch (e) { /* localStorage unavailable/full -- editing still works, just without autosave */ }
+  }
+
+  function clearDraft(cls, subject, chapterTitle) {
+    if (!chapterTitle) return;
+    try { localStorage.removeItem(draftKey(cls, subject, chapterTitle)); } catch (e) { /* ignore */ }
+  }
+
+  // Scans every ncert_content_draft:* key (there's realistically at most one admin editing at a
+  // time, but class/subject/chapter keys mean there could be a few stale ones) and returns the
+  // most recently saved draft, or null if there is none or localStorage can't be read.
+  function findLatestDraft() {
+    try {
+      let latest = null;
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith(NCERT_DRAFT_PREFIX)) continue;
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        let draft;
+        try { draft = JSON.parse(raw); } catch (e) { continue; }
+        if (!draft || !Array.isArray(draft.sections) || !draft.sections.length) continue;
+        draft._key = key;
+        if (!latest || (draft.saved_at || 0) > (latest.saved_at || 0)) latest = draft;
+      }
+      return latest;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function checkForDraftRestore() {
+    const notice = document.getElementById('draftRestoreNotice');
+    const draft = findLatestDraft();
+    if (!draft) { notice.style.display = 'none'; return; }
+    notice.style.display = 'block';
+    notice.innerHTML =
+      `Unsaved edits were found for "${escapeHtml(draft.chapter_title)}" (Class ${escapeHtml(draft.class)}, ${escapeHtml(draft.subject)}) from a previous session. ` +
+      `<button type="button" class="secondary-btn" onclick="restoreDraft()">Restore</button> ` +
+      `<button type="button" class="secondary-btn" onclick="discardDraft()">Discard</button>`;
+  }
+
+  function restoreDraft() {
+    const draft = findLatestDraft();
+    if (!draft) return;
+    const words = draft.sections.reduce((sum, s) => sum + (s.word_count || (s.text || '').trim().split(/\s+/).filter(Boolean).length), 0);
+    currentPreview = {
+      preview_id: draft.preview_id, class: draft.class, subject: draft.subject, chapter_title: draft.chapter_title,
+      sections: draft.sections, flags: [], words, section_count: draft.sections.length,
+      exists: null, estimated_cost: null, verify: null,
+    };
+    const classEl = document.getElementById('uploadClass');
+    const subjectEl = document.getElementById('uploadSubject');
+    if (classEl) classEl.value = draft.class;
+    if (subjectEl) subjectEl.value = draft.subject;
+    renderPreview(currentPreview);
+    document.getElementById('draftRestoreNotice').style.display = 'none';
+    setUploadStatus('Restored unsaved edits. Review the sections below, then Apply when ready.', 'info');
+  }
+
+  function discardDraft() {
+    const draft = findLatestDraft();
+    if (draft) clearDraft(draft.class, draft.subject, draft.chapter_title);
+    document.getElementById('draftRestoreNotice').style.display = 'none';
+  }
 
   function authHeaders(extra) {
     return Object.assign({ 'X-Admin-Key': adminKey }, extra || {});
@@ -923,6 +1012,7 @@
         currentPreview.words = data.words;
         currentPreview.section_count = data.section_count;
         currentPreview.verify = data.verify;
+        saveDraft();
       }
       refreshPreviewBanner();
     } else {
@@ -984,6 +1074,7 @@
     document.getElementById('dashboard').style.display = 'block';
     loadChapters();
     loadRetrievalStatus();
+    checkForDraftRestore();
   }
 
   async function loadRetrievalStatus() {
@@ -1058,6 +1149,7 @@
 
       currentPreview = data;
       renderPreview(data);
+      saveDraft();
       setUploadStatus('', '');
     } catch (e) {
       setUploadStatus('Could not reach server.', 'error');
@@ -1091,10 +1183,18 @@
     document.getElementById('previewMeta').textContent =
       `Class ${data.class} · ${data.subject} · ${data.section_count} section(s) · ${data.words} words · est. keywords cost ${formatCost(data.estimated_cost)}`;
 
+    // exists is a tri-state: true/false from a real /preview call, or null for a draft restored
+    // from localStorage (see restoreDraft()) whose server-side preview is gone, so we never asked.
+    // An unknown state still shows the overwrite checkbox -- the admin can check it if needed,
+    // and Apply's own exists-check runs server-side either way, so leaving it hidden here could
+    // otherwise strand them on an unexplained "already exists" error with no way to proceed.
     const existsEl = document.getElementById('existsWarning');
-    if (data.exists) {
+    if (data.exists === true) {
       existsEl.style.display = 'block';
       existsEl.textContent = 'A chapter with this class, subject and title already exists. Check "Overwrite" to replace it.';
+    } else if (data.exists === null) {
+      existsEl.style.display = 'block';
+      existsEl.textContent = 'Restored from an unsaved draft -- whether this chapter already exists is unknown. Check "Overwrite" if it does.';
     } else {
       existsEl.style.display = 'none';
     }
@@ -1103,7 +1203,7 @@
 
     renderEditableSections('previewSections', data.sections || [], { type: 'preview', previewId: data.preview_id });
 
-    document.getElementById('overwriteRow').style.display = data.exists ? 'flex' : 'none';
+    document.getElementById('overwriteRow').style.display = data.exists === false ? 'none' : 'flex';
     document.getElementById('overwriteCheckbox').checked = false;
 
     renderVerifyBlock('previewCrosscheck', data.verify, {
@@ -1131,6 +1231,9 @@
   // success/pending message there, and clearing it here would wipe that message instantly.
   // The Cancel button clears the status itself alongside calling this.
   function cancelPreview() {
+    // Discarding the preview (Cancel, or a successful Apply below) means there's nothing left to
+    // restore -- drop its draft so a later reload doesn't offer to bring back abandoned edits.
+    if (currentPreview) clearDraft(currentPreview.class, currentPreview.subject, currentPreview.chapter_title);
     currentPreview = null;
     document.getElementById('previewBox').style.display = 'none';
     document.getElementById('chapterFile').value = '';
@@ -1138,7 +1241,7 @@
   }
 
   async function applyChapter() {
-    if (!currentPreview || !currentPreview.preview_id) return;
+    if (!currentPreview || !currentPreview.chapter_title || !(currentPreview.sections || []).length) return;
     const overwrite = document.getElementById('overwriteCheckbox').checked;
     const overrideVerifyFail = document.getElementById('overrideVerifyCheckbox').checked;
     const applyBtn = document.getElementById('applyBtn');
@@ -1149,7 +1252,16 @@
       const res = await fetch(`${API_BASE}/admin/ncert-content/apply`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ preview_id: currentPreview.preview_id, overwrite, override_verify_fail: overrideVerifyFail })
+        // preview_id lets the server use its still-live cached preview (and re-run the PDF
+        // cross-check) when one exists; class/subject/chapter_title/sections are sent on every
+        // Apply too so the server can fall back to writing straight from them -- re-validating
+        // from scratch -- if that cached preview has expired, been evicted, or was lost to a
+        // restart. Never discarded on success/failure here; only cancelPreview() clears them.
+        body: JSON.stringify({
+          preview_id: currentPreview.preview_id || '', overwrite, override_verify_fail: overrideVerifyFail,
+          class: currentPreview.class, subject: currentPreview.subject, chapter_title: currentPreview.chapter_title,
+          sections: currentPreview.sections.map(s => ({ heading: s.heading, text: s.text })),
+        })
       });
       if (res.status === 401) { logout(); return; }
       if (!res.ok) { setUploadStatus(await describeHttpError(res), 'error'); updateApplyButtonState(); return; }

@@ -413,6 +413,132 @@ def test_apply_writes_and_overwrite_replaces_safely():
     check("the old rows were actually replaced (new ids, not the same rows reused)", new_ids != first_ids, (first_ids, new_ids))
 
 
+def test_apply_stateless_fallback_when_preview_missing():
+    print("\n# Apply falls back to writing directly from the request body when the stored preview is gone")
+    tc, fake = setup()
+    pdf = good_chapter_pdf_b64()
+    preview_res = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY})
+    preview_data = preview_res.json()
+    preview_id = preview_data["preview_id"]
+    sections = preview_data["sections"]
+
+    # Simulate the preview being gone -- expired, evicted, or lost to a restart/redeploy.
+    server._ncert_content_previews.clear()
+
+    apply_res = tc.post("/admin/ncert-content/apply", json={
+        "preview_id": preview_id, "class": "11", "subject": "Biology",
+        "chapter_title": preview_data["chapter_title"], "sections": sections,
+    }, headers={"X-Admin-Key": ADMIN_KEY})
+    apply_data = apply_res.json()
+    check("apply still succeeds without the stored preview", apply_data.get("written") is True, apply_data)
+    check("3 sections written", apply_data.get("sections_written") == 3, apply_data)
+    check("3 rows now in the table", len(fake.table.rows) == 3, len(fake.table.rows))
+    headings = sorted(r["heading"] for r in fake.table.rows)
+    check("headings match the submitted sections", headings == sorted(s["heading"] for s in sections), headings)
+    log_rows = fake.chapter_log.rows
+    check("exactly one log row written", len(log_rows) == 1, log_rows)
+    check("source is 'pdf (edited)' in the stateless fallback", log_rows[0].get("source") == "pdf (edited)", log_rows)
+
+
+def test_apply_stateless_fallback_still_blocks_existing_chapter_without_overwrite():
+    print("\n# The stateless fallback still runs the same exists/overwrite check as the live-preview path")
+    tc, fake = setup()
+    pdf = good_chapter_pdf_b64()
+    preview_res = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY})
+    preview_data = preview_res.json()
+    apply_res = tc.post("/admin/ncert-content/apply", json={"preview_id": preview_data["preview_id"]}, headers={"X-Admin-Key": ADMIN_KEY})
+    check("first apply succeeds", apply_res.json().get("written") is True, apply_res.json())
+
+    # A second, unrelated preview for the SAME chapter, then its stored preview is lost too.
+    preview_res2 = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY})
+    preview_data2 = preview_res2.json()
+    server._ncert_content_previews.clear()
+
+    apply_res2 = tc.post("/admin/ncert-content/apply", json={
+        "preview_id": preview_data2["preview_id"], "class": "11", "subject": "Biology",
+        "chapter_title": preview_data2["chapter_title"], "sections": preview_data2["sections"],
+    }, headers={"X-Admin-Key": ADMIN_KEY})
+    data2 = apply_res2.json()
+    check("refuses without overwrite even in the stateless fallback", isinstance(data2.get("error"), str) and "already exists" in data2["error"], data2)
+    check("still exactly 3 rows (no duplicate write)", len(fake.table.rows) == 3, len(fake.table.rows))
+
+
+def test_apply_stateless_validation_rejects_bad_input():
+    print("\n# The stateless fallback re-validates the submitted sections, just like the PDF route")
+    tc, fake = setup()
+    base_body = {"class": "11", "subject": "Biology", "chapter_title": "A Test Chapter"}
+
+    res = tc.post("/admin/ncert-content/apply", json=dict(base_body, sections=[
+        {"heading": "", "text": CLEAN_PARA},
+        {"heading": "1.2 Second", "text": CLEAN_PARA},
+        {"heading": "1.3 Third", "text": CLEAN_PARA},
+    ]), headers={"X-Admin-Key": ADMIN_KEY})
+    data = res.json()
+    check("empty heading is rejected", isinstance(data.get("error"), str) and "heading" in data["error"].lower(), data)
+    check("nothing written", fake.table.rows == [], fake.table.rows)
+
+    res = tc.post("/admin/ncert-content/apply", json=dict(base_body, sections=[
+        {"heading": "1.1 First", "text": CLEAN_PARA, "ordinal": 0},
+        {"heading": "1.2 Second", "text": CLEAN_PARA, "ordinal": 0},
+        {"heading": "1.3 Third", "text": CLEAN_PARA, "ordinal": 2},
+    ]), headers={"X-Admin-Key": ADMIN_KEY})
+    data = res.json()
+    check("duplicate ordinal is rejected", isinstance(data.get("error"), str) and "ordinal" in data["error"].lower(), data)
+    check("nothing written", fake.table.rows == [], fake.table.rows)
+
+    old_cap = server.NCERT_CONTENT_MAX_APPLY_SECTION_CHARS
+    server.NCERT_CONTENT_MAX_APPLY_SECTION_CHARS = 50
+    try:
+        res = tc.post("/admin/ncert-content/apply", json=dict(base_body, sections=[
+            {"heading": "1.1 First", "text": CLEAN_PARA},
+            {"heading": "1.2 Second", "text": CLEAN_PARA},
+            {"heading": "1.3 Third", "text": CLEAN_PARA},
+        ]), headers={"X-Admin-Key": ADMIN_KEY})
+        data = res.json()
+        check("oversized submission is rejected", isinstance(data.get("error"), str) and "large" in data["error"].lower(), data)
+        check("nothing written", fake.table.rows == [], fake.table.rows)
+    finally:
+        server.NCERT_CONTENT_MAX_APPLY_SECTION_CHARS = old_cap
+
+    # A chapter failing validate_sections (only 1 heading) still refuses, same message as the PDF route.
+    res = tc.post("/admin/ncert-content/apply", json=dict(base_body, sections=[
+        {"heading": "1.1 Only One", "text": CLEAN_PARA},
+    ]), headers={"X-Admin-Key": ADMIN_KEY})
+    data = res.json()
+    check("too few headings is rejected", isinstance(data.get("error"), str) and "validation" in data["error"].lower(), data)
+    check("nothing written", fake.table.rows == [], fake.table.rows)
+
+
+def test_apply_stateless_contractor_key_rejected():
+    print("\n# Contractor key (and no key) are rejected on the stateless Apply fallback too")
+    tc, fake = setup()
+    body = {
+        "class": "11", "subject": "Biology", "chapter_title": "A Test Chapter",
+        "sections": [
+            {"heading": "1.1 First", "text": CLEAN_PARA},
+            {"heading": "1.2 Second", "text": CLEAN_PARA},
+            {"heading": "1.3 Third", "text": CLEAN_PARA},
+        ],
+    }
+    res = tc.post("/admin/ncert-content/apply", json=body, headers={"X-Admin-Key": CONTRACTOR_KEY})
+    check("contractor key refused (401)", res.status_code == 401, res.status_code)
+    res = tc.post("/admin/ncert-content/apply", json=body)
+    check("no key refused (401)", res.status_code == 401, res.status_code)
+    check("nothing written", fake.table.rows == [], fake.table.rows)
+
+
+def test_apply_expired_message_when_nothing_to_fall_back_on():
+    print("\n# Apply still shows the plain 'expired' message when there's truly nothing to recover from")
+    tc, fake = setup()
+    res = tc.post("/admin/ncert-content/apply", json={"preview_id": "nonexistent"}, headers={"X-Admin-Key": ADMIN_KEY})
+    data = res.json()
+    check(
+        "plain expired message with no preview and no fallback data",
+        data.get("error") == "This preview has expired or was not found. Upload and preview the PDF again.", data,
+    )
+    check("nothing written", fake.table.rows == [], fake.table.rows)
+
+
 def test_apply_keyword_cost_cap():
     print("\n# DeepSeek keyword spend on Apply is capped at $0.10/request")
     # 200k input tokens/call at the (forced) peak rate (0.30/1M) costs ~$0.06/call -- 2 calls
@@ -878,6 +1004,11 @@ def main():
     test_size_cap()
     test_validation_failure_blocks_apply()
     test_apply_writes_and_overwrite_replaces_safely()
+    test_apply_stateless_fallback_when_preview_missing()
+    test_apply_stateless_fallback_still_blocks_existing_chapter_without_overwrite()
+    test_apply_stateless_validation_rejects_bad_input()
+    test_apply_stateless_contractor_key_rejected()
+    test_apply_expired_message_when_nothing_to_fall_back_on()
     test_apply_keyword_cost_cap()
     test_keyword_cap_enforced_across_concurrent_batches()
     test_apply_blocked_on_verify_fail_and_override_allows_it()
