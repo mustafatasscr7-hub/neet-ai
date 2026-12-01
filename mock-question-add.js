@@ -104,6 +104,10 @@
       var diagramUrl = null;
       var positionsUsed = [];
       var positionsFree = [];
+      // Guards the Save click itself, not just the button's disabled state -- a second click
+      // already queued before the first click's synchronous saveBtn.disabled=true takes effect
+      // would otherwise still run this handler and double-POST, creating a duplicate row.
+      var saving = false;
 
       var existing = document.getElementById('mqaOverlay');
       if (existing) existing.remove();
@@ -237,6 +241,7 @@
       overlay.querySelector('#mqaCancel').onclick = closeModal;
 
       overlay.querySelector('#mqaSave').onclick = function () {
+        if (saving) return;
         errorEl.textContent = '';
         var position = parseInt(positionInput.value, 10);
         var question = overlay.querySelector('#mqaQuestion').value.trim();
@@ -254,6 +259,7 @@
         if (new Set(options).size < 4) { errorEl.textContent = 'Options must be different from each other.'; return; }
         if (!answer) { errorEl.textContent = 'Choose the correct answer.'; return; }
 
+        saving = true;
         saveBtn.disabled = true;
         saveBtn.textContent = 'Adding...';
         var payload = Object.assign({
@@ -268,6 +274,7 @@
         }).then(function (r) {
           if (r.res.status === 401) { closeModal(); return; }
           if (!r.res.ok || r.data.error) {
+            saving = false;
             errorEl.className = 'mqa-error';
             errorEl.textContent = describeError(r.data, r.res.status);
             saveBtn.disabled = false;
@@ -289,6 +296,7 @@
             onSaved(created);
           }, 700);
         }).catch(function () {
+          saving = false;
           errorEl.textContent = 'Could not reach server.';
           saveBtn.disabled = false;
           saveBtn.textContent = 'Add question';

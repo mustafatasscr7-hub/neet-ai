@@ -91,6 +91,12 @@
     /* Question card -- copied from pyqbank.html's own styling so this is a faithful preview,
        not just a similar-looking one. */
     .question-card { position: relative; background: #111; border: 1px solid #1e1e1e; border-radius: 12px; padding: 20px 48px 20px 20px; margin-bottom: 12px; }
+    /* A card just inserted via "Add question above/below" (insertAddedMockQuestion) -- a brief
+       outline flash so it's easy to spot after scrollIntoView, never a background/layout change
+       that could be mistaken for a real status. */
+    @keyframes qJustAddedFlash { 0%, 45% { box-shadow: 0 0 0 2px #4f8ef7; } 100% { box-shadow: 0 0 0 2px transparent; } }
+    .q-just-added-flash { animation: qJustAddedFlash 2s ease-out; }
+    .q-just-added-note { font-size: 11px; color: #4f8ef7; margin-bottom: 8px; }
     .q-select-corner { position: absolute; top: 16px; right: 16px; cursor: pointer; }
     .q-select-corner input[type="checkbox"] { width: 18px; height: 18px; cursor: pointer; accent-color: #4f8ef7; }
     .dup-delete-error { background: #2a1414; border: 1px solid #5c2626; color: #ff8080; font-size: 11px; padding: 4px 8px; border-radius: 6px; margin: 0 36px 8px 0; }
@@ -899,16 +905,60 @@
       return openSingleQuestionById(id, 'Opened directly from a report link.', '1 question (opened via direct link)');
     }
 
+    // Mirrors the per-row fields loadResults() filters on, server-side, so a freshly-added row can
+    // be checked against the CURRENT filter bar without a round trip. Used only to decide whether
+    // insertAddedMockQuestion needs to pin the row in with a "shown because it was just added"
+    // note -- it only has to be right about rows that would otherwise vanish, not a byte-for-byte
+    // match of every server-side rule (reviewMode's own "reviewed=false" scope is deliberately
+    // left out: a brand new row is always "pending", which already reads as not-yet-reviewed).
+    function rowMatchesActiveFilters(q) {
+      if (contractorMode) return q.uploader_name === CONTRACTOR_UPLOADER_NAME && q.review_status === 'pending';
+      const mockName = document.getElementById('filterMock').value;
+      if (mockName && q.mock_name !== mockName) return false;
+      const subject = document.getElementById('filterSubject').value;
+      if (subject && q.subject !== subject) return false;
+      const chapter = document.getElementById('filterChapter').value;
+      if (chapter && q.chapter !== chapter) return false;
+      const reviewStatus = document.getElementById('filterReviewStatus').value;
+      if (reviewStatus && q.review_status !== reviewStatus) return false;
+      const uploaderName = document.getElementById('filterUploadedBy').value;
+      if (uploaderName && q.uploader_name !== uploaderName) return false;
+      if (document.getElementById('filterDiagram').checked && !q.diagram_url) return false;
+      return true;
+    }
+
     // A question just added via "Add question above/below" (mock-question-add.js) always starts
     // review_status "pending" -- if the queue is scoped to a different status (the Mocks panel's
-    // own status pills, setMockScopeStatus, or any manual status filter), the plain loadResults()
-    // below would filter that brand-new row straight back out, which looks exactly like Save did
-    // nothing even though the row is already saved. Opening it directly by id sidesteps whatever
-    // scope is active, the same way a report link does, so the admin actually sees what they just
-    // added.
-    function openAddedMockQuestion(created) {
+    // own status pills, setMockScopeStatus, or any manual status filter), the row wouldn't match
+    // it. Rather than replace the whole list with just this one row (which used to make every
+    // other card look like it had vanished), this splices it into currentRows in position order
+    // and re-renders the real list -- same renderResults() every other change on this page already
+    // uses -- then opens it for review and scrolls it into view. If it wouldn't match the active
+    // filter, _justAdded pins it in anyway (with a note) until the next real loadResults() call.
+    async function insertAddedMockQuestion(created) {
       if (!created || !created.id) { loadResults(); return; }
-      return openSingleQuestionById(created.id, 'Just added -- showing it here regardless of the active filter.', '1 question (just added)');
+      if (duplicatesMode || reportsMode) { loadResults(); return; }
+      created._justAdded = !rowMatchesActiveFilters(created);
+      // currentRows is only sorted by mock_position when the list is actually scoped to this
+      // mock (loadResults' own sort_by switch) -- the Add button itself doesn't require that
+      // scope, so outside it this just appends rather than guessing a position in a list sorted
+      // some other way (newest-first, etc).
+      let idx = currentRows.length;
+      if (document.getElementById('filterMock').value === created.mock_name) {
+        idx = currentRows.findIndex(r => r.mock_position != null && created.mock_position != null && r.mock_position > created.mock_position);
+        if (idx === -1) idx = currentRows.length;
+      }
+      currentRows.splice(idx, 0, created);
+      totalRows += 1;
+      updateResultCountText();
+      renderPagination();
+      await startEdit(created.id);
+      const cardEl = document.getElementById(`q-card-${created.id}`);
+      if (cardEl) {
+        cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        cardEl.classList.add('q-just-added-flash');
+        setTimeout(() => cardEl.classList.remove('q-just-added-flash'), 2000);
+      }
     }
 
     async function onSubjectChange() {
@@ -2296,25 +2346,26 @@
     // itself carries mock_name/position as data attributes (not inlined into the onclick string)
     // so a mock_name with a quote or apostrophe in it can't break the handler, same reasoning as
     // publishMock/unpublishMock's own tr.dataset.mockName just below.
-    // onSaved opens the new row directly (openAddedMockQuestion, see its own comment above) instead
-    // of a plain loadResults() -- a status-scoped queue would otherwise filter the new "pending"
-    // row straight back out. Also forces the scoped counts/gaps refresh (syncMockScope(true),
-    // loadMocks()) rather than relying on loadResults()'s own syncMockScope(false) -- the
-    // mock/subject scope itself doesn't change when a question is added to it, so that cheaper
-    // path would otherwise skip the refetch and leave the new question's status out of every
-    // scoped count.
+    // onSaved splices the new row into the list in place (insertAddedMockQuestion, see its own
+    // comment above) instead of a plain loadResults() or a single-row swap -- a status-scoped
+    // queue would otherwise filter the new "pending" row straight back out, and a single-row swap
+    // used to make every other card on screen look like it had vanished. Also forces the scoped
+    // counts/gaps refresh (syncMockScope(true), loadMocks()) rather than relying on loadResults()'s
+    // own syncMockScope(false) -- the mock/subject scope itself doesn't change when a question is
+    // added to it, so that cheaper path would otherwise skip the refetch and leave the new
+    // question's status out of every scoped count.
     function openMockAddAbove(btn) {
       MockQuestionAdd.open({
         mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'above',
         addEndpoint: '/admin/mock-question-add',
-        onSaved: (created) => { openAddedMockQuestion(created); syncMockScope(true); loadMocks(); }
+        onSaved: (created) => { insertAddedMockQuestion(created); syncMockScope(true); loadMocks(); }
       });
     }
     function openMockAddBelow(btn) {
       MockQuestionAdd.open({
         mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'below',
         addEndpoint: '/admin/mock-question-add',
-        onSaved: (created) => { openAddedMockQuestion(created); syncMockScope(true); loadMocks(); }
+        onSaved: (created) => { insertAddedMockQuestion(created); syncMockScope(true); loadMocks(); }
       });
     }
 
@@ -3017,12 +3068,13 @@
       const hasStemDiagram = !!draft.diagram_url;
       const hasAnyOptionDiagram = !!(draft.option_a_diagram_url || draft.option_b_diagram_url || draft.option_c_diagram_url || draft.option_d_diagram_url);
       return `
-        <div class="question-card">
+        <div class="question-card" id="q-card-${escapeHtml(q.id)}">
           <div class="q-meta">
             <span class="q-year">${q.year || ''}</span>
             ${subjectLabelHtml(q)}
             ${q.chapter ? `<span>${escapeHtml(q.chapter)}</span>` : ''}
           </div>
+          ${q._justAdded ? '<div class="q-just-added-note">Shown because it was just added -- it may not match the active filter. This note clears once the filter changes.</div>' : ''}
           <div class="q-edit-field">
             <div class="q-edit-label-row"><label>Question</label><button type="button" class="formula-btn" onclick="openFormulaEditor(this)">∑ Formula</button></div>
             <textarea data-field="question" rows="3" oninput="autoResizeTextarea(this); updateEditFieldPreview(this)">${escapeHtml(q.question)}</textarea>
@@ -3237,7 +3289,7 @@
         ? `<div class="dup-delete-error">Delete failed: ${escapeHtml(dupDeleteErrors[q.id])}</div>`
         : '';
       return `
-        <div class="question-card">
+        <div class="question-card" id="q-card-${escapeHtml(q.id)}">
           ${selectCheckboxHtml}
           ${dupDeleteErrorHtml}
           <div class="q-meta">
@@ -3253,6 +3305,7 @@
             </div>
             ${reviewUploadMetaHtml(q) ? `<div class="q-meta-secondary">${reviewUploadMetaHtml(q)}</div>` : ''}
           </div>
+          ${q._justAdded ? '<div class="q-just-added-note">Shown because it was just added -- it may not match the active filter. This note clears once the filter changes.</div>' : ''}
           <div class="q-text">${parseWithMath(q.question)}</div>
           ${q.diagram_url ? `<img class="q-diagram-img" src="${escapeHtml(q.diagram_url)}">` : ''}
           <div class="q-options">${opts}</div>

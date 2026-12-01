@@ -79,6 +79,11 @@
 
   .q-block { background: #111; border: 1px solid #1e1e1e; border-radius: 10px; padding: 16px; margin-bottom: 14px; }
   .q-block.is-saved { opacity: 0.55; }
+  /* A card just inserted via "Add question above/below" (insertAddedFixRow) -- a brief outline
+     flash so it's easy to spot after scrollIntoView. */
+  @keyframes qJustAddedFlash { 0%, 45% { box-shadow: 0 0 0 2px #4f8ef7; } 100% { box-shadow: 0 0 0 2px transparent; } }
+  .q-just-added-flash { animation: qJustAddedFlash 2s ease-out; }
+  .q-just-added-note { font-size: 11px; color: #4f8ef7; margin-bottom: 8px; }
   .q-block.is-flagged { border-color: #ef444470; }
   .q-crop-image { float: left; max-width: 220px; margin: 0 14px 10px 0; border: 1px solid #2a2a2a; border-radius: 8px; display: block; }
   .q-block-header { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
@@ -2527,7 +2532,10 @@
     if (!mockMode) return rows;
     const sel = document.getElementById(selectId);
     const chosen = sel ? sel.value : '';
-    const filtered = chosen ? rows.filter(r => r.mock_name === chosen) : rows;
+    // A row pinned in by insertAddedFixRow (_justAdded) stays visible even under a different
+    // mock_name filter -- same "shown regardless of the active filter" rule admin-pyq-preview.html
+    // applies, so switching the mock dropdown is the only thing that clears it (see renderFixList).
+    const filtered = chosen ? rows.filter(r => r.mock_name === chosen || r._justAdded) : rows;
     return [...filtered].sort((a, b) => (a.mock_position ?? 9999) - (b.mock_position ?? 9999));
   }
 
@@ -2537,23 +2545,45 @@
   // populateMockFilter just above, which reads mock_name back off a <select>, not a template
   // string). currentUploaderName is this page's existing "Who is uploading?" picker -- the same
   // attribution label every other save on this page already sends.
-  // loadFixList() here only refreshes the needs-fix badge/count -- the new row itself always
-  // starts review_status "pending" (not needs_fix), so it never appears in this list, by design.
-  // mock-question-add.js's own success message is what actually tells the contractor the save
-  // went through; without it this looked exactly like Save did nothing.
+  // The new row itself always starts review_status "pending" (not needs_fix), so a real
+  // loadFixList() refetch would never include it -- insertAddedFixRow pins it into fixRows
+  // in place instead, with a note, so Save is never silent and nothing else in the list moves.
   function openMockAddAbove(btn) {
     MockQuestionAdd.open({
       mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'above',
       addEndpoint: '/contractor/mock-question-add', extraFields: { uploader_name: currentUploaderName },
-      onSaved: () => loadFixList()
+      onSaved: (created) => insertAddedFixRow(created)
     });
   }
   function openMockAddBelow(btn) {
     MockQuestionAdd.open({
       mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'below',
       addEndpoint: '/contractor/mock-question-add', extraFields: { uploader_name: currentUploaderName },
-      onSaved: () => loadFixList()
+      onSaved: (created) => insertAddedFixRow(created)
     });
+  }
+
+  // Splices a just-added mock question into fixRows in position order and re-renders the Needs
+  // fix list in place -- see openMockAddAbove's comment above for why a plain loadFixList() can
+  // never show it. _justAdded both marks the explainer note (fixCardHtml) and keeps the row
+  // visible under filterAndSortRows regardless of the mock dropdown, until the next real
+  // loadFixList() (a genuine needs_fix row never carries this flag, so this never promotes a real
+  // needs_fix row across mock filters).
+  function insertAddedFixRow(created) {
+    if (!created || !created.id) { loadFixList(); return; }
+    created._justAdded = true;
+    // filterAndSortRows always re-sorts by mock_position for display, so the raw array order
+    // here doesn't matter -- appending is enough.
+    fixRows.push(created);
+    fixImages[created.id] = Object.fromEntries(FIX_IMAGE_FIELDS.map(([f]) => [f, created[f] || null]));
+    populateMockFilter('fixListMockFilter', fixRows);
+    renderFixList();
+    const cardEl = document.getElementById('fix-card-' + created.id);
+    if (cardEl) {
+      cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      cardEl.classList.add('q-just-added-flash');
+      setTimeout(() => cardEl.classList.remove('q-just-added-flash'), 2000);
+    }
   }
 
   async function loadFixList() {
@@ -2579,8 +2609,11 @@
 
   function updateFixButton() {
     const btn = document.getElementById('fixListBtn');
-    btn.textContent = fixRows.length ? `Needs fix (${fixRows.length})` : 'Needs fix';
-    btn.classList.toggle('has-fixes', fixRows.length > 0);
+    // A _justAdded row (insertAddedFixRow) is pending, not needs_fix -- it shouldn't inflate the
+    // badge that's supposed to tell the contractor how many real fixes are outstanding.
+    const realCount = fixRows.filter(r => !r._justAdded).length;
+    btn.textContent = realCount ? `Needs fix (${realCount})` : 'Needs fix';
+    btn.classList.toggle('has-fixes', realCount > 0);
   }
 
   function openFixList() {
@@ -2698,7 +2731,8 @@
     return `
       <div class="q-block" id="fix-card-${r.id}">
         ${r.source === 'mock' ? `<div style="font-size:11px;color:#888;margin-bottom:6px;">Mock: ${escapeHtml(r.mock_name || '')}${r.mock_position != null ? ' · position ' + r.mock_position : ''}</div>` : ''}
-        <div class="fix-note"><b>Reviewer's note:</b> ${escapeHtml(r.review_note || '(no note)')}</div>
+        ${r._justAdded ? '<div class="q-just-added-note">Shown because it was just added -- it is pending, not actually needs_fix. This note clears once you reopen the Needs fix list.</div>' : `
+        <div class="fix-note"><b>Reviewer's note:</b> ${escapeHtml(r.review_note || '(no note)')}</div>`}
         <div class="q-meta-grid" style="grid-template-columns: 1fr 1fr 90px 90px; margin-bottom:10px;">
           <div class="q-field"><label>Subject</label>
             <select id="fix-subject-${r.id}" onchange="onFixSubjectChange('${r.id}')">

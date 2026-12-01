@@ -121,6 +121,45 @@ async def main():
         pos = await server.admin_mock_question_positions(mock_name=MOCK_NAME, _=None)
         check("positions_used reflects exactly the three real rows written above",
               set(pos.get("positions_used", [])) == {1, 2, 3}, pos)
+
+        # ---- data-loss check: adding a question must never touch any existing row ----
+        # Fills positions 5 and 6 (4 stays open, deliberately), snapshots every field an admin
+        # would notice if it changed, adds a question at 4 through the same function the page's
+        # endpoint calls, then re-fetches and diffs. This is the live-DB check for the bug report
+        # that "Add question above/below" made a neighbouring row disappear -- confirms the row
+        # itself was always intact (the disappearance was a front-end rendering bug, fixed in
+        # admin-pyq-preview.html/contractor-pdf-review.html's insertAddedMockQuestion/
+        # insertAddedFixRow), and guards against any future change to the insert path (an
+        # on_conflict/upsert, a position-shift, a unique-index side effect) actually touching data.
+        for extra_pos, qnum in ((5, 50), (6, 60)):
+            r = await server.admin_mock_question_add(add_request(server, mock_position=extra_pos, correct_answer="C"), _=None)
+            check(f"seed add at position {extra_pos} succeeds", "created" in r, r)
+            if "created" in r:
+                created_ids.append(r["created"]["id"])
+
+        def snapshot(rows):
+            return {
+                row["id"]: (row.get("mock_position"), row.get("question"), row.get("option_a"),
+                            row.get("option_b"), row.get("option_c"), row.get("option_d"),
+                            row.get("review_status"), row.get("correct_answer"), row.get("diagram_url"))
+                for row in rows
+            }
+
+        before_rows = await server._pyq_mock_rows(MOCK_NAME)
+        before = snapshot(before_rows)
+        check("5 rows present before the position-4 add", len(before) == 5, sorted(before))
+
+        r4 = await server.admin_mock_question_add(add_request(server, mock_position=4, correct_answer="D"), _=None)
+        check("add at position 4 succeeds", "created" in r4, r4)
+        if "created" in r4:
+            created_ids.append(r4["created"]["id"])
+
+        after_rows = await server._pyq_mock_rows(MOCK_NAME)
+        after = snapshot(after_rows)
+        check("exactly one new row after the position-4 add", len(after) == len(before) + 1, sorted(after))
+        unchanged = all(id_ in after and after[id_] == snap for id_, snap in before.items())
+        check("all 5 pre-existing rows are byte-for-byte unchanged (no update/replace/move/delete)",
+              unchanged, "a pre-existing row was altered or removed by the add")
     finally:
         await cleanup(server, created_ids)
         await server.async_client.aclose()
