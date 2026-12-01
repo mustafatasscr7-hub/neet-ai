@@ -14799,6 +14799,21 @@ def _occupied_mock_positions(rows: list) -> set:
 def _free_mock_positions(taken: set) -> list:
     return sorted(set(range(1, 181)) - taken)
 
+# One lock per mock_name, created lazily -- serializes the read-check-insert below so two
+# concurrent "Add question above/below" submissions for the same mock (confirmed live: without
+# this, both can pass the occupied-position check before either one's insert lands, creating two
+# rows at the same mock_position) can't both win the same free slot. Scoped per mock_name, not
+# global, so unrelated mocks are never blocked by each other. Same single-process-worker caveat as
+# _scan_jobs above -- this does not protect against two separate server processes/replicas.
+_mock_add_locks: dict = {}
+
+def _get_mock_add_lock(mock_name: str) -> asyncio.Lock:
+    lock = _mock_add_locks.get(mock_name)
+    if lock is None:
+        lock = asyncio.Lock()
+        _mock_add_locks[mock_name] = lock
+    return lock
+
 async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str, default_uploader_name: Optional[str]):
     """Shared by both endpoints below. uploaded_by ("admin"/"contractor") always comes from which
     key authenticated the request, never the body -- same rule admin_pyq_bulk_create's role
@@ -14825,12 +14840,6 @@ async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str,
         if body.uploader_name not in PYQ_UPLOADER_NAMES:
             return {"error": "Invalid uploader name"}
         uploader_name = body.uploader_name
-    try:
-        existing = await _pyq_mock_rows(name)
-    except RuntimeError as e:
-        return {"error": str(e)}
-    if body.mock_position in _occupied_mock_positions(existing):
-        return {"error": f'Position {body.mock_position} is already used in "{name}". Choose a free position.'}
     item = {
         "subject": _mock_subject_for_position(body.mock_position),
         "question": question,
@@ -14849,11 +14858,20 @@ async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str,
         item["diagram_url"] = body.diagram_url
         item["has_diagram"] = True
     try:
-        resp = await async_client.post(
-            f"{SUPABASE_URL}/rest/v1/pyq",
-            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
-            json=item
-        )
+        # Holds the position check and the insert together under one lock -- see
+        # _get_mock_add_lock's own comment for why this is needed.
+        async with _get_mock_add_lock(name):
+            try:
+                existing = await _pyq_mock_rows(name)
+            except RuntimeError as e:
+                return {"error": str(e)}
+            if body.mock_position in _occupied_mock_positions(existing):
+                return {"error": f'Position {body.mock_position} is already used in "{name}". Choose a free position.'}
+            resp = await async_client.post(
+                f"{SUPABASE_URL}/rest/v1/pyq",
+                headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+                json=item
+            )
         if resp.status_code >= 400:
             return {"error": resp.text}
         created = resp.json()[0]

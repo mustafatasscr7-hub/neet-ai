@@ -122,6 +122,27 @@ async def main():
         check("positions_used reflects exactly the three real rows written above",
               set(pos.get("positions_used", [])) == {1, 2, 3}, pos)
 
+        # ---- concurrent add at the same free position (TOCTOU race) ----
+        # Confirmed live before the fix: two concurrent requests for the same free position could
+        # both pass the occupied-position check and both insert, leaving two rows at the same
+        # mock_position. _get_mock_add_lock (server.py) now serializes the check+insert per
+        # mock_name, so only one of two truly concurrent adds at the same position can win.
+        race_results = await asyncio.gather(
+            server.admin_mock_question_add(add_request(server, mock_position=7), _=None),
+            server.admin_mock_question_add(add_request(server, mock_position=7), _=None),
+        )
+        race_successes = [r for r in race_results if "created" in r]
+        race_errors = [r for r in race_results if "error" in r]
+        check("exactly one of two concurrent adds at the same position succeeds, the other gets the plain occupied-position error",
+              len(race_successes) == 1 and len(race_errors) == 1, race_results)
+        # Removed right away (not left for the final cleanup pass) so the row count the later
+        # position-4 data-loss check expects isn't thrown off by this race probe.
+        for r in race_successes:
+            await server.async_client.delete(
+                f"{server.SUPABASE_URL}/rest/v1/pyq", headers=server.ADMIN_HEADERS,
+                params={"id": f"eq.{r['created']['id']}"},
+            )
+
         # ---- data-loss check: adding a question must never touch any existing row ----
         # Fills positions 5 and 6 (4 stays open, deliberately), snapshots every field an admin
         # would notice if it changed, adds a question at 4 through the same function the page's
