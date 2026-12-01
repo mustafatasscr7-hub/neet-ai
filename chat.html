@@ -5777,11 +5777,17 @@ let selectedImages = [];
     // before the check resolves anyway. Result is cached on msgObj (keyed by version index) so a
     // version-switch or a later re-render within the same session reuses it instead of re-asking.
     async function attachAnswerActions(bubble, opts) {
-      const { searchText, chapterText, answerText, isAutoEmbed, diagramPrefetch, msgObj, versionIndex } = opts;
+      const { searchText, chapterText, answerText, isAutoEmbed, diagramPrefetch, msgObj, versionIndex, earlyAvailability } = opts;
       const cacheKey = (typeof versionIndex === 'number') ? versionIndex : 0;
       let availability = msgObj && msgObj._availabilityCache && msgObj._availabilityCache[cacheKey];
       if (!availability) {
-        availability = await fetchReplyAvailability(searchText, answerText, chapterText);
+        // earlyAvailability (live-stream call site only) was started mid-stream, as soon as the
+        // answer's Chapter: line closed -- see chapterHeaderClosed above -- so by the time the
+        // rest of the answer has finished streaming this is usually already resolved. Falling
+        // back to a fresh fetchReplyAvailability call (today's behavior) whenever it wasn't
+        // started (a conversational-looking reply with no Chapter: line, or a non-streaming
+        // render path like history reload/version-switch, neither of which pass it).
+        availability = await (earlyAvailability || fetchReplyAvailability(searchText, answerText, chapterText));
         if (msgObj) {
           msgObj._availabilityCache = msgObj._availabilityCache || {};
           msgObj._availabilityCache[cacheKey] = availability;
@@ -9595,6 +9601,28 @@ function plainTextFromMarkdown(text) {
         let diagramPrefetch = null;
         let isAutoEmbed = false;
 
+        // Diagram/PYQ availability prefetch: starts the /reply-availability round trip (the
+        // network call attachAnswerActions below used to only start AFTER the whole answer had
+        // finished streaming, which is what made the button appear late) the moment the answer's
+        // own "Chapter:" header line has fully arrived, instead of waiting for the entire reply.
+        // That header line is always written first (same assumption renderStreamingText's
+        // per-tick metaHtml swap above already relies on), so by the time the rest of the answer
+        // has streamed in -- normally several more seconds -- this fetch has usually already
+        // resolved, and attachAnswerActions below just reads the settled result instead of
+        // starting a fresh fetch and making the student wait for it.
+        let earlyAvailabilityPromise = null;
+        let earlyAvailabilityStarted = false;
+        // Mirrors server.py's DIAGRAM_CHAPTER_LINE_RE stop-at-newline semantics (`chapter:\s*(.+)`,
+        // not DOTALL, so it stops at the first '\n'): true only once a newline exists somewhere
+        // after the first "chapter:" occurrence in the streamed-so-far text, meaning both
+        // extractAnswerMeta's chapterText here and the server's own extract_chapter_candidate are
+        // already at their final value and can only ever re-derive the exact same result from any
+        // longer prefix of the same text -- safe to fetch on, never a value that could still change.
+        function chapterHeaderClosed(text) {
+          const idx = text.search(/chapter:/i);
+          return idx !== -1 && text.indexOf('\n', idx) !== -1;
+        }
+
         while (true) {
           if (streamController && streamController.signal.aborted) break;
           const { done, value, preDecoded } = await nextChunk();
@@ -9695,6 +9723,16 @@ function plainTextFromMarkdown(text) {
               // already brings the new response into view; repeating it on every throttled render
               // tick as more tokens arrive would keep dragging the student down instead of letting
               // them read from the top of the answer or scroll freely while it streams.
+              if (!earlyAvailabilityStarted) {
+                const soFar = stripStreamErrorMarker(fullText).text;
+                if (chapterHeaderClosed(soFar)) {
+                  const { chapterText: earlyChapterText } = extractAnswerMeta(soFar);
+                  if (earlyChapterText) {
+                    earlyAvailabilityStarted = true;
+                    earlyAvailabilityPromise = fetchReplyAvailability(pyqSearchText, soFar, earlyChapterText);
+                  }
+                }
+              }
             }
             // Yielding here is only to let the browser get a paint in between throttled
             // renders above, not to pace the reveal -- doing it every character (previously
@@ -10058,6 +10096,7 @@ function plainTextFromMarkdown(text) {
             answerText: fullText,
             isAutoEmbed,
             diagramPrefetch,
+            earlyAvailability: earlyAvailabilityPromise,
             msgObj: aiMsg,
             versionIndex: aiMsg.activeVersionIndex
           });

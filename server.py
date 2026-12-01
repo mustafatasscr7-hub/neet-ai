@@ -4585,8 +4585,14 @@ async def search_pyq(query: str, limit: int = 5, chapter: str = ""):
         above = [r for r in rows if r.get("similarity", 0) >= threshold]
         return (await _backfill_pyq_chapters(above, headers))[:count]
 
+    _t_embed0 = time.monotonic() if REPLY_AVAILABILITY_TIMING_LOG else None
     embedding = await _embed(query)
+    if REPLY_AVAILABILITY_TIMING_LOG:
+        print(f"TIMING search_pyq embed={time.monotonic() - _t_embed0:.3f}s", flush=True)
+    _t_rpc0 = time.monotonic() if REPLY_AVAILABILITY_TIMING_LOG else None
     rows, raw_top_score = await _raw_rows(embedding)
+    if REPLY_AVAILABILITY_TIMING_LOG:
+        print(f"TIMING search_pyq raw_rpc={time.monotonic() - _t_rpc0:.3f}s rows={len(rows) if rows is not None else 'None'}", flush=True)
     # Failed lookup (rows None, e.g. HTTP 500): retried once with the same embedding, never the
     # merge-variant fan-out below -- same rule as _match_with_merge_fallback. If the retry fails
     # too, the semantic tiers are skipped and only the chapter lookup at the end runs.
@@ -9324,16 +9330,26 @@ async def diagram_match(req: DiagramMatchRequest, _: None = Depends(rate_limit(1
 # two buttons themselves run on click -- so a button this reports available for can never open
 # to an empty result. The two legs are independent of each other, hence gather rather than
 # sequential awaits.
+# Opt-in step timing for diagnosing /reply-availability latency (never on by default -- this is
+# a diagnostic, not a production log line). Logs only durations and the match type/counts, never
+# question text, so it's safe to leave set in a shared environment.
+REPLY_AVAILABILITY_TIMING_LOG = os.getenv("REPLY_AVAILABILITY_TIMING_LOG", "false").strip().lower() == "true"
+
 @app.post("/reply-availability")
 async def reply_availability(req: ReplyAvailabilityRequest, _: None = Depends(rate_limit(40, 60))):
+    t0 = time.monotonic() if REPLY_AVAILABILITY_TIMING_LOG else None
     try:
         diagram_rows, pyq_result = await asyncio.gather(
             _diagram_match_rows(req.text, req.answer),
             search_pyq(req.pyq_text or req.text, chapter=req.chapter),
         )
-        pyq_rows, _match_type = pyq_result
+        pyq_rows, match_type = pyq_result
+        if REPLY_AVAILABILITY_TIMING_LOG:
+            print(f"TIMING reply-availability total={time.monotonic() - t0:.3f}s match_type={match_type} pyq_count={len(pyq_rows)} has_diagram={bool(diagram_rows)}", flush=True)
         return {"has_diagram": bool(diagram_rows), "pyq_count": len(pyq_rows)}
     except Exception:
+        if REPLY_AVAILABILITY_TIMING_LOG:
+            print(f"TIMING reply-availability total={time.monotonic() - t0:.3f}s error", flush=True)
         return {"has_diagram": False, "pyq_count": 0}
 
 # Powers diagram-library.html's browsable gallery -- the student-facing counterpart to
