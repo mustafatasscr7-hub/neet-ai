@@ -332,19 +332,13 @@ def test_preview_does_not_write():
     check("no write call touched ncert_sections during preview", write_calls == [], write_calls)
 
 
-def test_preview_includes_verify():
-    print("\n# Preview includes the verify-against-PDF classification (real vs harmless differences)")
+def test_preview_never_runs_crosscheck():
+    print("\n# Preview never runs the PDF text cross-check any more (removed from the admin page)")
     tc, fake = setup()
-    res = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": good_chapter_pdf_b64()}, headers={"X-Admin-Key": ADMIN_KEY})
-    data = res.json()
-    verify = data.get("verify") or {}
-    check("verify block is present", bool(verify), data)
-    check("a clean round-tripped chapter passes the cross-check", verify.get("status") == "PASS", verify)
-    check("no differences at all", verify.get("differences") == [], verify)
-    check("counts.real is 0", (verify.get("counts") or {}).get("real") == 0, verify)
-    check("coverage_pct is a positive number", isinstance(verify.get("coverage_pct"), (int, float)) and verify["coverage_pct"] > 0, verify)
-    check("verify is not run for a chapter that already failed validate_chapter",
-          tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": bad_chapter_pdf_b64()}, headers={"X-Admin-Key": ADMIN_KEY}).json().get("verify") is None)
+    data = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": good_chapter_pdf_b64()}, headers={"X-Admin-Key": ADMIN_KEY}).json()
+    check("verify is None for a clean chapter", data.get("verify") is None, data)
+    data2 = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": bad_chapter_pdf_b64()}, headers={"X-Admin-Key": ADMIN_KEY}).json()
+    check("verify is None for a chapter that fails validate_chapter too", data2.get("verify") is None, data2)
 
 
 def test_size_cap():
@@ -582,15 +576,15 @@ def test_keyword_cap_enforced_across_concurrent_batches():
 
 
 def _preview_with_fake_verify_fail(tc, fake_fail):
-    """Creates a fresh preview with ncert_verify_mod.verify_text_coverage patched to return
-    fake_fail for the duration of the /preview call only -- shared by the two tests below."""
+    """Creates a fresh preview and seeds its in-memory verify result directly -- /preview itself
+    never runs the cross-check any more (see test_preview_never_runs_crosscheck), so this stands in
+    for what /admin/ncert-content/preview/reverify (still live, just unused by the admin page)
+    would have left in the preview cache. Shared by the two tests below, which exercise Apply's
+    handling of a preview that already carries a FAIL verify result."""
     pdf = good_chapter_pdf_b64()
-    orig_verify = server.ncert_verify_mod.verify_text_coverage
-    server.ncert_verify_mod.verify_text_coverage = lambda pdf_bytes, sections: dict(fake_fail)
-    try:
-        return tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY}).json()["preview_id"]
-    finally:
-        server.ncert_verify_mod.verify_text_coverage = orig_verify
+    preview_id = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY}).json()["preview_id"]
+    server._ncert_content_previews[preview_id]["verify"] = dict(fake_fail)
+    return preview_id
 
 
 FAKE_VERIFY_FAIL = {
@@ -644,13 +638,13 @@ def test_apply_still_accepts_old_override_verify_fail_flag():
 
 
 def test_verify_endpoint_checks_existing_chapter_and_stamps_log():
-    print("\n# 'Verify against PDF' checks an already-loaded chapter and stamps the log row")
+    print("\n# 'Verify against PDF' (kept, unused by the admin page) checks an already-loaded chapter and stamps the log row")
     tc, fake = setup()
     pdf = good_chapter_pdf_b64()
     preview_id = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY}).json()["preview_id"]
     tc.post("/admin/ncert-content/apply", json={"preview_id": preview_id}, headers={"X-Admin-Key": ADMIN_KEY})
-    check("coverage_pct was stored by Apply", fake.chapter_log.rows[0].get("coverage_pct") is not None, fake.chapter_log.rows)
-    original_coverage = fake.chapter_log.rows[0]["coverage_pct"]
+    check("coverage_pct stays null after a normal Apply (preview no longer runs the cross-check)", fake.chapter_log.rows[0].get("coverage_pct") is None, fake.chapter_log.rows)
+    original_coverage = fake.chapter_log.rows[0].get("coverage_pct")
 
     res = tc.post("/admin/ncert-content/verify", json={"class": "11", "subject": "Biology", "chapter": "THE LIVING WORLD", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY})
     data = res.json()
@@ -661,7 +655,7 @@ def test_verify_endpoint_checks_existing_chapter_and_stamps_log():
     log_row = fake.chapter_log.rows[0]
     check("the existing log row's verify_status is stamped", log_row.get("verify_status") == "PASS", log_row)
     check("verified_at is stamped", log_row.get("verified_at") is not None, log_row)
-    check("coverage_pct from the original Apply is untouched by Verify", log_row.get("coverage_pct") == original_coverage, (log_row, original_coverage))
+    check("coverage_pct is still untouched by Verify (stays null)", log_row.get("coverage_pct") == original_coverage, (log_row, original_coverage))
 
 
 def test_verify_endpoint_no_such_chapter():
@@ -770,7 +764,7 @@ def test_mark_ok_persists_and_only_resolves_its_own_difference():
 
 
 def test_list_surfaces_coverage_and_verify_status():
-    print("\n# The chapters list surfaces coverage_pct, verify_status and verified_at")
+    print("\n# coverage_pct/verify_status/verified_at stay null after a normal preview+apply (no more automatic cross-check); the kept-but-unused /verify endpoint still stamps verify_status/verified_at directly")
     tc, fake = setup()
     pdf = good_chapter_pdf_b64()
     preview_id = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY}).json()["preview_id"]
@@ -778,14 +772,15 @@ def test_list_surfaces_coverage_and_verify_status():
 
     data = tc.get("/admin/ncert-content", headers={"X-Admin-Key": ADMIN_KEY}).json()
     chapter = data["chapters"][0]
-    check("coverage_pct is surfaced", isinstance(chapter.get("coverage_pct"), (int, float)), chapter)
-    check("verify_status is PASS", chapter.get("verify_status") == "PASS", chapter)
-    check("verified_at is set", chapter.get("verified_at") is not None, chapter)
+    check("coverage_pct stays null (preview no longer runs the cross-check)", chapter.get("coverage_pct") is None, chapter)
+    check("verify_status stays null", chapter.get("verify_status") is None, chapter)
+    check("verified_at stays null", chapter.get("verified_at") is None, chapter)
 
     tc.post("/admin/ncert-content/verify", json={"class": "11", "subject": "Biology", "chapter": "THE LIVING WORLD", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY})
     data2 = tc.get("/admin/ncert-content", headers={"X-Admin-Key": ADMIN_KEY}).json()
     chapter2 = data2["chapters"][0]
-    check("coverage_pct is unchanged by a later Verify call", chapter2.get("coverage_pct") == chapter.get("coverage_pct"), (chapter, chapter2))
+    check("the kept /verify endpoint still stamps verify_status directly", chapter2.get("verify_status") == "PASS", chapter2)
+    check("verify never sets coverage_pct (only the old PDF-route Apply did, and that path is gone now)", chapter2.get("coverage_pct") is None, chapter2)
 
     fake.table.insert({"class": "11", "subject": "Physics", "chapter": "Motion", "heading": "1.1 X", "ordinal": 0, "text": "x", "word_count": 5})
     data3 = tc.get("/admin/ncert-content", headers={"X-Admin-Key": ADMIN_KEY}).json()
@@ -1019,7 +1014,7 @@ def test_chapters_sorted_by_loaded_time_newest_first():
 def main():
     test_admin_auth()
     test_preview_does_not_write()
-    test_preview_includes_verify()
+    test_preview_never_runs_crosscheck()
     test_size_cap()
     test_validation_failure_blocks_apply()
     test_apply_writes_and_overwrite_replaces_safely()

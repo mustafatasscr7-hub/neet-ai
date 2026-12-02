@@ -1,12 +1,10 @@
 // Tests for admin-ncert-content.html's fully client-side preview-mode section editor
-// (jsApplySectionEditAction, jsValidateSectionsLocal, runLocalSectionEdit) and the explicit
-// "Verify against PDF" action (verifyPreviewAgainstPdf) -- the fix for Save/Delete/Merge/Move/
-// Insert on the upload preview showing "This preview has expired or was not found" once the
-// server's in-memory preview cache is gone (30-minute TTL, 5-session eviction, or a Railway
-// restart/redeploy). Section edits now run entirely in the browser against synthetic text only
-// (never real NCERT content) and never touch the network; only the final Apply and the explicit
-// "Verify against PDF" action still call the server, and the latter re-sends the PDF's own bytes
-// instead of depending on a stored preview_id.
+// (jsApplySectionEditAction, jsValidateSectionsLocal, runLocalSectionEdit) -- the fix for
+// Save/Delete/Merge/Move/Insert on the upload preview showing "This preview has expired or was
+// not found" once the server's in-memory preview cache is gone (30-minute TTL, 5-session
+// eviction, or a Railway restart/redeploy). Section edits now run entirely in the browser against
+// synthetic text only (never real NCERT content) and never touch the network; only the final
+// Apply still calls the server.
 //
 // Extracted straight out of the real HTML via Node's vm module, same pattern as
 // test-ncert-content-draft-restore.js -- no copy-pasted duplicate of the logic to drift out of
@@ -33,10 +31,6 @@ const wordCountSource = extract('  function wordCount(text) {', '  function rend
 const editSource = extract(
   '  // ---------------- Preview-mode section edits: fully client-side ----------------',
   '  async function postSectionEdit(mode, action, index, heading, text) {',
-);
-const verifySource = extract(
-  '  // Explicit "Verify against PDF" for the upload preview',
-  '  function renderPreview(data) {',
 );
 
 let passed = 0, failed = 0;
@@ -238,84 +232,8 @@ const THREE_GOOD_SECTIONS = [
     assert.strictEqual(result.section_count, 2);
     assert(result.flags.some(f => /only 2 heading/.test(f)), result.flags);
   });
-
-  // -------------------------------------------------------------------------
-  // Part 2: verifyPreviewAgainstPdf -- the one preview-mode action that DOES call the server, and
-  // must re-send the PDF's own bytes (currentPreview.pdfBase64) plus the current sections, rather
-  // than depending solely on a preview_id the server may have long since lost.
-  // -------------------------------------------------------------------------
-
-  console.log('verifyPreviewAgainstPdf');
-
-  await test('sends the PDF\'s own bytes and current sections, not just a preview_id', async () => {
-    let captured = null;
-    const { mod } = makeVerifyModule(async (url, opts) => {
-      captured = { url, body: JSON.parse(opts.body) };
-      return { ok: true, status: 200, json: async () => ({ preview_id: 'stale-id', verify: { status: 'PASS' } }) };
-    });
-    mod.setCurrentPreview({
-      preview_id: 'stale-id', pdfBase64: 'ZmFrZS1wZGYtYnl0ZXM=', // "fake-pdf-bytes", never a real PDF
-      class: '11', subject: 'Biology', chapter_title: 'A Synthetic Chapter',
-      sections: [{ heading: '1.1 X', text: 'y' }],
-    });
-
-    await mod.verifyPreviewAgainstPdf();
-
-    assert(captured, 'fetch was never called');
-    assert(captured.url.endsWith('/admin/ncert-content/preview/reverify'));
-    assert.strictEqual(captured.body.data, 'ZmFrZS1wZGYtYnl0ZXM=');
-    assert.strictEqual(captured.body.preview_id, 'stale-id');
-    assert.deepStrictEqual(captured.body.sections, [{ heading: '1.1 X', text: 'y' }]);
-    assert.strictEqual(mod.getCurrentPreview().verify.status, 'PASS');
-  });
-
-  await test('still works (sends data+sections) even when the preview_id is already known-gone', async () => {
-    // Simulates the stub-server contract from the task: "a stub server that returns 404 for every
-    // preview id" -- the server-side cache is treated as already gone before this call is even
-    // made, so the only thing that can make this succeed is the client's own data/sections.
-    let captured = null;
-    const { mod } = makeVerifyModule(async (url, opts) => {
-      captured = JSON.parse(opts.body);
-      // A real server would use captured.data/sections here since no preview exists for this id.
-      return { ok: true, status: 200, json: async () => ({ preview_id: '', verify: { status: 'PASS' } }) };
-    });
-    mod.setCurrentPreview({
-      preview_id: 'this-id-is-404-on-the-server', pdfBase64: 'cGRmLWJ5dGVz',
-      class: '12', subject: 'Chemistry', chapter_title: 'Another Synthetic Chapter',
-      sections: [{ heading: '2.1 Y', text: 'z' }],
-    });
-    await mod.verifyPreviewAgainstPdf();
-    assert.strictEqual(captured.data, 'cGRmLWJ5dGVz');
-    assert.strictEqual(captured.sections.length, 1);
-  });
-
-  await test('a plain server error is shown and does not throw', async () => {
-    const { mod, statusEl } = makeVerifyModule(async () => ({ ok: true, status: 200, json: async () => ({ error: 'This preview has expired or was not found. Upload and preview the PDF again.' }) }));
-    mod.setCurrentPreview({ preview_id: '', pdfBase64: '', class: '11', subject: 'Biology', chapter_title: 'X', sections: [] });
-    await mod.verifyPreviewAgainstPdf();
-    assert.strictEqual(statusEl.textContent, 'This preview has expired or was not found. Upload and preview the PDF again.');
-  });
 })().then(() => {
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed) process.exit(1);
 });
-
-function makeVerifyModule(fetchImpl) {
-  const calls = { logout: 0, refreshPreviewBanner: 0 };
-  const statusEl = { textContent: '' };
-  const sandbox = {
-    console, JSON,
-    fetch: fetchImpl,
-    API_BASE: 'https://stub.test',
-    document: { getElementById(id) { return id === 'previewVerifyStatus' ? statusEl : { textContent: '' }; } },
-    authHeaders(extra) { return Object.assign({ 'X-Admin-Key': 'stub-key' }, extra || {}); },
-    describeHttpError: async (res) => `HTTP ${res.status}`,
-    logout() { calls.logout++; },
-    refreshPreviewBanner() { calls.refreshPreviewBanner++; },
-  };
-  vm.createContext(sandbox);
-  const wrapped = `(function() { let currentPreview = null;\n${verifySource}\nreturn { verifyPreviewAgainstPdf, getCurrentPreview: () => currentPreview, setCurrentPreview: (v) => { currentPreview = v; } }; })()`;
-  const mod = vm.runInContext(wrapped, sandbox, { filename: 'admin-ncert-content.html (extracted verify block)' });
-  return { mod, calls, statusEl };
-}
 

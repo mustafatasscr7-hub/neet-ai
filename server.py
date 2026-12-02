@@ -16889,8 +16889,10 @@ async def _log_ncert_chapter_event(cls: str, subject: str, chapter: str, source:
     predates this table.
 
     verify: the dict ncert_verify.verify_text_coverage returned for this same Apply (see
-    ncert_chapter_verify.sql) -- None for events that never ran a PDF cross-check (manual section
-    add/edit)."""
+    ncert_chapter_verify.sql) -- None for events that never ran a PDF cross-check. Always None for
+    a normal preview+Apply now (the admin page's preview step no longer runs the cross-check at
+    all); still non-None only if a preview's in-memory cache happens to carry a verify result left
+    behind by the kept-but-unused /admin/ncert-content/preview/reverify endpoint."""
     row = {
         "class": cls, "subject": subject, "chapter": chapter, "source": source,
         "keywords_cost_usd": round(cost, 6), "model_calls": model_calls, "model": model,
@@ -17289,23 +17291,11 @@ async def admin_ncert_content_preview(request: Request, _: None = Depends(verify
     chapter_title = result["chapter_title"]
     exists = await _ncert_content_chapter_exists(cls, subject, chapter_title) if chapter_title else False
 
-    # The text cross-check only runs once the chapter has already cleared validate_chapter's own
-    # flags -- same gating order as ncert_ingest.py's CLI. A chapter the admin can't apply anyway
-    # (missing title, too few headings, ...) doesn't need a second report explaining why not.
-    verify = None
-    if not result["flags"]:
-        try:
-            verify = await loop.run_in_executor(None, ncert_verify_mod.verify_text_coverage, pdf_bytes, result["sections"])
-            decided_keys = await _ncert_verify_decided_keys(cls, subject, chapter_title) if chapter_title else set()
-            _apply_verify_decisions(verify, decided_keys)
-        except Exception as e:
-            print(f"ADMIN NCERT CONTENT PREVIEW ERROR: {e}", flush=True)
-            verify = {
-                "status": "FAIL", "summary": "Could not run the text cross-check.",
-                "total_words": 0, "kept_words": 0, "coverage_pct": 0.0, "word_diff": 0, "word_diff_pct": 0.0,
-                "dropped_lines_count": 0, "differences": [], "counts": {"real": 0, "harmless": 0, "by_type": {}},
-            }
-
+    # No PDF text cross-check here any more -- admin-ncert-content.html no longer has a "Verify
+    # against PDF" action, and running it on every preview only added latency with nothing left to
+    # show it to. "verify" stays in the preview cache and the response, always None, only so an
+    # old cached page (and the still-live /admin/ncert-content/verify, /preview/reverify,
+    # /preview/edit endpoints, which do still compute it on their own) keep working unchanged.
     now = time.time()
     _prune_ncert_content_previews(now)
     _evict_oldest_ncert_content_preview_if_full()
@@ -17313,7 +17303,7 @@ async def admin_ncert_content_preview(request: Request, _: None = Depends(verify
     _ncert_content_previews[preview_id] = {
         "class": cls, "subject": subject, "chapter_title": chapter_title,
         "sections": result["sections"], "flags": result["flags"], "created_at": now,
-        "pages": result["pages"], "extract_seconds": result["extract_seconds"], "verify": verify,
+        "pages": result["pages"], "extract_seconds": result["extract_seconds"], "verify": None,
         "pdf_bytes": pdf_bytes, "edited": False,
     }
     avg_section_cost = await _ncert_avg_section_cost()
@@ -17322,7 +17312,7 @@ async def admin_ncert_content_preview(request: Request, _: None = Depends(verify
         "preview_id": preview_id, "class": cls, "subject": subject, "chapter_title": chapter_title,
         "sections": result["sections"], "flags": result["flags"], "words": result["words"],
         "section_count": result["section_count"], "exists": exists, "estimated_cost": estimated_cost,
-        "verify": verify,
+        "verify": None,
     }
 
 async def _ncert_content_generate_keywords_concurrent(sections, cap: float, is_peak: bool, concurrency: int = None):
