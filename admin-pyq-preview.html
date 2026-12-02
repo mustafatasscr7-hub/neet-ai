@@ -2543,18 +2543,8 @@
       const wrap = document.getElementById('mockSubjectTabs');
       const mockName = document.getElementById('filterMock').value;
       const mock = mockName ? mocksData.find(m => m.mock_name === mockName) : null;
-      if (!mock) { wrap.innerHTML = ''; return; }
       const activeSubject = document.getElementById('filterSubject').value;
-      const totals = mock.subject_totals || {};
-      const approvedBySubject = mock.subjects || {};
-      const targets = mock.subject_targets || {};
-      const allTab = `<button type="button" class="mock-subject-tab${activeSubject === '' ? ' active' : ''}" onclick="selectMockSubjectTab('')">All Questions</button>`;
-      const subjectTabs = Object.keys(targets).map(s => {
-        const isActive = activeSubject === s;
-        return `<button type="button" class="mock-subject-tab${isActive ? ' active' : ''}" onclick="selectMockSubjectTab('${s}')">` +
-          `${escapeHtml(s)} ${totals[s] || 0}/${targets[s]} <span class="mock-subject-tab-approved">- ${approvedBySubject[s] || 0} approved</span></button>`;
-      }).join('');
-      wrap.innerHTML = allTab + subjectTabs;
+      MockSubjectTabs.render(wrap, mock, activeSubject, selectMockSubjectTab);
     }
 
     // Only changes the subject -- the scoped status pill (if any) and mock stay exactly as they

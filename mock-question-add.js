@@ -1,8 +1,11 @@
 // Shared "Add question above" / "Add question below" modal for the mock exam review surfaces --
-// admin-pyq-preview.html's main review queue and contractor-pdf-review.html's Needs fix queue.
-// Both pages already define API_BASE, authHeaders(), escapeHtml() and fileToBase64() identically
-// (same inclusion pattern as confirm-modal.js) -- this file only adds window.MockQuestionAdd, it
-// assumes those four already exist on the page.
+// admin-pyq-preview.html's main review queue, contractor-pdf-review.html's Needs fix queue, and
+// admin-pdf-review.html's scanned-block review list. Also exports MockSubjectTabs, the subject
+// tab row (All Questions / Physics / Chemistry / Biology, "N/target - M approved") those same
+// pages render above whichever list they show. Both pages already define API_BASE, authHeaders(),
+// escapeHtml() and fileToBase64() identically (same inclusion pattern as confirm-modal.js) -- this
+// file only adds window.MockQuestionAdd and window.MockSubjectTabs, it assumes those four already
+// exist on the page.
 //
 // Include via <script src="./mock-question-add.js"></script>, then from a button's onclick:
 //   MockQuestionAdd.open({
@@ -345,5 +348,51 @@
         });
       };
     }
+  };
+
+  // Subject tab row (All Questions / Physics / Chemistry / Biology) shown above a mock's question
+  // list -- shared by admin-pyq-preview.html's review queue and admin-pdf-review.html's scanned-
+  // block list, the two surfaces that show one mock's questions split by subject. `mock` is one
+  // entry from GET /admin/mock-exams-status (or null while that hasn't loaded yet / this mock has
+  // no rows saved at all, in which case every count renders as 0). `activeSubject` is '' for the
+  // All Questions tab, else one of mock.subject_targets' keys. onSelect(subject) fires on a click,
+  // '' for All Questions.
+  function renderSubjectTabs(container, mock, activeSubject, onSelect) {
+    if (!container) return;
+    if (!mock) { container.innerHTML = ''; return; }
+    var totals = mock.subject_totals || {};
+    var approved = mock.subjects || {};
+    var targets = mock.subject_targets || {};
+    var html = '<button type="button" class="mock-subject-tab' + (activeSubject === '' ? ' active' : '') +
+      '" data-subject="">All Questions</button>';
+    Object.keys(targets).forEach(function (s) {
+      var isActive = activeSubject === s;
+      html += '<button type="button" class="mock-subject-tab' + (isActive ? ' active' : '') + '" data-subject="' + escapeHtml(s) + '">' +
+        escapeHtml(s) + ' ' + (totals[s] || 0) + '/' + targets[s] +
+        ' <span class="mock-subject-tab-approved">- ' + (approved[s] || 0) + ' approved</span></button>';
+    });
+    container.innerHTML = html;
+    Array.prototype.forEach.call(container.querySelectorAll('[data-subject]'), function (btn) {
+      btn.onclick = function () { onSelect(btn.dataset.subject); };
+    });
+  }
+
+  // Physics 1-45, Chemistry 46-90, Biology 91-180 -- the fixed layout mock exams use everywhere
+  // (_mock_subject_for_position in server.py, subjectForPosition above). Positions this mock has
+  // no approved question at, optionally narrowed to one subject's range.
+  var POSITION_RANGES = { Physics: [1, 45], Chemistry: [46, 90], Biology: [91, 180] };
+
+  function missingPositions(mock, subject) {
+    if (!mock || !mock.gaps || !mock.gaps.length) return [];
+    if (!subject) return mock.gaps;
+    var range = POSITION_RANGES[subject];
+    if (!range) return [];
+    return mock.gaps.filter(function (p) { return p >= range[0] && p <= range[1]; });
+  }
+
+  window.MockSubjectTabs = {
+    render: renderSubjectTabs,
+    missingPositions: missingPositions,
+    POSITION_RANGES: POSITION_RANGES
   };
 })();

@@ -91,6 +91,24 @@
   .q-block-actions button:hover { border-color: #4f8ef7; color: #4f8ef7; }
   .q-block-actions button.danger-link:hover { border-color: #ef4444; color: #ef4444; }
 
+  /* Subject tabs above blocksContainer (mock mode only) -- same classes/markup as
+     admin-pyq-preview.html's own mock-scope-bar (MockSubjectTabs.render in mock-question-add.js
+     fills #mockReviewSubjectTabs), kept visually identical across both review surfaces. */
+  .mock-scope-bar { display: none; flex-direction: column; gap: 8px; background: #111; border: 1px solid #1e1e1e; border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; }
+  .mock-subject-tabs { display: flex; gap: 4px; border-bottom: 1px solid #1e1e1e; flex-wrap: wrap; }
+  .mock-subject-tab { background: none; border: none; border-bottom: 2px solid transparent; color: #999; font-size: 12px; font-weight: 600; cursor: pointer; padding: 6px 10px; font-family: 'Inter', sans-serif; display: flex; align-items: baseline; gap: 5px; }
+  .mock-subject-tab:hover { color: #ccc; }
+  .mock-subject-tab.active { color: #4f8ef7; border-bottom-color: #4f8ef7; }
+  .mock-subject-tab-approved { font-size: 10px; color: #666; font-weight: 500; }
+  .mock-subject-tab.active .mock-subject-tab-approved { color: #4f8ef7a0; }
+  .mock-scope-gaps { font-size: 11px; color: #888; }
+  .mock-scope-gaps.has-error { color: #ef4444; }
+
+  /* Brief outline flash on a card just inserted via Add question above/below -- same reasoning
+     and timing as admin-pyq-preview.html's own q-just-added-flash. */
+  @keyframes qJustAddedFlash { 0%, 45% { box-shadow: 0 0 0 2px #4f8ef7; } 100% { box-shadow: 0 0 0 2px transparent; } }
+  .q-just-added-flash { animation: qJustAddedFlash 2s ease-out; }
+
   .q-field { margin-bottom: 10px; }
   .q-field label { display: block; font-size: 10px; color: #666; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 5px; }
   .q-field-label-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
@@ -396,10 +414,16 @@
 
   <div id="flaggedPagesBanner" style="display:none;background:#ef444415;border:1px solid #ef444450;border-radius:10px;padding:12px 14px;margin-bottom:16px;font-size:12px;color:#ef4444;"></div>
 
+  <div class="mock-scope-bar" id="mockReviewTabsBar">
+    <div class="mock-subject-tabs" id="mockReviewSubjectTabs"></div>
+    <div class="mock-scope-gaps" id="mockReviewGapsNote"></div>
+  </div>
+
   <div id="blocksContainer"></div>
 </div>
 
 <script src="./confirm-modal.js"></script>
+<script src="./mock-question-add.js"></script>
 <script>
   const API_BASE = 'https://neet-ai-production.up.railway.app';
   let adminKey = sessionStorage.getItem('admin_key') || '';
@@ -415,6 +439,18 @@
   let currentMockName = '';
   let mockExistingRowsBySubject = { Physics: [], Chemistry: [], Biology: [] };
   const MOCK_EXAM_SUBJECTS = ['Physics', 'Chemistry', 'Biology'];
+  const MOCK_EXAM_SUBJECT_TARGETS_CLIENT = { Physics: 45, Chemistry: 45, Biology: 90 };
+  // Subject tabs above blocksContainer (mock mode only) -- mockReviewStatus is the single
+  // /admin/mock-exams-status entry matching currentMockName (null before it loads, or once the
+  // name has no saved rows at all yet -- MockSubjectTabs.render still renders zero counts for a
+  // brand new mock via the *_CLIENT fallback built in refreshMockReviewStatus). Re-fetched (not
+  // just re-read) after anything on this page writes a mock row -- Save, Save All Reviewed, and
+  // Add question above/below -- so "N/target - M approved" stays live without a page reload, same
+  // reasoning as admin-pyq-preview.html's own syncMockScope(true).
+  let mockReviewStatus = null;
+  let mockReviewStatusError = null;
+  let mockReviewSubjectFilter = ''; // '' (All Questions) | 'Physics' | 'Chemistry' | 'Biology'
+  let mockReviewStatusTimer = null;
   let currentLanguage = 'en'; // 'en' or 'hi' -- picked once per PDF, saved on every question from it (pyq_language.sql)
   let currentPdfFilename = null; // filename of the last-scanned PDF, attached to saves so it shows up in Processed PDFs
   let currentBatchId = null; // one upload batch per scanned PDF / parsed paste -- saved as pyq.batch_id for the review filters
@@ -660,12 +696,17 @@
     currentSubject = null;
     blocks = [];
     scanFilenameMatch = null;
+    mockReviewSubjectFilter = '';
     renderAllBlocks();
     document.getElementById('summaryBar').style.display = 'none';
     document.getElementById('flaggedPagesBanner').style.display = 'none';
     clearDraft();
+    mockReviewStatus = null;
+    mockReviewStatusError = null;
+    renderMockReviewTabsBar();
     if (mockMode) {
       await loadMockSubjectData();
+      refreshMockReviewStatus();
     }
     updateScanButton();
   }
@@ -684,12 +725,25 @@
   }
 
   function onMockNameInput() {
+    const prevName = currentMockName;
     currentMockName = document.getElementById('mockNameInput').value.trim();
     const errEl = document.getElementById('mockNameError');
     const err = mockNameValidationError(currentMockName);
     errEl.textContent = err || '';
     errEl.style.display = err ? 'block' : 'none';
     updateScanButton();
+    if (currentMockName !== prevName) {
+      // A different mock name invalidates whatever subject was active in the old one's tabs --
+      // same reasoning as admin-pyq-preview.html resetting filterSubject on clearMockScope/a new
+      // filterMock pick, just there's no separate "clear" step here since typing a new name IS
+      // the mock switch.
+      mockReviewSubjectFilter = '';
+      renderAllBlocks();
+      mockReviewStatus = null;
+      mockReviewStatusError = null;
+      renderMockReviewTabsBar(); // shows the bar immediately, zero-filled, while the real counts load
+      scheduleMockReviewStatusRefresh();
+    }
   }
 
   // Loads this mode's own (source=mock) duplicate-check corpus for all three subjects at once --
@@ -713,6 +767,113 @@
     } catch (e) {
       mockExistingRowsBySubject = { Physics: [], Chemistry: [], Biology: [] };
     }
+  }
+
+  // ---------------- Mock review subject tabs ----------------
+  // Debounced so a fast typist doesn't fire one request per keystroke -- 400ms, same order of
+  // magnitude as every other debounce in this file (scheduleAutoSave is 2500ms for a much
+  // cheaper localStorage write; this one hits the network).
+  function scheduleMockReviewStatusRefresh() {
+    clearTimeout(mockReviewStatusTimer);
+    mockReviewStatusTimer = setTimeout(refreshMockReviewStatus, 400);
+  }
+
+  // GET /admin/mock-exams-status -- the same endpoint and shape admin-pyq-preview.html's Mocks
+  // panel/subject tabs already read (_mock_exam_stats in server.py), just picking out the one
+  // entry for currentMockName instead of listing every mock. Reused as-is rather than adding a
+  // mock_name-scoped endpoint: this page never needs the other mocks, but the set is small enough
+  // that the extra rows cost nothing worth a new endpoint over.
+  async function refreshMockReviewStatus() {
+    if (!mockMode || !currentMockName || mockNameValidationError(currentMockName)) {
+      mockReviewStatus = null;
+      mockReviewStatusError = null;
+      renderMockReviewTabsBar();
+      return;
+    }
+    // No single-flight dedup here (unlike loadPdfHistory's cache) -- these are cheap, idempotent
+    // GETs, and deduping by "one in flight at a time" would drop the fetch for a second name typed
+    // while the first one's request is still on the wire, silently leaving its tabs at zero. Every
+    // call races to set mockReviewStatus for the name it was fetching, guarded by nameAtRequest so
+    // a slow, stale response can't overwrite a newer one that already landed.
+    const nameAtRequest = currentMockName;
+    try {
+      const res = await fetch(`${API_BASE}/admin/mock-exams-status`, { headers: authHeaders() });
+      if (res.status === 401) return logout();
+      if (nameAtRequest !== currentMockName) return; // superseded by a newer name while this was in flight
+      if (!res.ok) {
+        mockReviewStatusError = 'Could not load subject counts: ' + await describeHttpError(res);
+        mockReviewStatus = null;
+        renderMockReviewTabsBar();
+        return;
+      }
+      const data = await res.json();
+      if (nameAtRequest !== currentMockName) return;
+      if (data.error) {
+        mockReviewStatusError = 'Could not load subject counts: ' + data.error;
+        mockReviewStatus = null;
+        renderMockReviewTabsBar();
+        return;
+      }
+      mockReviewStatusError = null;
+      mockReviewStatus = (data.mocks || []).find(m => m.mock_name === nameAtRequest) || null;
+      renderMockReviewTabsBar();
+    } catch (e) {
+      if (nameAtRequest !== currentMockName) return;
+      mockReviewStatusError = 'Could not reach server for subject counts.';
+      mockReviewStatus = null;
+      renderMockReviewTabsBar();
+    }
+  }
+
+  function renderMockReviewTabsBar() {
+    const bar = document.getElementById('mockReviewTabsBar');
+    if (!mockMode || !currentMockName || mockNameValidationError(currentMockName)) {
+      bar.style.display = 'none';
+      return;
+    }
+    bar.style.display = 'flex';
+    const wrap = document.getElementById('mockReviewSubjectTabs');
+    const gapsNote = document.getElementById('mockReviewGapsNote');
+    if (mockReviewStatusError) {
+      wrap.innerHTML = '';
+      gapsNote.textContent = mockReviewStatusError;
+      gapsNote.className = 'mock-scope-gaps has-error';
+      return;
+    }
+    // A brand new mock (nothing saved under this name yet) has no /admin/mock-exams-status entry
+    // at all -- render every count as 0/target rather than leaving the tab row blank, so the tabs
+    // (and the Add buttons that rely on them) work from the very first scan, not just on a resumed
+    // one.
+    const mock = mockReviewStatus || { subject_totals: {}, subjects: {}, subject_targets: MOCK_EXAM_SUBJECT_TARGETS_CLIENT, gaps: [] };
+    MockSubjectTabs.render(wrap, mock, mockReviewSubjectFilter, selectMockReviewSubjectTab);
+    const gaps = MockSubjectTabs.missingPositions(mock, mockReviewSubjectFilter);
+    gapsNote.className = 'mock-scope-gaps';
+    gapsNote.textContent = gaps.length ? `Missing positions: ${gaps.join(', ')}` : '';
+  }
+
+  function selectMockReviewSubjectTab(subject) {
+    mockReviewSubjectFilter = subject;
+    renderMockReviewTabsBar();
+    renderAllBlocks();
+  }
+
+  // Blocks actually meant to be in the DOM right now, sorted by mock_position -- renderAllBlocks()
+  // builds the whole container from exactly this list, and insertSavedMockRowAsBlock (Add question
+  // above/below's onSaved) uses the same list/order to find where a single new card belongs without
+  // re-rendering everything else. PYQ mode (not mockMode) never filters or reorders -- blocks stays
+  // in scan/insert order exactly as before this feature existed.
+  function visibleMockBlocks() {
+    if (!mockMode) return blocks;
+    // "All Questions" keeps the natural scan/insert order (unchanged from before this feature
+    // existed -- insertBlockBelow/+Insert Below's "directly after this one" promise only holds in
+    // array order, a sort would always push a still-unpositioned new block to the very end
+    // instead). A specific subject tab sorts by mock_position, per that tab's own requirement.
+    if (!mockReviewSubjectFilter) return blocks;
+    return blocks.filter(b => b.subject === mockReviewSubjectFilter).sort((a, b) => {
+      const pa = a.mock_position != null ? a.mock_position : Infinity;
+      const pb = b.mock_position != null ? b.mock_position : Infinity;
+      return pa - pb;
+    });
   }
 
   // ---------------- Subject selection + data loading ----------------
@@ -896,6 +1057,7 @@
     // just setting state directly here instead of calling it.
     mockMode = !!draft.mockMode;
     currentMockName = draft.mockName || '';
+    mockReviewSubjectFilter = '';
     document.querySelectorAll('.subject-btn[data-content-type]').forEach(btn => btn.classList.toggle('active', btn.dataset.contentType === (mockMode ? 'mock_exam' : 'pyq')));
     document.getElementById('mockExamNote').style.display = mockMode ? 'block' : 'none';
     document.getElementById('subjectStepHeading').textContent = mockMode ? '1. Mock exam details' : '1. Choose subject';
@@ -921,10 +1083,12 @@
     updateSummaryBar();
     document.getElementById('summaryBar').style.display = blocks.length ? 'flex' : 'none';
     updateScanButton();
+    renderMockReviewTabsBar(); // shows the bar immediately, zero-filled, while the real counts load
 
     if (mockMode) {
       await loadMockSubjectData();
       renderAllBlocks();
+      refreshMockReviewStatus();
     } else if (currentSubject) {
       await loadSubjectData(currentSubject);
       renderAllBlocks(); // refresh chapter options/suggestions now that chapterList/classifier are loaded
@@ -2485,6 +2649,10 @@
         </span>
         <span class="q-saved-badge" id="saved-badge-${b.id}" style="display:${b.saved ? 'inline-flex' : 'none'}">Saved</span>
         <div class="q-block-actions">
+          ${mockMode ? `
+          <button type="button" onclick="openMockAddAboveForBlock('${b.id}')" title="Add a question directly before this position, saved straight to the database">+ Add above</button>
+          <button type="button" onclick="openMockAddBelowForBlock('${b.id}')" title="Add a question directly after this position, saved straight to the database">+ Add below</button>
+          ` : ''}
           <button type="button" onclick="mergeWithNext('${b.id}')" title="Merge this block with the next one">Merge next</button>
           <button type="button" onclick="splitBlock('${b.id}')" title="Split into two separate questions">Split</button>
           <button type="button" onclick="insertBlockBelow('${b.id}')" title="Insert a new blank question directly after this one">+ Insert Below</button>
@@ -2617,12 +2785,25 @@
       container.innerHTML = '<div class="empty-hint">Upload and scan a PDF, or add a question manually, to get started.</div>';
       return;
     }
-    container.innerHTML = blocks.map((b, i) => blockTemplate(b, i + 1)).join('') + `
+    // Filtered to the active subject tab and sorted by mock_position in mock mode (PYQ mode:
+    // visibleMockBlocks() just returns blocks unchanged, so nothing here differs from before this
+    // feature existed) -- insertSavedMockRowAsBlock relies on this exact same list/order to splice
+    // a single new card into the right spot without a full re-render.
+    const list = visibleMockBlocks();
+    if (list.length === 0) {
+      container.innerHTML = `<div class="empty-hint">No questions loaded for ${escapeHtml(mockReviewSubjectFilter)} yet. Use "Add question above/below" on a card in another tab to add one at a specific position, or re-scan.</div>` + `
       <div class="bottom-save-bar">
         <button type="button" class="action-btn primary save-all-btn" onclick="saveAllReviewed()">Save All Reviewed</button>
       </div>
     `;
-    blocks.forEach(b => {
+      return;
+    }
+    container.innerHTML = list.map((b, i) => blockTemplate(b, i + 1)).join('') + `
+      <div class="bottom-save-bar">
+        <button type="button" class="action-btn primary save-all-btn" onclick="saveAllReviewed()">Save All Reviewed</button>
+      </div>
+    `;
+    list.forEach(b => {
       const classSel = document.getElementById('class-' + b.id);
       if (classSel && b.class_ != null) classSel.value = String(b.class_);
       applyChapterHint(b);
@@ -3140,10 +3321,118 @@
       year: current.year, class_: current.class_, chapter: current.chapter, source_page: current.source_page, display_number: null,
       saved: false, savePending: false
     };
+    // Inherits the subject half it was split from (not its mock_position -- that slot is still
+    // current's, the new half needs its own free one) so it stays visible under the active
+    // subject tab instead of silently vanishing (visibleMockBlocks() filters on block.subject).
+    if (mockMode) { secondHalf.subject = current.subject || mockReviewSubjectFilter || null; secondHalf.mock_position = null; }
     blocks.splice(idx + 1, 0, secondHalf);
     renderAllBlocks();
     updateSummaryBar();
     scheduleAutoSave();
+  }
+
+  function openMockAddAboveForBlock(id) { openMockAddForBlock(id, 'above'); }
+  function openMockAddBelowForBlock(id) { openMockAddForBlock(id, 'below'); }
+
+  // Add question above/below on a scanned mock block's card -- same shared modal (mock-question-
+  // add.js) and endpoint admin-pyq-preview.html's review queue already uses. The neighbor position
+  // is read straight from the Position input's live DOM value, not blocks[]'s own copy -- typing
+  // into that field doesn't sync back into blocks[] until the next save/restructure action runs
+  // readBlockFromDom, so this has to read the DOM directly to offer a slot next to whatever the
+  // admin actually typed, not a stale one.
+  function openMockAddForBlock(id, direction) {
+    const posInput = document.getElementById('position-' + id);
+    const posVal = posInput ? parseInt(posInput.value, 10) : NaN;
+    if (!posVal || posVal < 1 || posVal > 180) {
+      alert(`Set this question's Position (1-180) before adding a question ${direction} it.`);
+      return;
+    }
+    if (!currentMockName || mockNameValidationError(currentMockName)) {
+      alert('Enter a valid mock name above before adding a question.');
+      return;
+    }
+    MockQuestionAdd.open({
+      mockName: currentMockName, neighborPosition: posVal, direction: direction,
+      addEndpoint: '/admin/mock-question-add',
+      onSaved: (row) => insertSavedMockRowAsBlock(row)
+    });
+  }
+
+  // Mirrors admin-pyq-preview.html's insertAddedMockQuestion -- deliberately never a full
+  // renderAllBlocks(). That would rebuild the whole container from blocks[] and, without first
+  // syncing every other currently-open card's unsaved DOM edits back into blocks[], would revert
+  // them to whatever was last synced -- the exact "review queue wiped down to one card" bug
+  // 3ea68ec fixed on the other page. Instead this splices the row mock-question-add.js already
+  // re-fetched by id (never the raw POST response -- see that file's own comment) into blocks[] in
+  // mock_position order, then renders and inserts just that one card's HTML into the DOM at the
+  // matching spot. No other card's markup is read or touched.
+  function insertSavedMockRowAsBlock(row) {
+    const newBlock = {
+      id: 'db' + row.id,
+      question: row.question || '', option_a: row.option_a || '', option_b: row.option_b || '',
+      option_c: row.option_c || '', option_d: row.option_d || '',
+      correct_answer: (row.correct_answer || '').toLowerCase(),
+      question_type: row.question_type || 'mcq',
+      has_diagram: !!row.has_diagram, diagram_url: row.diagram_url || null,
+      option_a_diagram_url: row.option_a_diagram_url || null, option_b_diagram_url: row.option_b_diagram_url || null,
+      option_c_diagram_url: row.option_c_diagram_url || null, option_d_diagram_url: row.option_d_diagram_url || null,
+      year: row.year != null ? row.year : null, class_: row.class != null ? row.class : null,
+      chapter: row.chapter || null, source_tag: row.source_tag || null,
+      source_page: null, display_number: null,
+      subject: row.subject || null, mock_position: row.mock_position != null ? row.mock_position : null,
+      saved: true, savePending: false, needs_review: false, model_read: false, parse_confidence: null,
+      review_reason: null, crop_image_b64: null
+    };
+
+    let insertAt = blocks.findIndex(b => b.mock_position != null && newBlock.mock_position != null && b.mock_position > newBlock.mock_position);
+    if (insertAt === -1) insertAt = blocks.length;
+    blocks.splice(insertAt, 0, newBlock);
+
+    document.getElementById('summaryBar').style.display = 'flex';
+    updateSummaryBar();
+
+    // Only touch the DOM if this row actually belongs in the tab currently on screen -- the
+    // modal's own free-position picker lets the admin type any free slot, which can land in a
+    // different subject than the card the button was clicked from (e.g. "below" position 45 is
+    // Chemistry's 46, not Physics). The saved-row toast (mock-question-add.js) already confirms
+    // the save either way; refreshMockReviewStatus() below keeps the other tab's own count correct.
+    const visibleNow = !mockReviewSubjectFilter || newBlock.subject === mockReviewSubjectFilter;
+    if (visibleNow) {
+      const list = visibleMockBlocks();
+      const displayIndex = list.findIndex(b => b.id === newBlock.id) + 1;
+      const html = blockTemplate(newBlock, displayIndex || list.length);
+      const container = document.getElementById('blocksContainer');
+      const emptyHint = container.querySelector('.empty-hint');
+      if (emptyHint) emptyHint.remove();
+      const laterBlock = list.find(b => b.id !== newBlock.id && b.mock_position != null && newBlock.mock_position != null && b.mock_position > newBlock.mock_position);
+      const anchorEl = laterBlock ? document.getElementById('block-' + laterBlock.id) : null;
+      const bottomBar = container.querySelector('.bottom-save-bar');
+      if (anchorEl) anchorEl.insertAdjacentHTML('beforebegin', html);
+      else if (bottomBar) bottomBar.insertAdjacentHTML('beforebegin', html);
+      else container.insertAdjacentHTML('beforeend', html);
+
+      const newEl = document.getElementById('block-' + newBlock.id);
+      if (newEl) {
+        const classSel = document.getElementById('class-' + newBlock.id);
+        if (classSel && newBlock.class_ != null) classSel.value = String(newBlock.class_);
+        applyChapterHint(newBlock);
+        newEl.querySelectorAll('.q-field textarea').forEach(autoResizeTextarea);
+        newEl.querySelectorAll('.q-field textarea').forEach(t => updateMathPreview(t.id));
+        newEl.classList.add('q-just-added-flash');
+        newEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setTimeout(() => newEl.classList.remove('q-just-added-flash'), 2000);
+        const qText = document.getElementById('q-text-' + newBlock.id);
+        if (qText) qText.focus();
+      }
+    }
+
+    // The row is already in the database -- an in-memory duplicate-check entry keeps a second,
+    // immediate add from reading as "not a duplicate" against its own just-added sibling, same
+    // reasoning as saveBlock's own existingRowsFor(...).push() right after a successful save.
+    existingRowsFor(newBlock).push({ question: newBlock.question, chapter: newBlock.chapter, class: newBlock.class_ });
+
+    refreshMockReviewStatus();
+    saveDraftNow();
   }
 
   function insertBlockBelow(id) {
@@ -3159,6 +3448,11 @@
       option_a_diagram_url: null, option_b_diagram_url: null, option_c_diagram_url: null, option_d_diagram_url: null,
       year: null, class_: null, chapter: null, source_page: null, display_number: null, saved: false, savePending: false
     };
+    // Inherits the subject it was inserted next to (visibleMockBlocks() filters on block.subject,
+    // so an undefined one would make this new block disappear the instant a specific subject tab
+    // is active, same reasoning as splitBlock's secondHalf above). mock_position stays blank --
+    // this is a brand new question, it needs its own free position typed in.
+    if (mockMode) { newBlock.subject = blocks[idx].subject || mockReviewSubjectFilter || null; newBlock.mock_position = null; }
     blocks.splice(idx + 1, 0, newBlock);
     // A block with no explicit display_number auto-renumbers for free -- blockTemplate falls
     // back to its 1-based array position on every render. A block whose number was manually
@@ -3234,12 +3528,17 @@
   }
 
   function addMissedQuestion() {
-    blocks.push({
+    const newBlock = {
       id: 'b' + (blockIdSeq++), question: '', option_a: '', option_b: '', option_c: '', option_d: '',
       correct_answer: '', question_type: 'mcq', has_diagram: false, diagram_url: null,
       option_a_diagram_url: null, option_b_diagram_url: null, option_c_diagram_url: null, option_d_diagram_url: null,
       year: null, class_: null, chapter: null, source_page: null, display_number: null, saved: false, savePending: false
-    });
+    };
+    // Defaults to whichever subject tab is active (if any) so it doesn't immediately disappear
+    // under visibleMockBlocks()'s subject filter -- there's no neighbor block to inherit from
+    // here, unlike insertBlockBelow/splitBlock, since this always appends at the very end.
+    if (mockMode) { newBlock.subject = mockReviewSubjectFilter || null; newBlock.mock_position = null; }
+    blocks.push(newBlock);
     document.getElementById('summaryBar').style.display = 'flex';
     renderAllBlocks();
     updateSummaryBar();
@@ -3330,6 +3629,7 @@
       if (confBadge) confBadge.style.display = 'none'; // review flag is moot once it's been reviewed and saved
       updateSummaryBar();
       clearDraftIfBatchFullySaved();
+      if (mockMode) refreshMockReviewStatus(); // this subject's N/target just grew by one
     } catch (e) {
       btn.disabled = false;
       btn.textContent = 'Save';
@@ -3421,6 +3721,7 @@
         });
         updateSummaryBar();
         clearDraftIfBatchFullySaved();
+        if (mockMode) refreshMockReviewStatus(); // every subject that got a new row just changed its N/target
         if (currentProcessedPdfId) {
           currentPdfQuestionsExtracted += toSave.length;
           fetch(`${API_BASE}/admin/pdf-mark-processed`, {
