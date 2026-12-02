@@ -26,6 +26,12 @@
       '.mqa-subtitle { color: #888; font-size: 12px; margin-bottom: 16px; }' +
       '.mqa-field { margin-bottom: 12px; }' +
       '.mqa-field label { display: block; font-size: 11px; color: #999; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.3px; }' +
+      // Lets a field's "∑ Formula" button sit on the same line as its label, right-aligned --
+      // same layout admin-pdf-review.html/admin-pyq-preview.html/contractor-pdf-review.html
+      // already use for their own formula buttons (.q-field-label-row/.q-edit-label-row), just
+      // scoped under this file's own class since those three pages don't share one class name.
+      '.mqa-field-label-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }' +
+      '.mqa-field-label-row label { margin-bottom: 0; }' +
       '.mqa-field input[type=text], .mqa-field input[type=number], .mqa-field textarea, .mqa-field select { width: 100%; box-sizing: border-box; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 8px 10px; color: #ececec; font-size: 13px; font-family: "Inter", sans-serif; outline: none; }' +
       '.mqa-field input:focus, .mqa-field textarea:focus, .mqa-field select:focus { border-color: #4f8ef7; }' +
       '.mqa-row { display: flex; gap: 12px; }' +
@@ -160,12 +166,12 @@
             '<div class="mqa-field"><label>Subject</label><div class="mqa-readonly" id="mqaSubject">-</div></div>' +
           '</div>' +
           '<div class="mqa-hint" id="mqaPositionHint">Checking positions...</div>' +
-          '<div class="mqa-field"><label>Question</label><textarea id="mqaQuestion" rows="3"></textarea></div>' +
+          '<div class="mqa-field"><div class="mqa-field-label-row"><label>Question</label><button type="button" class="formula-btn" onclick="openFormulaEditor(\'mqaQuestion\')">∑ Formula</button></div><textarea id="mqaQuestion" rows="3"></textarea></div>' +
           '<div class="mqa-options">' +
-            '<div class="mqa-field"><label>Option A</label><input type="text" id="mqaOptionA" /></div>' +
-            '<div class="mqa-field"><label>Option B</label><input type="text" id="mqaOptionB" /></div>' +
-            '<div class="mqa-field"><label>Option C</label><input type="text" id="mqaOptionC" /></div>' +
-            '<div class="mqa-field"><label>Option D</label><input type="text" id="mqaOptionD" /></div>' +
+            '<div class="mqa-field"><div class="mqa-field-label-row"><label>Option A</label><button type="button" class="formula-btn" onclick="openFormulaEditor(\'mqaOptionA\')">∑ Formula</button></div><input type="text" id="mqaOptionA" /></div>' +
+            '<div class="mqa-field"><div class="mqa-field-label-row"><label>Option B</label><button type="button" class="formula-btn" onclick="openFormulaEditor(\'mqaOptionB\')">∑ Formula</button></div><input type="text" id="mqaOptionB" /></div>' +
+            '<div class="mqa-field"><div class="mqa-field-label-row"><label>Option C</label><button type="button" class="formula-btn" onclick="openFormulaEditor(\'mqaOptionC\')">∑ Formula</button></div><input type="text" id="mqaOptionC" /></div>' +
+            '<div class="mqa-field"><div class="mqa-field-label-row"><label>Option D</label><button type="button" class="formula-btn" onclick="openFormulaEditor(\'mqaOptionD\')">∑ Formula</button></div><input type="text" id="mqaOptionD" /></div>' +
           '</div>' +
           '<div class="mqa-field" style="max-width:160px;"><label>Correct answer</label>' +
             '<select id="mqaAnswer"><option value="">-</option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="D">D</option></select></div>' +

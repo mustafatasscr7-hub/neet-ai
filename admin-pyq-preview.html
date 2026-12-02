@@ -342,8 +342,11 @@
     .edit-math-preview { margin-top: 6px; padding: 8px 10px; background: #0d0d0d; border: 1px dashed #2a2a2a; border-radius: 6px; font-size: 13px; color: #ececec; overflow-x: auto; display: none; }
     .edit-math-preview .katex-display { margin: 4px 0; }
 
-    /* Formula editor modal (MathLive) -- one shared instance, opened by any field's "Formula" button */
-    #formulaModalOverlay { display: none; position: fixed; inset: 0; background: #000000a0; z-index: 950; align-items: center; justify-content: center; }
+    /* Formula editor modal (MathLive) -- one shared instance, opened by any field's "Formula" button.
+       z-index 3150, above mock-question-add.js's .mqa-overlay (3100) -- its Add-question modal's
+       own "Formula" buttons open this same dialog, which must land on top of (and be clickable
+       over) that modal, not hidden underneath it. */
+    #formulaModalOverlay { display: none; position: fixed; inset: 0; background: #000000a0; z-index: 3150; align-items: center; justify-content: center; }
     .formula-modal-box { background: #111; border: 1px solid #2a2a2a; border-radius: 14px; padding: 24px; width: 100%; max-width: 480px; }
     .formula-modal-box h2 { font-size: 14px; }
     .formula-modal-hint { font-size: 11px; color: #666; margin-top: 10px; }
@@ -3018,11 +3021,16 @@
     // appear twice on screen at once in duplicates view, so nothing here is looked up by id --
     // openFormulaEditor is always called with the actual clicked button element, and finds its
     // sibling textarea via .closest('.q-edit-field'), same pattern the diagram upload handlers
-    // above already use for the same reason.
+    // above already use for the same reason. The one exception is the shared "Add question"
+    // modal (mock-question-add.js): it has no .q-edit-field wrapper and only one copy on screen
+    // ever, so it calls this with its field's id string instead, same convention
+    // admin-pdf-review.html/contractor-pdf-review.html's own openFormulaEditor already uses.
     let formulaEditorTarget = null; // { textarea, selectionStart, selectionEnd }
 
-    function openFormulaEditor(btnEl) {
-      const textarea = btnEl.closest('.q-edit-field').querySelector('textarea');
+    function openFormulaEditor(target) {
+      const textarea = typeof target === 'string'
+        ? document.getElementById(target)
+        : target.closest('.q-edit-field').querySelector('textarea');
       if (!textarea) return;
       formulaEditorTarget = {
         textarea,
@@ -3068,7 +3076,11 @@
     // + KaTeX/Markdown pipeline the read-only card view already renders questions through), so
     // the preview matches exactly what students will actually see, not a simplified stand-in.
     function updateEditFieldPreview(textareaEl) {
-      const previewEl = textareaEl.closest('.q-edit-field').querySelector('.edit-math-preview');
+      // mock-question-add.js's shared "Add question" modal reuses this page's confirmFormulaInsert
+      // via the fieldId branch above, but its fields aren't wrapped in .q-edit-field and have no
+      // preview element -- same no-op this page's own fields get when .edit-math-preview is absent.
+      const field = textareaEl.closest('.q-edit-field');
+      const previewEl = field && field.querySelector('.edit-math-preview');
       if (!previewEl) return;
       const text = textareaEl.value;
       if (!hasMathNotation(text)) { previewEl.innerHTML = ''; previewEl.style.display = 'none'; return; }
