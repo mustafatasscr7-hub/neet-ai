@@ -299,7 +299,6 @@
         var options = [a, b, c, d];
         if (options.some(function (o) { return !o; })) { errorEl.textContent = 'All four options are required.'; return; }
         if (new Set(options).size < 4) { errorEl.textContent = 'Options must be different from each other.'; return; }
-        if (!answer) { errorEl.textContent = 'Choose the correct answer.'; return; }
 
         saving = true;
         saveBtn.disabled = true;

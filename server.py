@@ -14857,8 +14857,10 @@ async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str,
         return {"error": "All four options are required"}
     if len(set(options.values())) < 4:
         return {"error": "Options must be different from each other"}
+    # Optional -- a blank answer is allowed (stored as "", never null) so a question can be saved
+    # and keyed later; anything non-blank still has to be a real option letter.
     answer = (body.correct_answer or "").strip().upper()
-    if answer not in ("A", "B", "C", "D"):
+    if answer and answer not in ("A", "B", "C", "D"):
         return {"error": "Correct answer must be A, B, C or D"}
     uploader_name = default_uploader_name
     if body.uploader_name is not None:
