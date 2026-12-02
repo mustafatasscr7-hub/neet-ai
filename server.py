@@ -18028,6 +18028,9 @@ async def admin_ncert_content_apply(request: Request, _: None = Depends(verify_a
         return {"error": "Invalid request body."}
     preview_id = body.get("preview_id") or ""
     overwrite = bool(body.get("overwrite"))
+    # No longer gates anything below (the PDF text cross-check is informational, never blocking --
+    # see the removed FAIL check below) -- read only so an old cached page that still sends this
+    # flag keeps working exactly as before, with no behavior change from sending it or not.
     override_verify_fail = bool(body.get("override_verify_fail"))
 
     now = time.time()
@@ -18062,8 +18065,10 @@ async def admin_ncert_content_apply(request: Request, _: None = Depends(verify_a
     if flags:
         return {"error": "This chapter failed validation and cannot be applied from the PDF route: " + "; ".join(flags) + ". Use the manual section editor instead."}
 
-    if verify and verify.get("status") == "FAIL" and not override_verify_fail:
-        return {"error": "This chapter's text cross-check failed: " + verify.get("summary", "") + ". Check \"Apply anyway\" to override, or fix the chapter and re-upload."}
+    # The PDF text cross-check (verify) never blocks Apply -- only real structural validation
+    # (flags, just above) does. A FAIL here is still recorded against the chapter below (see
+    # verify_to_log/_log_ncert_chapter_event), so it shows up as the FAIL badge in the chapters
+    # table for the admin to follow up on later, instead of stopping the write.
 
     if not chapter_title:
         return {"error": "No chapter title was found in this PDF."}

@@ -581,47 +581,66 @@ def test_keyword_cap_enforced_across_concurrent_batches():
     check("keywords_pending is true (6 sections left pending)", apply_data.get("keywords_pending") is True, apply_data)
 
 
-def test_apply_blocked_on_verify_fail_and_override_allows_it():
-    print("\n# Apply is blocked when the text cross-check fails, unless overridden")
-    tc, fake = setup()
+def _preview_with_fake_verify_fail(tc, fake_fail):
+    """Creates a fresh preview with ncert_verify_mod.verify_text_coverage patched to return
+    fake_fail for the duration of the /preview call only -- shared by the two tests below."""
     pdf = good_chapter_pdf_b64()
-
-    fake_fail = {
-        "status": "FAIL", "summary": "FAIL - 42.0% coverage, 1 real difference(s), 0 harmless difference(s)",
-        "total_words": 100, "kept_words": 42, "coverage_pct": 42.0, "word_diff": 58, "word_diff_pct": 58.0,
-        "dropped_lines_count": 1,
-        "differences": [{
-            "type": "extra", "category": "real", "section": "1.1 Diversity In The Living World", "page": None,
-            "pdf_excerpt": None, "stored_excerpt": "a sentence not found", "diff_spans": None, "diff_key": "fakekey123",
-        }],
-        "counts": {"real": 1, "harmless": 0, "by_type": {"extra": 1}},
-    }
     orig_verify = server.ncert_verify_mod.verify_text_coverage
     server.ncert_verify_mod.verify_text_coverage = lambda pdf_bytes, sections: dict(fake_fail)
     try:
-        preview_id = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY}).json()["preview_id"]
+        return tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY}).json()["preview_id"]
     finally:
         server.ncert_verify_mod.verify_text_coverage = orig_verify
 
+
+FAKE_VERIFY_FAIL = {
+    "status": "FAIL", "summary": "FAIL - 42.0% coverage, 1 real difference(s), 0 harmless difference(s)",
+    "total_words": 100, "kept_words": 42, "coverage_pct": 42.0, "word_diff": 58, "word_diff_pct": 58.0,
+    "dropped_lines_count": 1,
+    "differences": [{
+        "type": "extra", "category": "real", "section": "1.1 Diversity In The Living World", "page": None,
+        "pdf_excerpt": None, "stored_excerpt": "a sentence not found", "diff_spans": None, "diff_key": "fakekey123",
+    }],
+    "counts": {"real": 1, "harmless": 0, "by_type": {"extra": 1}},
+}
+
+
+def test_apply_not_blocked_by_failed_crosscheck():
+    print("\n# Apply is never blocked by a failed text cross-check -- only real structural validation blocks it")
+    tc, fake = setup()
+    preview_id = _preview_with_fake_verify_fail(tc, FAKE_VERIFY_FAIL)
+
     apply_res = tc.post("/admin/ncert-content/apply", json={"preview_id": preview_id}, headers={"X-Admin-Key": ADMIN_KEY})
     apply_data = apply_res.json()
-    check("apply refuses a chapter that failed the text cross-check",
-          isinstance(apply_data.get("error"), str) and "cross-check" in apply_data["error"].lower(), apply_data)
-    check("nothing was written", fake.table.rows == [], fake.table.rows)
+    check("apply succeeds despite the FAIL, with no override flag sent at all", apply_data.get("written") is True, apply_data)
+    check("3 sections written", len(fake.table.rows) == 3, fake.table.rows)
 
-    apply_res2 = tc.post("/admin/ncert-content/apply", json={"preview_id": preview_id, "override_verify_fail": True}, headers={"X-Admin-Key": ADMIN_KEY})
-    apply_data2 = apply_res2.json()
-    check("apply succeeds with the override", apply_data2.get("written") is True, apply_data2)
-    check("3 sections written despite the FAIL", len(fake.table.rows) == 3, fake.table.rows)
-
-    check("exactly one log row (the blocked attempt never logged anything)", len(fake.chapter_log.rows) == 1, fake.chapter_log.rows)
+    check("exactly one log row", len(fake.chapter_log.rows) == 1, fake.chapter_log.rows)
     log_row = fake.chapter_log.rows[0]
-    check("the log row records the FAIL status", log_row.get("verify_status") == "FAIL", log_row)
-    check("the log row's summary notes the override was used", "override" in (log_row.get("verify_summary") or "").lower(), log_row)
+    check("the outcome is stored in the existing verify_status field (drives the FAIL/needs-review badge)",
+          log_row.get("verify_status") == "FAIL", log_row)
+    check("no 'override used' text in the summary when no override was sent",
+          "override" not in (log_row.get("verify_summary") or "").lower(), log_row)
     check("source_words/kept_words/coverage_pct are stored from the verify result",
           log_row.get("source_words") == 100 and log_row.get("kept_words") == 42 and log_row.get("coverage_pct") == 42.0, log_row)
     check("differences and their excerpts are never stored in the log row",
           "differences" not in log_row and "counts" not in log_row, log_row)
+
+
+def test_apply_still_accepts_old_override_verify_fail_flag():
+    print("\n# An old cached page that still sends override_verify_fail keeps working, with no required behavior change")
+    tc, fake = setup()
+    preview_id = _preview_with_fake_verify_fail(tc, FAKE_VERIFY_FAIL)
+
+    apply_res = tc.post("/admin/ncert-content/apply", json={"preview_id": preview_id, "override_verify_fail": True}, headers={"X-Admin-Key": ADMIN_KEY})
+    apply_data = apply_res.json()
+    check("apply succeeds with the old flag present", apply_data.get("written") is True, apply_data)
+    check("3 sections written", len(fake.table.rows) == 3, fake.table.rows)
+
+    log_row = fake.chapter_log.rows[0]
+    check("the log row still records the FAIL status", log_row.get("verify_status") == "FAIL", log_row)
+    check("the summary still notes the override was used (legacy audit-trail wording, unchanged)",
+          "override" in (log_row.get("verify_summary") or "").lower(), log_row)
 
 
 def test_verify_endpoint_checks_existing_chapter_and_stamps_log():
@@ -1011,7 +1030,8 @@ def main():
     test_apply_expired_message_when_nothing_to_fall_back_on()
     test_apply_keyword_cost_cap()
     test_keyword_cap_enforced_across_concurrent_batches()
-    test_apply_blocked_on_verify_fail_and_override_allows_it()
+    test_apply_not_blocked_by_failed_crosscheck()
+    test_apply_still_accepts_old_override_verify_fail_flag()
     test_verify_endpoint_checks_existing_chapter_and_stamps_log()
     test_verify_endpoint_no_such_chapter()
     test_verify_endpoint_inserts_fallback_log_row_for_legacy_chapter()
