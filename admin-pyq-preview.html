@@ -467,6 +467,16 @@
     .mock-scope-header button { background: none; border: none; color: #4f8ef7; font-size: 12px; cursor: pointer; padding: 0; font-family: 'Inter', sans-serif; }
     .mock-scope-header button:hover { text-decoration: underline; }
     .mock-scope-gaps { font-size: 11px; color: #888; }
+
+    /* Subject tabs (All Questions / Physics / Chemistry / Biology) inside the mock scope bar --
+       an underline-tab look, distinct from the status-pill row just below it since the two
+       filter different axes (subject vs review_status) and both can be active at once. */
+    .mock-subject-tabs { display: flex; gap: 4px; border-bottom: 1px solid #1e1e1e; flex-wrap: wrap; }
+    .mock-subject-tab { background: none; border: none; border-bottom: 2px solid transparent; color: #999; font-size: 12px; font-weight: 600; cursor: pointer; padding: 6px 10px; font-family: 'Inter', sans-serif; display: flex; align-items: baseline; gap: 5px; }
+    .mock-subject-tab:hover { color: #ccc; }
+    .mock-subject-tab.active { color: #4f8ef7; border-bottom-color: #4f8ef7; }
+    .mock-subject-tab-approved { font-size: 10px; color: #666; font-weight: 500; }
+    .mock-subject-tab.active .mock-subject-tab-approved { color: #4f8ef7a0; }
   </style>
 </head>
 <body>
@@ -686,6 +696,7 @@
         <span id="mockScopeHeaderText"></span>
         <button type="button" onclick="clearMockScope()">Clear</button>
       </div>
+      <div class="mock-subject-tabs" id="mockSubjectTabs"></div>
       <div class="status-pill-row" id="mockScopeStatusRow"></div>
       <div class="mock-scope-gaps" id="mockScopeGapsNote"></div>
     </div>
@@ -2522,11 +2533,45 @@
       return mock.gaps.filter(p => p >= range[0] && p <= range[1]);
     }
 
+    // Subject tabs (All Questions / Physics / Chemistry / Biology) above the status-pill row --
+    // N/target counts every row present for that subject (any review_status), the smaller
+    // "- N approved" part is the already-approved subset of that same N. Reads mocksData, the
+    // same cache the Mocks panel table itself reads from, so these go stale/fresh together --
+    // renderMockScopeBar() (called after every add/delete/approve, see those functions' own
+    // syncMockScope(true)+loadMocks() calls) re-renders this every time, so counts stay live.
+    function renderMockSubjectTabs() {
+      const wrap = document.getElementById('mockSubjectTabs');
+      const mockName = document.getElementById('filterMock').value;
+      const mock = mockName ? mocksData.find(m => m.mock_name === mockName) : null;
+      if (!mock) { wrap.innerHTML = ''; return; }
+      const activeSubject = document.getElementById('filterSubject').value;
+      const totals = mock.subject_totals || {};
+      const approvedBySubject = mock.subjects || {};
+      const targets = mock.subject_targets || {};
+      const allTab = `<button type="button" class="mock-subject-tab${activeSubject === '' ? ' active' : ''}" onclick="selectMockSubjectTab('')">All Questions</button>`;
+      const subjectTabs = Object.keys(targets).map(s => {
+        const isActive = activeSubject === s;
+        return `<button type="button" class="mock-subject-tab${isActive ? ' active' : ''}" onclick="selectMockSubjectTab('${s}')">` +
+          `${escapeHtml(s)} ${totals[s] || 0}/${targets[s]} <span class="mock-subject-tab-approved">- ${approvedBySubject[s] || 0} approved</span></button>`;
+      }).join('');
+      wrap.innerHTML = allTab + subjectTabs;
+    }
+
+    // Only changes the subject -- the scoped status pill (if any) and mock stay exactly as they
+    // were, unlike goToMockScope (used from the Mocks panel links) which deliberately resets
+    // everything else too.
+    function selectMockSubjectTab(subject) {
+      document.getElementById('filterSubject').value = subject;
+      currentPage = 1;
+      loadResults();
+    }
+
     function renderMockScopeBar() {
       const bar = document.getElementById('mockScopeBar');
       const mockName = document.getElementById('filterMock').value;
       if (!mockName) { bar.style.display = 'none'; return; }
       bar.style.display = 'flex';
+      renderMockSubjectTabs();
       const subject = document.getElementById('filterSubject').value;
       const status = document.getElementById('filterReviewStatus').value;
       const mock = mocksData.find(m => m.mock_name === mockName);
@@ -3142,6 +3187,10 @@
           <label class="q-edit-active-check"><input type="checkbox" data-field="is_active" ${q.is_active ? 'checked' : ''}/> Active</label>
           <div class="q-admin-bar">
             <span class="q-admin-id">${escapeHtml(q.id)}</span>
+            ${q.source === 'mock' && q.mock_position != null ? `
+              <button type="button" class="mqa-add-btn" data-mock-name="${escapeHtml(q.mock_name || '')}" data-position="${q.mock_position}" onclick="openMockAddAbove(this)">Add question above</button>
+              <button type="button" class="mqa-add-btn" data-mock-name="${escapeHtml(q.mock_name || '')}" data-position="${q.mock_position}" onclick="openMockAddBelow(this)">Add question below</button>
+            ` : ''}
             <button type="button" class="q-edit-btn" onclick="cancelEdit('${q.id}')">Cancel</button>
             <button type="button" class="q-save-btn" onclick="saveEdit('${q.id}', this)">Save</button>
           </div>

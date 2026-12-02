@@ -44,10 +44,38 @@
       '.mqa-save:disabled { opacity: 0.5; cursor: not-allowed; }' +
       '.mqa-add-btn { background: transparent; border: 1px solid #2a2a2a; color: #4f8ef7; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; font-family: "Inter", sans-serif; }' +
       '.mqa-add-btn:hover { border-color: #4f8ef7; }' +
+      '.mqa-toast { position: fixed; bottom: 20px; right: 20px; z-index: 3200; background: #1a1a1a; border: 1px solid #4f8ef7; border-radius: 10px; padding: 12px 14px; max-width: 360px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); font-family: "Inter", sans-serif; display: flex; gap: 10px; align-items: flex-start; }' +
+      '.mqa-toast-text { font-size: 12px; color: #ececec; line-height: 1.5; }' +
+      '.mqa-toast-text b { color: #4f8ef7; }' +
+      '.mqa-toast-close { background: transparent; border: none; color: #888; font-size: 16px; line-height: 1; cursor: pointer; padding: 0; }' +
+      '.mqa-toast-close:hover { color: #ccc; }' +
       'body.light-mode .mqa-modal { background: #ffffff !important; border-color: #e3e3ea !important; }' +
       'body.light-mode .mqa-title, body.light-mode .mqa-readonly { color: #16161d !important; }' +
-      'body.light-mode .mqa-field input, body.light-mode .mqa-field textarea, body.light-mode .mqa-field select { background: #f6f6f9 !important; border-color: #d5d5dd !important; color: #16161d !important; }';
+      'body.light-mode .mqa-field input, body.light-mode .mqa-field textarea, body.light-mode .mqa-field select { background: #f6f6f9 !important; border-color: #d5d5dd !important; color: #16161d !important; }' +
+      'body.light-mode .mqa-toast { background: #ffffff !important; }' +
+      'body.light-mode .mqa-toast-text { color: #16161d !important; }';
     document.head.appendChild(style);
+  }
+
+  var GET_ENDPOINT = '/admin/mock-question-get';
+
+  // Stays on screen until the viewer dismisses it or starts another add (the next MockQuestionAdd.
+  // open() call clears whatever toast is still showing) -- the old 700ms auto-hide inside the modal
+  // itself was too easy to miss, especially under a status-scoped queue where the new row doesn't
+  // even land in the visible list (see insertAddedMockQuestion/insertAddedFixRow's own comments).
+  function showSavedToast(row) {
+    var existing = document.getElementById('mqaToast');
+    if (existing) existing.remove();
+    var words = (row.question || '').trim().split(/\s+/).slice(0, 10).join(' ');
+    var toast = document.createElement('div');
+    toast.id = 'mqaToast';
+    toast.className = 'mqa-toast';
+    toast.innerHTML =
+      '<div class="mqa-toast-text">Saved question <b>' + row.mock_position + '</b> (' + escapeHtml(row.subject || '') + '): ' +
+      '"' + escapeHtml(words) + (words.length < (row.question || '').trim().length ? '...' : '') + '"</div>' +
+      '<button type="button" class="mqa-toast-close" aria-label="Dismiss">&times;</button>';
+    toast.querySelector('.mqa-toast-close').onclick = function () { toast.remove(); };
+    document.body.appendChild(toast);
   }
 
   var DIAGRAM_UPLOAD_ENDPOINT = '/admin/pyq-diagram-upload';
@@ -92,6 +120,11 @@
 
   window.MockQuestionAdd = {
     open: function (opts) {
+      // "The next action" (per showSavedToast's own comment) starts here -- opening another add
+      // clears whatever saved-toast is still showing from a previous one.
+      var prevToast = document.getElementById('mqaToast');
+      if (prevToast) prevToast.remove();
+
       var mockName = opts.mockName;
       var direction = opts.direction === 'above' ? 'above' : 'below';
       var neighborPosition = opts.neighborPosition;
@@ -285,16 +318,25 @@
           // whatever status the surrounding page's list is currently scoped to (the main review
           // queue's own status filter, or the Needs-fix queue, which only ever shows needs_fix
           // rows). A plain refresh under an unrelated scope silently filters the new row right
-          // back out, which reads exactly like Save did nothing. This message is the one place
-          // guaranteed to show regardless of that, so a save is never silent.
+          // back out, which reads exactly like Save did nothing. showSavedToast's persistent
+          // toast is the one place guaranteed to show regardless of that, so a save is never
+          // silent -- it does not auto-hide, see its own comment for why.
           var created = r.data.created;
           saveBtn.textContent = 'Added';
           errorEl.className = 'mqa-error mqa-success';
           errorEl.textContent = 'Added as question ' + created.mock_position + '. Opening it...';
-          setTimeout(function () {
-            closeModal();
-            onSaved(created);
-          }, 700);
+          // Never render the card straight from this POST response -- re-fetch it by id so the
+          // card the viewer sees always comes from a confirmed server read. addEndpoint already
+          // returns the full row (return=representation), so this is deliberately redundant on
+          // the happy path; it is what actually catches the add endpoint ever becoming partial
+          // in the future, which a direct render from `created` alone could not.
+          fetchJson(API_BASE + GET_ENDPOINT + '?id=' + encodeURIComponent(created.id), { headers: authHeaders() })
+            .then(function (g) {
+              var row = (g.res.ok && g.data.row) ? g.data.row : created;
+              closeModal();
+              showSavedToast(row);
+              onSaved(row);
+            });
         }).catch(function () {
           saving = false;
           errorEl.textContent = 'Could not reach server.';

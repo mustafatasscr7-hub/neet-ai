@@ -10502,6 +10502,23 @@ async def admin_pyq_chapters(subject: str, _: None = Depends(verify_admin_or_con
         print(f"ADMIN PYQ CHAPTERS ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
 
+async def _pyq_full_select_fields() -> str:
+    """The column list a full question card needs (options, diagrams, review/upload metadata,
+    mock-exam fields) -- shared by admin_pyq_search's full=true branch and
+    admin_mock_question_get, so both ever return the same shape a card can render from."""
+    fields = (
+        "id,subject,language,chapter,question,option_a,option_b,option_c,option_d,correct_answer,"
+        "is_active,year,source_tag,source_pdf_filename,class,has_diagram,diagram_url,option_a_diagram_url,"
+        "option_b_diagram_url,option_c_diagram_url,option_d_diagram_url,reviewed,created_at,"
+        "question_type,difficulty,"
+        "review_status,review_note,uploaded_by,uploaded_at,batch_id,reviewed_at,reviewed_by,uploader_name,"
+        "reject_reason,rejected_at,"
+        "source,mock_name,mock_position"
+    )
+    if await _pyq_auto_columns_exist():
+        fields += ",auto_pass,auto_reasons,auto_approved,auto_sampled"
+    return fields
+
 @app.get("/admin/pyq-search")
 async def admin_pyq_search(
     id: str = None,
@@ -10537,24 +10554,7 @@ async def admin_pyq_search(
         # full=true is used by the question-preview tool, which needs everything a student would
         # actually see (options, diagrams, source tag) -- the plain-table admin dashboard doesn't
         # use any of that, so its requests stay on the smaller default select.
-        select_fields = (
-            "id,subject,language,chapter,question,option_a,option_b,option_c,option_d,correct_answer,"
-            "is_active,year,source_tag,source_pdf_filename,class,has_diagram,diagram_url,option_a_diagram_url,"
-            "option_b_diagram_url,option_c_diagram_url,option_d_diagram_url,reviewed,created_at,"
-            "question_type,difficulty,"
-            "review_status,review_note,uploaded_by,uploaded_at,batch_id,reviewed_at,reviewed_by,uploader_name,"
-            "reject_reason,rejected_at,"
-            # Mock exam mode (mock_exam_columns.sql) -- lets the review queue show "Mock: name ·
-            # position N" on a mock row's card and offer Add question above/below there.
-            "source,mock_name,mock_position"
-            if full else
-            "id,subject,language,chapter,question,correct_answer,is_active,year"
-        )
-        # auto_pass/auto_reasons/auto_approved/auto_sampled only exist once pyq_auto_approve.sql
-        # has been run -- added to the select (and therefore to every card in admin-pyq-preview.html)
-        # only once that's confirmed, so this endpoint keeps working unchanged before that migration.
-        if full and await _pyq_auto_columns_exist():
-            select_fields += ",auto_pass,auto_reasons,auto_approved,auto_sampled"
+        select_fields = await _pyq_full_select_fields() if full else "id,subject,language,chapter,question,correct_answer,is_active,year"
         params = {
             "select": select_fields,
             "order": f"{sort_col}.{sort_direction}",
@@ -14658,11 +14658,16 @@ def _mock_exam_stats(rows: list) -> dict:
     gaps = sorted(set(range(1, 181)) - set(positions))
     missing_answer = sum(1 for r in approved if _answer_letter(r.get("correct_answer")) is None)
     approved_subject_counts = Counter(r.get("subject") for r in approved)
+    # Every row currently carrying the subject, any review_status -- the per-subject tabs above
+    # the review queue (admin-pyq-preview.html/contractor-pdf-review.html) show this as "N / target",
+    # distinct from approved_subject_counts' already-approved subset shown alongside it.
+    present_subject_counts = Counter(r.get("subject") for r in rows)
     ready = len(approved) == 180 and not duplicate_positions and not gaps and missing_answer == 0
     return {
         "total": len(rows), "approved": len(approved), "not_approved": len(rows) - len(approved),
         "missing_answer": missing_answer, "gaps": gaps, "duplicate_positions": duplicate_positions,
         "subjects": {s: approved_subject_counts.get(s, 0) for s in MOCK_EXAM_SUBJECT_TARGETS},
+        "subject_totals": {s: present_subject_counts.get(s, 0) for s in MOCK_EXAM_SUBJECT_TARGETS},
         "subject_targets": MOCK_EXAM_SUBJECT_TARGETS,
         "ready": ready,
     }
@@ -14915,6 +14920,29 @@ async def admin_mock_question_positions(mock_name: str, _: None = Depends(verify
         return {"error": str(e)}
     taken = _occupied_mock_positions(rows)
     return {"mock_name": name, "positions_used": sorted(taken), "positions_free": _free_mock_positions(taken)}
+
+@app.get("/admin/mock-question-get")
+async def admin_mock_question_get(id: str, _: None = Depends(verify_admin_or_contractor_pdf)):
+    """Re-fetches one mock question row straight from the database by id -- called right after a
+    successful Add question above/below (both admin-pyq-preview.html and contractor-pdf-review.html)
+    so the card that appears is always built from a confirmed server read, never straight from the
+    add endpoint's own POST response alone. Scoped to source=mock (not the whole pyq table) --
+    shared with contractor_pdf_review auth, which should only ever see mock-review rows through
+    this id lookup, the same scope /admin/mock-question-positions already allows it."""
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq",
+            headers=ADMIN_HEADERS,
+            params={"id": f"eq.{id}", "source": "eq.mock", "select": await _pyq_full_select_fields()},
+        )
+    except Exception:
+        return {"error": "Could not reach server."}
+    if resp.status_code >= 400:
+        return {"error": resp.text}
+    rows = resp.json()
+    if not rows:
+        return {"error": "Question not found."}
+    return {"row": rows[0]}
 
 @app.post("/admin/mock-question-add")
 async def admin_mock_question_add(body: MockQuestionAddRequest, _: None = Depends(verify_admin)):
