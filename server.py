@@ -224,6 +224,10 @@ _BODY_SIZE_OVERRIDES = {
     # body instead of just a preview_id, it needs more than the 1 MB default -- still far below
     # the PDF routes above since this is unencoded text, not a base64 PDF.
     "/admin/ncert-content/apply": 3 * 1024 * 1024,
+    # /admin/ncert-content/preview/reverify -> same stateless fallback as /apply, except this one's
+    # fallback also needs the original base64 PDF (to re-run the text cross-check with no stored
+    # preview to read pdf_bytes from), so it gets the same cap as /preview and /verify.
+    "/admin/ncert-content/preview/reverify": 21 * 1024 * 1024,
 }
 
 def _max_body_bytes_for_path(path: str) -> int:
@@ -17599,9 +17603,18 @@ def _sections_for_verify(sections: list):
 @app.post("/admin/ncert-content/preview/reverify")
 async def admin_ncert_content_preview_reverify(request: Request, _: None = Depends(verify_admin), __: None = Depends(rate_limit(40, 300, by="ip"))):
     """Re-runs the PDF cross-check for a pending preview's CURRENT (possibly already-edited)
-    sections against its cached PDF bytes, re-applying any "Mark as OK" decisions -- used after a
-    mark-ok so the preview's verify panel reflects the decision without re-extracting the PDF
-    (which would discard any edits made since the preview was created). Admin-only."""
+    sections, re-applying any "Mark as OK" decisions -- used after a mark-ok so the preview's
+    verify panel reflects the decision without re-extracting the PDF (which would discard any
+    edits made since the preview was created), and by the admin page's explicit "Verify against
+    PDF" action in the upload-preview flow. Admin-only.
+
+    Prefers the server's own cached preview (preview_id, with its own pdf_bytes) when it is still
+    live. When it is not -- expired (NCERT_CONTENT_PREVIEW_TTL_SECONDS), evicted
+    (NCERT_CONTENT_MAX_PREVIEW_SESSIONS), or lost to a restart/redeploy of this in-memory,
+    single-worker store -- falls back to the request body's own data (base64 PDF)/class/subject/
+    chapter_title/sections, which the admin page keeps client-side for exactly this case (see
+    admin-ncert-content.html's currentPreview.pdfBase64). Same reasoning as
+    admin_ncert_content_apply's own stateless fallback."""
     try:
         body = await request.json()
     except Exception:
@@ -17611,21 +17624,40 @@ async def admin_ncert_content_preview_reverify(request: Request, _: None = Depen
     now = time.time()
     _prune_ncert_content_previews(now)
     preview = _ncert_content_previews.get(preview_id)
-    if not preview:
-        return {"error": "This preview has expired or was not found. Upload and preview the PDF again."}
+
+    if preview:
+        pdf_bytes = preview["pdf_bytes"]
+        sections_for_verify = _sections_for_verify(preview["sections"])
+        edited = bool(preview.get("edited"))
+        cls, subject, chapter_title = preview["class"], preview["subject"], preview["chapter_title"]
+    else:
+        data = body.get("data") or ""
+        if not data:
+            return {"error": "This preview has expired or was not found. Upload and preview the PDF again."}
+        try:
+            pdf_bytes = base64.b64decode(data)
+        except Exception:
+            return {"error": "Could not decode PDF data."}
+        if len(pdf_bytes) > NCERT_CONTENT_MAX_PDF_BYTES:
+            return {"error": f"This PDF is {len(pdf_bytes) // (1024 * 1024)} MB, over the {NCERT_CONTENT_MAX_PDF_BYTES // (1024 * 1024)} MB cap."}
+        cls, subject, chapter_title, sections, err = _sanitize_client_sections(body)
+        if err:
+            return {"error": err}
+        sections_for_verify = _sections_for_verify(sections)
+        edited = True
 
     loop = asyncio.get_event_loop()
     try:
         verify = await loop.run_in_executor(
-            None, ncert_verify_mod.verify_text_coverage, preview["pdf_bytes"],
-            _sections_for_verify(preview["sections"]), bool(preview.get("edited")),
+            None, ncert_verify_mod.verify_text_coverage, pdf_bytes, sections_for_verify, edited,
         )
     except Exception as e:
         print(f"ADMIN NCERT CONTENT PREVIEW REVERIFY ERROR: {e}", flush=True)
         return {"error": "Could not run the text cross-check."}
-    decided_keys = await _ncert_verify_decided_keys(preview["class"], preview["subject"], preview["chapter_title"]) if preview["chapter_title"] else set()
+    decided_keys = await _ncert_verify_decided_keys(cls, subject, chapter_title) if chapter_title else set()
     _apply_verify_decisions(verify, decided_keys)
-    preview["verify"] = verify
+    if preview:
+        preview["verify"] = verify
     return {"preview_id": preview_id, "verify": verify}
 
 
@@ -17942,6 +17974,52 @@ async def admin_ncert_content_chapter_rename(request: Request, _: None = Depends
     return {"class": cls, "subject": subject, "chapter": new_chapter}
 
 
+def _sanitize_client_sections(body: dict):
+    """Validates and sanitizes a client-submitted {class, subject, chapter_title, sections} body
+    into (cls, subject, chapter_title, sections, error). error is always a plain string (never
+    raised); on success error is None and the other 4 values are populated. Shared by
+    admin_ncert_content_apply's stateless fallback and admin_ncert_content_preview_reverify's
+    stateless fallback -- both need to re-validate a chapter's current, possibly-edited sections
+    straight from what the admin page already holds client-side, with no stored preview to read
+    them from. ordinal/word_count always come from each entry's own position/text, never trusted
+    from the client -- same rule _apply_section_edit_action/_write_chapter_sections_safely already
+    follow."""
+    cls = (body.get("class") or "").strip()
+    subject = (body.get("subject") or "").strip()
+    chapter_title = (body.get("chapter_title") or "").strip()
+    raw_sections = body.get("sections")
+    if not chapter_title or not isinstance(raw_sections, list) or not raw_sections:
+        return None, None, None, None, "This preview has expired or was not found. Upload and preview the PDF again."
+    if cls not in NCERT_CONTENT_CLASSES:
+        return None, None, None, None, f"class must be one of {', '.join(NCERT_CONTENT_CLASSES)}"
+    if subject not in NCERT_CONTENT_SUBJECTS:
+        return None, None, None, None, f"subject must be one of {', '.join(NCERT_CONTENT_SUBJECTS)}"
+
+    sections = []
+    seen_ordinals = set()
+    total_chars = 0
+    for i, s in enumerate(raw_sections):
+        if not isinstance(s, dict):
+            return None, None, None, None, f"Section {i + 1} is malformed."
+        heading = (s.get("heading") or "").strip()
+        if not heading:
+            return None, None, None, None, f"Section {i + 1}: heading is required."
+        raw_ordinal = s.get("ordinal")
+        if raw_ordinal is not None:
+            if not isinstance(raw_ordinal, int) or isinstance(raw_ordinal, bool):
+                return None, None, None, None, f"Section {i + 1} has an invalid ordinal."
+            if raw_ordinal in seen_ordinals:
+                return None, None, None, None, f"Duplicate ordinal {raw_ordinal} in the submitted sections."
+            seen_ordinals.add(raw_ordinal)
+        text = s.get("text") or ""
+        total_chars += len(heading) + len(text)
+        if total_chars > NCERT_CONTENT_MAX_APPLY_SECTION_CHARS:
+            return None, None, None, None, f"This chapter's edited text is too large to re-apply directly (over {NCERT_CONTENT_MAX_APPLY_SECTION_CHARS} characters). Upload and preview the PDF again."
+        sections.append({"heading": heading, "text": text, "ordinal": i, "word_count": len(text.split())})
+
+    return cls, subject, chapter_title, sections, None
+
+
 @app.post("/admin/ncert-content/apply")
 async def admin_ncert_content_apply(request: Request, _: None = Depends(verify_admin), __: None = Depends(rate_limit(10, 300, by="ip"))):
     try:
@@ -17972,41 +18050,9 @@ async def admin_ncert_content_apply(request: Request, _: None = Depends(verify_a
         # own section editor already re-runs after every edit. Only the PDF text cross-check
         # (verify) is unavailable here: it needs the original PDF's bytes, which never left the
         # server to begin with, so it is simply skipped rather than re-requested from the client.
-        cls = (body.get("class") or "").strip()
-        subject = (body.get("subject") or "").strip()
-        chapter_title = (body.get("chapter_title") or "").strip()
-        raw_sections = body.get("sections")
-        if not chapter_title or not isinstance(raw_sections, list) or not raw_sections:
-            return {"error": "This preview has expired or was not found. Upload and preview the PDF again."}
-        if cls not in NCERT_CONTENT_CLASSES:
-            return {"error": f"class must be one of {', '.join(NCERT_CONTENT_CLASSES)}"}
-        if subject not in NCERT_CONTENT_SUBJECTS:
-            return {"error": f"subject must be one of {', '.join(NCERT_CONTENT_SUBJECTS)}"}
-
-        sections = []
-        seen_ordinals = set()
-        total_chars = 0
-        for i, s in enumerate(raw_sections):
-            if not isinstance(s, dict):
-                return {"error": f"Section {i + 1} is malformed."}
-            heading = (s.get("heading") or "").strip()
-            if not heading:
-                return {"error": f"Section {i + 1}: heading is required."}
-            raw_ordinal = s.get("ordinal")
-            if raw_ordinal is not None:
-                if not isinstance(raw_ordinal, int) or isinstance(raw_ordinal, bool):
-                    return {"error": f"Section {i + 1} has an invalid ordinal."}
-                if raw_ordinal in seen_ordinals:
-                    return {"error": f"Duplicate ordinal {raw_ordinal} in the submitted sections."}
-                seen_ordinals.add(raw_ordinal)
-            text = s.get("text") or ""
-            total_chars += len(heading) + len(text)
-            if total_chars > NCERT_CONTENT_MAX_APPLY_SECTION_CHARS:
-                return {"error": f"This chapter's edited text is too large to re-apply directly (over {NCERT_CONTENT_MAX_APPLY_SECTION_CHARS} characters). Upload and preview the PDF again."}
-            # ordinal/word_count always come from this array's own position/text, never trusted
-            # from the client -- same rule _write_chapter_sections_safely and
-            # _apply_section_edit_action already follow for an already-loaded chapter's sections.
-            sections.append({"heading": heading, "text": text, "ordinal": i, "word_count": len(text.split())})
+        cls, subject, chapter_title, sections, err = _sanitize_client_sections(body)
+        if err:
+            return {"error": err}
 
         flags = ncert_ingest_core_mod.validate_sections(sections)
         verify = None

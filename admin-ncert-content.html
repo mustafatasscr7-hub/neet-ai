@@ -269,6 +269,10 @@
       <div class="exists-warning" id="existsWarning" style="display:none"></div>
       <div class="flags-box" id="flagsBox" style="display:none"></div>
       <div class="preview-sections" id="previewSections"></div>
+      <div class="verify-upload-row">
+        <button type="button" class="secondary-btn" id="previewVerifyBtn" onclick="verifyPreviewAgainstPdf()">Verify against PDF</button>
+        <span id="previewVerifyStatus" style="font-size:12px;color:#888;"></span>
+      </div>
       <div class="crosscheck-box" id="previewCrosscheckBox"></div>
       <div class="preview-actions">
         <label class="overwrite-check" id="overwriteRow" style="display:none">
@@ -339,12 +343,16 @@
   let currentPreview = null; // last /preview response, held until Apply or Cancel
 
   // ---------------- Unsaved-preview draft safety net ----------------
-  // The in-memory preview this page's Apply button relies on lives server-side (see
-  // _ncert_content_previews in server.py) and can disappear well before the admin is done editing
-  // -- a 30-minute TTL, a 5-concurrent-preview eviction, or a Railway restart/redeploy mid-edit.
-  // Apply itself now tolerates that (it falls back to writing straight from the sections this page
-  // already holds), but a page reload/crash would still lose those in-memory edits outright without
-  // this: every successful preview/edit response is mirrored into localStorage, so a reload can
+  // The server's own in-memory preview cache (see _ncert_content_previews in server.py) can
+  // disappear well before the admin is done editing -- a 30-minute TTL, a 5-concurrent-preview
+  // eviction, or a Railway restart/redeploy mid-edit. That no longer matters for section edits
+  // themselves (save/delete/merge/move/insert run entirely client-side against currentPreview,
+  // below) or for Apply (falls back to writing straight from the sections this page already
+  // holds); it only matters for the explicit "Verify against PDF" action, which re-sends this
+  // page's own copy of the PDF's bytes instead of depending on that cache either. What a page
+  // reload/crash WOULD still lose outright, without this, is the in-browser edit state itself: so
+  // every edit is mirrored into localStorage (the sections only, never the PDF bytes -- see
+  // previewChapter() -- those are too large for a reliable localStorage write), and a reload can
   // offer to restore exactly where the admin left off.
   const NCERT_DRAFT_PREFIX = 'ncert_content_draft:';
 
@@ -408,8 +416,12 @@
     const words = draft.sections.reduce((sum, s) => sum + (s.word_count || (s.text || '').trim().split(/\s+/).filter(Boolean).length), 0);
     currentPreview = {
       preview_id: draft.preview_id, class: draft.class, subject: draft.subject, chapter_title: draft.chapter_title,
-      sections: draft.sections, flags: [], words, section_count: draft.sections.length,
+      sections: draft.sections, flags: jsValidateSectionsLocal(draft.sections), words, section_count: draft.sections.length,
       exists: null, estimated_cost: null, verify: null,
+      // Never persisted to the draft (too large for localStorage) -- "Verify against PDF" still
+      // works here if the server's own preview cache happens to still be alive (preview_id), and
+      // otherwise asks the admin to re-upload, same as a restored draft always required.
+      pdfBase64: null, verifyStale: false,
     };
     const classEl = document.getElementById('uploadClass');
     const subjectEl = document.getElementById('uploadSubject');
@@ -943,15 +955,159 @@
     if (ta && wc) wc.textContent = `${wordCount(ta.value)} words`;
   }
 
-  async function postSectionEdit(mode, action, index, heading, text) {
-    let url, body;
-    if (mode.type === 'preview') {
-      url = `${API_BASE}/admin/ncert-content/preview/edit`;
-      body = { preview_id: mode.previewId, action, index, heading, text };
-    } else {
-      url = `${API_BASE}/admin/ncert-content/chapter/edit`;
-      body = { class: mode.cls, subject: mode.subject, chapter: mode.chapter, action, index, heading, text };
+  // ---------------- Preview-mode section edits: fully client-side ----------------
+  // The upload preview (#previewSections) is not yet applied to the database -- there is nothing
+  // for the server to lose except its own optional, in-memory, TTL'd cache of this same state. So
+  // save/delete/merge/move/insert on a preview run entirely in the browser, against the sections
+  // currentPreview already holds, with no server round trip and nothing that can ever come back
+  // "expired". Only ported here are the checks task item 2 calls for (required heading/text,
+  // duplicate headings, order, word counts, size limit) -- NCERT_EDIT_ACTIONS/jsApplySectionEditAction
+  // mirrors server.py's _apply_section_edit_action exactly; jsValidateSectionsLocal is a smaller,
+  // approximate mirror of ncert_ingest_core.validate_sections (it skips the garbled-font checks,
+  // which need full-chapter context) -- the server still re-runs the real validate_sections at
+  // Apply time regardless, so this is a live hint, not the final word.
+  const NCERT_EDIT_ACTIONS = ['save', 'delete', 'merge_prev', 'merge_next', 'move_up', 'move_down', 'insert_above', 'insert_below'];
+  const NCERT_MIN_HEADINGS = 3;
+  const NCERT_MIN_SECTION_WORDS = 3;
+  const NCERT_MAX_APPLY_SECTION_CHARS = 2000000;
+  const NCERT_HEADING_NUM_RE = /^(\d+(?:\.\d+)+)\s+(.+)$/;
+
+  function jsApplySectionEditAction(sections, action, index, heading, text) {
+    if (!NCERT_EDIT_ACTIONS.includes(action)) return [null, `Unknown action '${action}'.`];
+    if (!Number.isInteger(index)) return [null, 'A section index is required.'];
+
+    sections = sections.map(s => Object.assign({}, s));
+    const n = sections.length;
+
+    if (action === 'save') {
+      if (!(index >= 0 && index < n)) return [null, 'Invalid section index.'];
+      const newHeading = (heading || '').trim();
+      if (!newHeading) return [null, 'Heading is required.'];
+      sections[index].heading = newHeading;
+      sections[index].text = text || '';
+      return [sections, null];
     }
+
+    if (action === 'delete') {
+      if (!(index >= 0 && index < n)) return [null, 'Invalid section index.'];
+      if (n <= 1) return [null, 'Cannot delete the only remaining section.'];
+      sections.splice(index, 1);
+      return [sections, null];
+    }
+
+    if (action === 'merge_prev') {
+      if (!(index > 0 && index < n)) return [null, 'No previous section to merge with.'];
+      const prev = sections[index - 1], cur = sections[index];
+      prev.text = (prev.text || '').replace(/\s+$/, '') + '\n' + (cur.text || '').replace(/^\s+/, '');
+      sections.splice(index, 1);
+      return [sections, null];
+    }
+
+    if (action === 'merge_next') {
+      if (!(index >= 0 && index < n - 1)) return [null, 'No next section to merge with.'];
+      const cur = sections[index], nxt = sections[index + 1];
+      cur.text = (cur.text || '').replace(/\s+$/, '') + '\n' + (nxt.text || '').replace(/^\s+/, '');
+      sections.splice(index + 1, 1);
+      return [sections, null];
+    }
+
+    if (action === 'move_up') {
+      if (!(index > 0 && index < n)) return [null, 'Already at the top.'];
+      [sections[index - 1], sections[index]] = [sections[index], sections[index - 1]];
+      return [sections, null];
+    }
+
+    if (action === 'move_down') {
+      if (!(index >= 0 && index < n - 1)) return [null, 'Already at the bottom.'];
+      [sections[index], sections[index + 1]] = [sections[index + 1], sections[index]];
+      return [sections, null];
+    }
+
+    // insert_above / insert_below
+    const newHeading = (heading || '').trim();
+    if (!newHeading) return [null, 'Heading is required for the new section.'];
+    if (!(index >= 0 && index < n) && n > 0) return [null, 'Invalid section index.'];
+    let insertAt = action === 'insert_above' ? index : index + 1;
+    insertAt = Math.max(0, Math.min(insertAt, sections.length));
+    sections.splice(insertAt, 0, { heading: newHeading, text: text || '' });
+    return [sections, null];
+  }
+
+  function compareHeadingNumbers(a, b) {
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+      const diff = (a[i] || 0) - (b[i] || 0);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  }
+
+  function jsValidateSectionsLocal(sections) {
+    const flags = [];
+    if (sections.length < NCERT_MIN_HEADINGS) {
+      flags.push(`only ${sections.length} heading(s) found (minimum ${NCERT_MIN_HEADINGS})`);
+    }
+
+    const empty = sections.filter(s => !(s.text || '').trim()).map(s => s.heading || '(no heading)');
+    if (empty.length) flags.push('empty section(s): ' + empty.join(', '));
+
+    const tooShort = sections
+      .filter(s => (s.text || '').trim() && wordCount(s.text) < NCERT_MIN_SECTION_WORDS)
+      .map(s => s.heading || '(no heading)');
+    if (tooShort.length) flags.push(`section(s) under ${NCERT_MIN_SECTION_WORDS} words: ` + tooShort.join(', '));
+
+    const seen = new Set();
+    const dupes = [];
+    for (const s of sections) {
+      const h = (s.heading || '').trim();
+      if (seen.has(h) && !dupes.includes(h)) dupes.push(h);
+      seen.add(h);
+    }
+    if (dupes.length) flags.push('duplicate heading(s): ' + dupes.join(', '));
+
+    const numbered = [];
+    for (const s of sections) {
+      const m = NCERT_HEADING_NUM_RE.exec((s.heading || '').trim());
+      if (m) {
+        const parts = m[1].split('.').map(Number);
+        if (!parts.some(Number.isNaN)) numbered.push(parts);
+      }
+    }
+    for (let i = 1; i < numbered.length; i++) {
+      if (compareHeadingNumbers(numbered[i], numbered[i - 1]) < 0) {
+        flags.push(`section order: heading ${numbered[i].join('.')} appears after ${numbered[i - 1].join('.')}`);
+        break;
+      }
+    }
+
+    const totalChars = sections.reduce((sum, s) => sum + (s.heading || '').length + (s.text || '').length, 0);
+    if (totalChars > NCERT_MAX_APPLY_SECTION_CHARS) {
+      flags.push(`this chapter's edited text is too large to apply directly (over ${NCERT_MAX_APPLY_SECTION_CHARS} characters)`);
+    }
+
+    return flags;
+  }
+
+  // Runs one editor action against the preview's current in-memory sections and returns the same
+  // {sections, flags, words, section_count} shape postSectionEdit's server round trip used to --
+  // or {error} -- so applyEditResult/runSectionAction/runInsertAction don't need to know which
+  // path produced the result.
+  function runLocalSectionEdit(state, action, index, heading, text) {
+    const plain = state.sections.map(s => ({ heading: s.heading, text: s.text }));
+    const [newSections, err] = jsApplySectionEditAction(plain, action, index, heading, text);
+    if (err) return { error: err };
+    // ordinal/word_count on every section, same as the server's own _renumber_sections -- Apply
+    // and the localStorage draft only ever read heading/text themselves, but other code in this
+    // page (e.g. restoreDraft's word count) still checks for these fields first.
+    newSections.forEach((s, i) => { s.ordinal = i; s.word_count = wordCount(s.text); });
+    const flags = jsValidateSectionsLocal(newSections);
+    const words = newSections.reduce((sum, s) => sum + wordCount(s.text), 0);
+    return { sections: newSections, flags, words, section_count: newSections.length };
+  }
+
+  async function postSectionEdit(mode, action, index, heading, text) {
+    const url = `${API_BASE}/admin/ncert-content/chapter/edit`;
+    const body = { class: mode.cls, subject: mode.subject, chapter: mode.chapter, action, index, heading, text };
     try {
       const res = await fetch(url, { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
       if (res.status === 401) { logout(); return { error: 'Logged out.' }; }
@@ -972,13 +1128,24 @@
       heading = document.getElementById(`${containerId}-heading-${i}`).value;
       text = document.getElementById(`${containerId}-text-${i}`).value;
     }
+    const nextOpen = action === 'delete' ? null : (action === 'move_down' ? i + 1 : (action === 'move_up' ? i - 1 : i));
+
+    if (state.mode.type === 'preview') {
+      const result = runLocalSectionEdit(state, action, i, heading, text);
+      if (result.error) {
+        if (statusEl) { statusEl.textContent = result.error; statusEl.className = 'edit-section-status error'; }
+        return;
+      }
+      applyEditResult(containerId, result, nextOpen);
+      return;
+    }
+
     if (statusEl) { statusEl.textContent = 'Saving...'; statusEl.className = 'edit-section-status'; }
     const data = await postSectionEdit(state.mode, action, i, heading, text);
     if (data.error) {
       if (statusEl) { statusEl.textContent = data.error; statusEl.className = 'edit-section-status error'; }
       return;
     }
-    const nextOpen = action === 'delete' ? null : (action === 'move_down' ? i + 1 : (action === 'move_up' ? i - 1 : i));
     applyEditResult(containerId, data, nextOpen);
   }
 
@@ -989,6 +1156,17 @@
     const heading = document.getElementById(`${containerId}-insert-heading`).value;
     const text = document.getElementById(`${containerId}-insert-text`).value;
     const statusEl = document.getElementById(`${containerId}-insert-status`);
+
+    if (state.mode.type === 'preview') {
+      const result = runLocalSectionEdit(state, 'insert_above', atIndex, heading, text);
+      if (result.error) {
+        if (statusEl) { statusEl.textContent = result.error; statusEl.className = 'edit-section-status error'; }
+        return;
+      }
+      applyEditResult(containerId, result, atIndex);
+      return;
+    }
+
     if (statusEl) { statusEl.textContent = 'Adding...'; statusEl.className = 'edit-section-status'; }
     const data = await postSectionEdit(state.mode, 'insert_above', atIndex, heading, text);
     if (data.error) {
@@ -1011,7 +1189,9 @@
         currentPreview.flags = data.flags || [];
         currentPreview.words = data.words;
         currentPreview.section_count = data.section_count;
-        currentPreview.verify = data.verify;
+        // Local edits never re-run the PDF cross-check (no server call) -- the last known verify
+        // result just becomes stale until the admin explicitly clicks "Verify against PDF".
+        if (currentPreview.verify) currentPreview.verifyStale = true;
         saveDraft();
       }
       refreshPreviewBanner();
@@ -1029,11 +1209,22 @@
       `Class ${data.class} · ${data.subject} · ${data.section_count} section(s) · ${data.words} words · est. keywords cost ${formatCost(data.estimated_cost)}`;
     renderFlagsBox('flagsBox', data.flags || []);
     renderVerifyBlock('previewCrosscheck', data.verify, {
-      class: data.class, subject: data.subject, chapter: data.chapter_title, rerun: rerunPreviewVerify,
+      class: data.class, subject: data.subject, chapter: data.chapter_title, rerun: verifyPreviewAgainstPdf,
     });
     const verifyFailed = data.verify && data.verify.status === 'FAIL';
     document.getElementById('overrideVerifyRow').style.display = verifyFailed ? 'flex' : 'none';
     updateApplyButtonState();
+    updatePreviewVerifyStatus();
+  }
+
+  // Reflects whether the last PDF cross-check still matches the preview's current sections --
+  // edits (jsApplySectionEditAction/runLocalSectionEdit) never re-run it themselves (no server
+  // call), so a stale result is flagged here instead of silently shown as still-current.
+  function updatePreviewVerifyStatus() {
+    const el = document.getElementById('previewVerifyStatus');
+    if (!el) return;
+    el.textContent = (currentPreview && currentPreview.verifyStale)
+      ? 'Edited since the last check - click "Verify against PDF" to refresh.' : '';
   }
 
   async function verifyPassword() {
@@ -1148,6 +1339,11 @@
       if (data.error) { setUploadStatus(data.error, 'error'); return; }
 
       currentPreview = data;
+      // Keeps the PDF's own bytes in the browser for the rest of this session (task item 3) --
+      // never persisted to the localStorage draft (saveDraft() below), which only keeps the much
+      // smaller section list; see verifyPreviewAgainstPdf for why that's still enough.
+      currentPreview.pdfBase64 = base64;
+      currentPreview.verifyStale = false;
       renderPreview(data);
       saveDraft();
       setUploadStatus('', '');
@@ -1158,23 +1354,35 @@
     }
   }
 
-  // Re-runs the cross-check for the preview's CURRENT (possibly already-edited) sections, e.g.
-  // after "Mark as OK" -- deliberately does NOT re-POST /preview (that would re-extract the PDF
-  // from scratch and silently discard any edits made since the preview was created).
-  async function rerunPreviewVerify() {
-    if (!currentPreview || !currentPreview.preview_id) return;
+  // Explicit "Verify against PDF" for the upload preview -- re-sends the uploaded PDF's own bytes
+  // (kept client-side since previewChapter(), never relying on the server's optional, in-memory,
+  // TTL'd preview cache) together with the preview's CURRENT (possibly already-edited) sections,
+  // so it works even if that server-side cache is long gone. Used both by the explicit button and
+  // by "Mark as OK" (to refresh the panel with the decision applied, without re-extracting the PDF
+  // from scratch, which would silently discard any edits made since the preview was created).
+  async function verifyPreviewAgainstPdf() {
+    if (!currentPreview) return;
+    const statusEl = document.getElementById('previewVerifyStatus');
+    if (statusEl) statusEl.textContent = 'Checking against the PDF...';
     try {
       const res = await fetch(`${API_BASE}/admin/ncert-content/preview/reverify`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ preview_id: currentPreview.preview_id })
+        body: JSON.stringify({
+          preview_id: currentPreview.preview_id || '', data: currentPreview.pdfBase64 || '',
+          class: currentPreview.class, subject: currentPreview.subject, chapter_title: currentPreview.chapter_title,
+          sections: (currentPreview.sections || []).map(s => ({ heading: s.heading, text: s.text })),
+        })
       });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data.error) return;
+      if (res.status === 401) { logout(); return; }
+      const data = res.ok ? await res.json() : { error: await describeHttpError(res) };
+      if (data.error) { if (statusEl) statusEl.textContent = data.error; return; }
       currentPreview.verify = data.verify;
+      currentPreview.verifyStale = false;
       refreshPreviewBanner();
-    } catch (e) { /* leave the panel as-is on a transient network error */ }
+    } catch (e) {
+      if (statusEl) statusEl.textContent = 'Could not reach server.';
+    }
   }
 
   function renderPreview(data) {
@@ -1207,12 +1415,13 @@
     document.getElementById('overwriteCheckbox').checked = false;
 
     renderVerifyBlock('previewCrosscheck', data.verify, {
-      class: data.class, subject: data.subject, chapter: data.chapter_title, rerun: rerunPreviewVerify,
+      class: data.class, subject: data.subject, chapter: data.chapter_title, rerun: verifyPreviewAgainstPdf,
     });
     const verifyFailed = data.verify && data.verify.status === 'FAIL';
     document.getElementById('overrideVerifyRow').style.display = verifyFailed ? 'flex' : 'none';
     document.getElementById('overrideVerifyCheckbox').checked = false;
     updateApplyButtonState();
+    updatePreviewVerifyStatus();
   }
 
   // Disabled when validate_chapter itself flagged the chapter (always, no override for that), or

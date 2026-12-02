@@ -61,6 +61,10 @@ function makeModule() {
     escapeHtml(s) { return s == null ? '' : String(s); },
     renderPreview(data) { calls.renderPreview.push(data); },
     setUploadStatus(text, cls) { calls.setUploadStatus.push({ text, cls }); },
+    // Not the subject of this file (see test-ncert-content-local-edit.js for its own real,
+    // extracted copy) -- faked here the same way escapeHtml/renderPreview are, so restoreDraft's
+    // call to it doesn't require a 3-section-minimum fixture just to satisfy validation.
+    jsValidateSectionsLocal(sections) { return []; },
   };
   vm.createContext(sandbox);
   const wrapped = `(function() { let currentPreview = null;\n${draftSource}\nreturn { ${exportNames.join(', ')},\n${accessors} }; })()`;

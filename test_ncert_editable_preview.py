@@ -352,6 +352,99 @@ def test_missing_pdf_paragraph_still_listed_as_missing():
     check("status flips to FAIL", verify.get("status") == "FAIL", verify.get("status"))
 
 
+# ---------------------------------------------------------------------------
+# Part C: preview/reverify's stateless fallback (no stored preview to fall back on)
+# ---------------------------------------------------------------------------
+
+def test_reverify_stateless_fallback_when_preview_missing():
+    print("\n# preview/reverify falls back to the request body's own data/sections when the stored preview is gone")
+    tc, fake = setup()
+    pdf = good_pdf_b64()
+    p = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY}).json()
+    server._ncert_content_previews.clear()
+
+    res = tc.post("/admin/ncert-content/preview/reverify", json={
+        "preview_id": p["preview_id"], "data": pdf, "class": "11", "subject": "Biology",
+        "chapter_title": p["chapter_title"], "sections": p["sections"],
+    }, headers={"X-Admin-Key": ADMIN_KEY})
+    data = res.json()
+    check("reverify succeeds with no stored preview", not data.get("error"), data)
+    check("status is PASS (nothing was actually edited)", data.get("verify", {}).get("status") == "PASS", data.get("verify"))
+
+
+def test_reverify_stateless_catches_a_real_edit_made_after_the_preview_was_lost():
+    print("\n# The stateless reverify fallback still catches a real edit made after the preview was lost")
+    tc, fake = setup()
+    pdf = good_pdf_b64()
+    p = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY}).json()
+    server._ncert_content_previews.clear()
+
+    edited_sections = [dict(s) for s in p["sections"]]
+    edited_sections[0]["text"] = "A totally different short sentence."
+    res = tc.post("/admin/ncert-content/preview/reverify", json={
+        "preview_id": p["preview_id"], "data": pdf, "class": "11", "subject": "Biology",
+        "chapter_title": p["chapter_title"], "sections": edited_sections,
+    }, headers={"X-Admin-Key": ADMIN_KEY})
+    data = res.json()
+    missing = [d for d in data.get("verify", {}).get("differences", []) if d.get("type") == "missing"]
+    check("the original PDF paragraph shows up as missing", len(missing) >= 1, data.get("verify"))
+    check("status flips to FAIL", data.get("verify", {}).get("status") == "FAIL", data.get("verify"))
+
+
+def test_reverify_stateless_validates_sections():
+    print("\n# The stateless reverify fallback rejects malformed sections with a plain string error")
+    tc, fake = setup()
+    pdf = good_pdf_b64()
+    res = tc.post("/admin/ncert-content/preview/reverify", json={
+        "preview_id": "nonexistent", "data": pdf, "class": "11", "subject": "Biology",
+        "chapter_title": "A Test Chapter", "sections": [{"heading": "", "text": CLEAN_PARA}],
+    }, headers={"X-Admin-Key": ADMIN_KEY})
+    data = res.json()
+    check("empty heading is rejected with a plain string error", isinstance(data.get("error"), str) and "heading" in data["error"].lower(), data)
+
+
+def test_reverify_expired_message_when_nothing_to_fall_back_on():
+    print("\n# preview/reverify still shows the plain 'expired' message when there's truly nothing to recover from")
+    tc, fake = setup()
+    res = tc.post("/admin/ncert-content/preview/reverify", json={"preview_id": "nonexistent"}, headers={"X-Admin-Key": ADMIN_KEY})
+    data = res.json()
+    check(
+        "plain expired message with no preview and no fallback data",
+        data.get("error") == "This preview has expired or was not found. Upload and preview the PDF again.", data,
+    )
+
+
+def test_reverify_stateless_applies_mark_ok_decisions():
+    print("\n# The stateless reverify fallback still applies a previously marked-OK decision")
+    tc, fake = setup()
+    pdf = good_pdf_b64()
+    p = tc.post("/admin/ncert-content/preview", json={"class": "11", "subject": "Biology", "data": pdf}, headers={"X-Admin-Key": ADMIN_KEY}).json()
+    edited_sections = [dict(s) for s in p["sections"]]
+    edited_sections[0]["text"] = "A totally different short sentence."
+    server._ncert_content_previews.clear()  # the stored preview is gone before either reverify call below
+
+    first = tc.post("/admin/ncert-content/preview/reverify", json={
+        "preview_id": p["preview_id"], "data": pdf, "class": "11", "subject": "Biology",
+        "chapter_title": p["chapter_title"], "sections": edited_sections,
+    }, headers={"X-Admin-Key": ADMIN_KEY}).json()
+    real = [d for d in first.get("verify", {}).get("differences", []) if d.get("category") == "real"]
+    check("there is a real difference to mark OK", len(real) >= 1, first.get("verify"))
+    diff_key = real[0]["diff_key"]
+
+    mark_res = tc.post("/admin/ncert-content/verify/mark-ok", json={
+        "class": "11", "subject": "Biology", "chapter": p["chapter_title"], "diff_key": diff_key,
+    }, headers={"X-Admin-Key": ADMIN_KEY})
+    check("mark-ok itself succeeds", mark_res.json().get("ok") is True, mark_res.json())
+
+    second = tc.post("/admin/ncert-content/preview/reverify", json={
+        "preview_id": p["preview_id"], "data": pdf, "class": "11", "subject": "Biology",
+        "chapter_title": p["chapter_title"], "sections": edited_sections,
+    }, headers={"X-Admin-Key": ADMIN_KEY}).json()
+    marked = next((d for d in second.get("verify", {}).get("differences", []) if d.get("diff_key") == diff_key), None)
+    check("the marked-OK decision is still applied with no stored preview", bool(marked) and marked.get("marked_ok") is True, marked)
+    check("status is PASS once the only real difference is marked OK", second.get("verify", {}).get("status") == "PASS", second.get("verify"))
+
+
 def test_contractor_key_rejected_on_every_new_endpoint():
     print("\n# Contractor key rejected on every new editable-preview endpoint")
     tc, fake = setup()
@@ -503,6 +596,13 @@ def main():
     test_revalidation_catches_duplicate_and_empty_sections()
     test_added_by_you_is_informational_not_a_failure()
     test_missing_pdf_paragraph_still_listed_as_missing()
+
+    test_reverify_stateless_fallback_when_preview_missing()
+    test_reverify_stateless_catches_a_real_edit_made_after_the_preview_was_lost()
+    test_reverify_stateless_validates_sections()
+    test_reverify_expired_message_when_nothing_to_fall_back_on()
+    test_reverify_stateless_applies_mark_ok_decisions()
+
     test_contractor_key_rejected_on_every_new_endpoint()
     test_apply_of_edited_chapter_sets_source_pdf_edited()
     test_apply_of_unedited_preview_still_sets_source_pdf()
