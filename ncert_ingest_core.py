@@ -83,12 +83,22 @@ def deepseek_cost(cache_miss_tokens: int, cache_hit_tokens: int, output_tokens: 
 # chapter whose own text relies on a broken font this way is still caught by validate_chapter's
 # existing garbled-character check, unchanged by anything below.
 #
+# A PDF subscript/superscript is not always drawn smaller: some typesetting pipelines shift only
+# the baseline (a pure text-rise) and leave the font size exactly at the surrounding body size, so
+# the geometry below treats "meaningfully smaller" as optional and "meaningfully LARGER than the
+# body" as the only size-based disqualifier (guards against something like an enlarged drop digit
+# that happens to sit baseline-shifted on a body row). The baseline-offset check is what actually
+# carries the signal in both cases.
+#
 # Only a span whose ENTIRE text is digits/+/- is ever rewritten (never a bare letter exponent --
 # no Unicode subscript letter covers most of the alphabet anyway, so there is nothing safe to
 # guess there either). A row with no same-block body-sized neighbour within reach is never
 # touched at all -- this is what keeps an ordinary page number, a stand-alone running header, or
-# "Figure 2.4" from ever being misread as a formula: those have no SMALLER-still body-sized
-# sibling on the same visual row to even compare against.
+# "Figure 2.4" from ever being misread as a formula: those have no body-sized sibling on the same
+# visual row to even compare against. That body-sized reference can never be a digit/+/- run
+# itself (see _row_local_baseline) -- a prospective formula span is never allowed to vote for its
+# own normal baseline, which is what keeps a block made ENTIRELY of same-size digit spans (no real
+# body text at all) from ever being treated as its own reference.
 _SUBSCRIPT_ASCII_TO_UNICODE = {
     "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
     "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
@@ -148,19 +158,39 @@ def _cluster_spans_by_baseline(spans, tol):
 
 
 def _row_local_baseline(row, body_size):
-    """The most common baseline among this row's own body-sized spans, or None when the row has
-    no body-sized reference at all (a caption/header row entirely smaller than the block's body --
-    never touched, see module note above)."""
-    baselines = [s["origin"][1] for s in row if s["text"].strip() and s["size"] >= body_size * _SHIFT_SIZE_RATIO]
-    if not baselines:
+    """The baseline (origin y) carrying the most total characters among this row's own body-sized
+    REFERENCE spans, or None when the row has no reference at all (a caption/header row entirely
+    smaller than the block's body -- never touched, see module note above). Weighted by character
+    count rather than span count (mirroring _block_body_size) so a short span never outvotes a
+    long one on a tie.
+
+    A span whose entire text is a digit/+/- run is never counted as a reference, no matter its
+    size -- that shape is exactly what a prospective subscript/superscript candidate looks like,
+    and letting it vote for "the row's own normal baseline" would let it validate itself. Only a
+    span with at least one non-digit/sign character can anchor the reference baseline."""
+    candidates = [
+        s for s in row
+        if s["text"].strip()
+        and s["size"] >= body_size * _SHIFT_SIZE_RATIO
+        and not _FORMULA_SHIFT_CHARS_RE.match(s["text"].strip())
+    ]
+    if not candidates:
         return None
-    return max(set(baselines), key=baselines.count)
+    char_count_by_baseline = {}
+    for s in candidates:
+        y = s["origin"][1]
+        char_count_by_baseline[y] = char_count_by_baseline.get(y, 0) + len(s["text"].strip())
+    return max(char_count_by_baseline, key=lambda y: char_count_by_baseline[y])
 
 
 def _classify_span_shift(span, body_size, row_baseline):
     if row_baseline is None or not span["text"].strip():
         return "normal"
-    if span["size"] >= body_size * _SHIFT_SIZE_RATIO:
+    # Smaller-than-body and same-size-as-body are both eligible (a real subscript/superscript is
+    # sometimes drawn at body size with only the baseline shifted) -- only meaningfully LARGER
+    # than body disqualifies a span, with a small allowance for the rounding _block_body_size's
+    # own round(size, 1) can introduce.
+    if span["size"] > body_size + 0.05:
         return "normal"
     y = span["origin"][1]
     if y < row_baseline - _SHIFT_BASELINE_TOL:
@@ -202,16 +232,51 @@ def convert_formula_spans_in_block(block):
     return conversions
 
 
+def _char_spans_from_rawdict_blocks(raw_blocks):
+    """Rebuilds each text block's lines/spans from page.get_text("rawdict") as one PSEUDO-SPAN
+    PER CHARACTER (text is that single character, size/origin exactly as PyMuPDF reports for it),
+    discarding every other rawdict key. This exists because page.get_text("dict") silently merges
+    a character into its neighbours' span whenever font/size/color match, even when that one
+    character's own origin (baseline) does not -- confirmed via a synthetic-PDF experiment: a
+    same-size subscript digit inserted with only its y position shifted came back as part of one
+    single unbroken dict span with the FIRST character's origin, the shifted digit's own position
+    nowhere in the result. A real PDF subscript/superscript rendered via a baseline-only text rise
+    (no font-size change) is exactly this shape, so the dict-level span is the wrong granularity
+    to detect it at all -- rawdict's own per-character "chars" list (each with its own origin)
+    still has it.
+
+    A pseudo-span of length 1 is, for every purpose _block_body_size / _cluster_spans_by_baseline
+    / _row_local_baseline / _classify_span_shift / convert_formula_spans_in_block care about,
+    indistinguishable from a real one-character span, so none of that logic changes -- only the
+    granularity of what gets fed into it does."""
+    blocks = []
+    for b in raw_blocks:
+        if b.get("type") != 0:
+            blocks.append({"type": b.get("type")})
+            continue
+        new_lines = []
+        for line in b.get("lines", []):
+            new_spans = []
+            for s in line.get("spans", []):
+                size = s["size"]
+                for c in s.get("chars", []):
+                    new_spans.append({"text": c["c"], "size": size, "origin": c["origin"]})
+            new_lines.append({"spans": new_spans})
+        blocks.append({"type": 0, "lines": new_lines})
+    return blocks
+
+
 def _render_text_blocks(blocks):
-    """Reproduces page.get_text()'s own plain-text output from the SAME page.get_text("dict")
-    structure: every span's text in a dict 'line' is concatenated with no separator (whatever
-    whitespace a line needs is already literally part of some span's own text), and one "\\n"
-    follows each line -- confirmed empirically against both real and synthetic PDFs, including a
-    page with an interleaved image block (contributes nothing) and a large inter-paragraph gap
-    (no extra blank-line separator at the block boundary, at least on this PyMuPDF version).
-    extract_pages_text_from_bytes below calls this FIRST with the spans completely unmodified and
-    compares the result against page.get_text() byte-for-byte before trusting this reconstruction
-    for anything -- see that function's own docstring for why."""
+    """Reproduces page.get_text()'s own plain-text output from the SAME block/line/span shape
+    _char_spans_from_rawdict_blocks above builds (one pseudo-span per character): every span's
+    text in a 'line' is concatenated with no separator (whatever whitespace a line needs is
+    already literally part of some span's own text), and one "\\n" follows each line -- confirmed
+    empirically against both real and synthetic PDFs, including a page with an interleaved image
+    block (contributes nothing) and a large inter-paragraph gap (no extra blank-line separator at
+    the block boundary, at least on this PyMuPDF version). extract_pages_text_from_bytes below
+    calls this FIRST with the spans completely unmodified and compares the result against
+    page.get_text() byte-for-byte before trusting this reconstruction for anything -- see that
+    function's own docstring for why."""
     out = []
     for b in blocks:
         if b.get("type") != 0:
@@ -314,8 +379,8 @@ def extract_pages_text_from_bytes(pdf_bytes: bytes, convert_formulas: bool = Tru
             pages.append(plain)
             page_formula_ok.append(None)
             continue
-        page_dict = page.get_text("dict")
-        blocks = page_dict["blocks"]
+        page_rawdict = page.get_text("rawdict")
+        blocks = _char_spans_from_rawdict_blocks(page_rawdict["blocks"])
         if _render_text_blocks(blocks) != plain:
             pages.append(plain)
             page_formula_ok.append(False)

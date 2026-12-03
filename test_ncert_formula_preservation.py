@@ -328,6 +328,93 @@ def test_verifier_still_rejects_a_genuine_near_miss():
           detail=f"shown={shown} dropped={dropped}")
 
 
+# ---------------- 8. Same-size (text-rise-only) subscript/superscript geometry ----------------
+# A PDF subscript/superscript is not always drawn smaller -- some pipelines shift only the
+# baseline and leave the font size at the body size. These exercise that path specifically.
+
+def test_same_size_lowered_digit_converts_to_subscript():
+    print("\n8. a SAME-SIZE (not reduced), baseline-lowered digit span among real prose converts to subscript")
+
+    def build(page):
+        x, y = 72, 100
+        x = insert_run(page, x, y, "The formula is written as X", 11)
+        x = insert_run(page, x, y + 2.5, "3", 11)  # same size as body, baseline lowered only
+        insert_run(page, x, y, "Y in this sentence of the chapter.", 11)
+
+    pdf_bytes = one_page_pdf(build)
+    doc, pages, ok = core.extract_pages_text_from_bytes(pdf_bytes)
+    doc.close()
+    text = pages[0]
+    check("page's own structural self-check passed", ok == [True])
+    check("same-size lowered '3' became subscript X₃Y", "X₃Y" in text, detail=repr(text))
+    check("no stray plain ASCII 'X3Y' leaked", "X3Y" not in text)
+
+
+def test_same_size_raised_sign_converts_to_superscript():
+    print("\n8b. a SAME-SIZE, baseline-raised sign span among real prose converts to superscript")
+
+    def build(page):
+        x, y = 72, 100
+        x = insert_run(page, x, y, "The ion is written as X", 11)
+        x = insert_run(page, x, y - 2.5, "+", 11)  # same size as body, baseline raised only
+        insert_run(page, x, y, " and it carries a positive charge in the solution described here.", 11)
+
+    pdf_bytes = one_page_pdf(build)
+    doc, pages, ok = core.extract_pages_text_from_bytes(pdf_bytes)
+    doc.close()
+    text = pages[0]
+    check("page's own structural self-check passed", ok == [True])
+    check("same-size raised '+' became superscript X⁺", "X⁺" in text, detail=repr(text))
+    check("no stray plain ASCII 'X+' leaked", "X+" not in text)
+
+
+def test_same_size_digit_only_block_still_a_noop():
+    print("\n8c. a block made ENTIRELY of same-size digit-only spans (no real prose at all) converts nothing")
+    block = {"lines": [{"spans": [
+        _span("12", 11.0, 400.0, 50.0),
+        _span("34", 11.0, 410.0, 53.0),
+    ]}]}
+    conversions = core.convert_formula_spans_in_block(block)
+    check("no conversion without a real (non-digit) body reference, even at the body's own size", conversions == 0)
+    check("spans left as literal ASCII", block["lines"][0]["spans"][0]["text"] == "12" and block["lines"][0]["spans"][1]["text"] == "34")
+
+
+def test_larger_than_body_digit_on_body_row_not_converted():
+    print("\n8d. a genuinely LARGER digit span, baseline-shifted on a body-text row, is NOT converted")
+
+    def build(page):
+        x, y = 72, 100
+        x = insert_run(page, x, y, "Section ", 11)
+        x = insert_run(page, x, y + 3, "2", 16)  # larger than body, not smaller -- must not qualify
+        insert_run(page, x, y, " discusses photosynthesis in detail across several pages of the chapter.", 11)
+
+    pdf_bytes = one_page_pdf(build)
+    doc, pages, ok = core.extract_pages_text_from_bytes(pdf_bytes)
+    doc.close()
+    text = pages[0]
+    check("page's own structural self-check passed", ok == [True])
+    check("the larger '2' is left as plain ASCII, not shrunk into a subscript", "Section 2 discusses" in text,
+          detail=repr(text))
+
+
+def test_same_size_digit_span_with_no_offset_untouched():
+    print("\n8e. a SAME-SIZE digit span with NO baseline offset at all stays untouched despite being an eligible size")
+
+    def build(page):
+        x, y = 72, 100
+        x = insert_run(page, x, y, "See page ", 11)
+        x = insert_run(page, x, y, "42", 11)  # separate span, same size, same baseline -- no shift
+        insert_run(page, x, y, " for more on this topic in the chapter.", 11)
+
+    pdf_bytes = one_page_pdf(build)
+    doc, pages, ok = core.extract_pages_text_from_bytes(pdf_bytes)
+    doc.close()
+    text = pages[0]
+    check("page's own structural self-check passed", ok == [True])
+    check("an un-shifted same-size '42' is left exactly as plain ASCII", "See page 42 for more" in text,
+          detail=repr(text))
+
+
 if __name__ == "__main__":
     test_subscript_superscript_convert()
     test_ordinary_numbers_and_headers_untouched()
@@ -341,5 +428,10 @@ if __name__ == "__main__":
     test_verifier_matches_ascii_quote_to_unicode_formula_source()
     test_verifier_matches_ascii_arrow_to_unicode_arrow_source()
     test_verifier_still_rejects_a_genuine_near_miss()
+    test_same_size_lowered_digit_converts_to_subscript()
+    test_same_size_raised_sign_converts_to_superscript()
+    test_same_size_digit_only_block_still_a_noop()
+    test_larger_than_body_digit_on_body_row_not_converted()
+    test_same_size_digit_span_with_no_offset_untouched()
     print(f"\n{len(_passed)} passed, {len(_failed)} failed")
     sys.exit(1 if _failed else 0)
