@@ -154,6 +154,27 @@
   .insert-row .action-btn { font-size: 11px; }
   .added-by-you-note { font-size: 11px; color: #4f8ef7; margin-top: 6px; }
 
+  /* Formula keyboard -- a plain-Unicode (never LaTeX) sub/superscript, symbol and reaction-builder
+     panel attached under every section heading/text box. See renderFormulaKeyboardPanel() in script. */
+  .fk-bar { display: flex; justify-content: flex-end; margin-bottom: 4px; }
+  .fk-toggle { background: transparent; border: 1px solid #2a2a2a; color: #4f8ef7; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; font-family: 'Inter', sans-serif; }
+  .fk-toggle:hover { border-color: #4f8ef7; background: #4f8ef715; }
+  .fk-panel { display: none; border: 1px solid #1e1e1e; border-radius: 6px; background: #0d0d0d; padding: 8px 10px; margin: 4px 0 8px; }
+  .fk-panel.fk-open { display: block; }
+  .fk-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 3px 0; }
+  .fk-row-label { font-size: 10px; color: #666; text-transform: uppercase; letter-spacing: 0.04em; min-width: 82px; flex: 0 0 auto; }
+  .fk-row-chips { display: flex; gap: 4px; flex-wrap: wrap; flex: 1 1 auto; }
+  .fk-chip { background: #151515; border: 1px solid #2a2a2a; color: #ececec; min-width: 30px; height: 30px; padding: 0 8px; border-radius: 5px; font-size: 12px; cursor: pointer; font-family: 'Inter', sans-serif; }
+  .fk-chip:hover { border-color: #4f8ef7; color: #4f8ef7; }
+  .fk-chip-action { color: #4f8ef7; border-color: #4f8ef750; font-weight: 600; }
+  .fk-hint { font-size: 11px; color: #4f8ef7; min-height: 14px; margin-top: 4px; }
+  .fk-rx { border-top: 1px solid #1e1e1e; margin-top: 6px; padding-top: 8px; }
+  .fk-rx-title { font-size: 10px; color: #666; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
+  .fk-rx-row { display: flex; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
+  .fk-rx-row input[type="text"] { flex: 1 1 160px; background: #151515; border: 1px solid #2a2a2a; border-radius: 5px; padding: 7px 8px; color: #ececec; font-size: 12px; font-family: 'Inter', sans-serif; outline: none; min-height: 30px; }
+  .fk-rx-row input[type="text"]:focus { border-color: #4f8ef7; }
+  .fk-rx-row select { background: #151515; border: 1px solid #2a2a2a; border-radius: 5px; padding: 7px 8px; color: #ececec; font-size: 12px; font-family: 'Inter', sans-serif; outline: none; min-height: 30px; }
+
   /* "Save all" for the loaded-chapter editor -- editing a heading/text no longer saves itself;
      it marks the row with a small blue dot and the change sits in memory until Save all runs. */
   .edited-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #4f8ef7; margin-left: 7px; vertical-align: middle; }
@@ -398,6 +419,226 @@
     return escapeHtml(s).replace(/"/g, '&quot;');
   }
 
+  // ---------------- Formula keyboard ----------------
+  // A one-tap sub/superscript, arrow/symbol and reaction-builder panel attached under every
+  // section heading/text box below. Inserts plain Unicode characters only (never LaTeX/$$...$$)
+  // to match how NCERT section text is actually stored, and never runs on its own while typing or
+  // pasting -- every change is one explicit button press, so Ctrl+Z always undoes exactly one of
+  // them. No model calls, nothing here ever logs or transmits NCERT text itself.
+  const FK_OPEN_KEY = 'ncert_fk_open';
+
+  function fkDefaultOpen() {
+    try { return localStorage.getItem(FK_OPEN_KEY) === '1'; } catch (e) { return false; }
+  }
+
+  function fkSetDefaultOpen(open) {
+    try { localStorage.setItem(FK_OPEN_KEY, open ? '1' : '0'); } catch (e) { /* no persistence, panel still toggles */ }
+  }
+
+  function fkTogglePanel(targetId) {
+    const panel = document.getElementById(`fk-panel-${targetId}`);
+    const btn = document.getElementById(`fk-btn-${targetId}`);
+    if (!panel) return;
+    const open = !panel.classList.contains('fk-open');
+    panel.classList.toggle('fk-open', open);
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    fkSetDefaultOpen(open);
+  }
+
+  const FK_SUB_DIGIT_MAP = { '0': '₀', '1': '₁', '2': '₂', '3': '₃', '4': '₄', '5': '₅', '6': '₆', '7': '₇', '8': '₈', '9': '₉', '+': '₊', '-': '₋' };
+  const FK_SUP_DIGIT_MAP = { '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹', '+': '⁺', '-': '⁻' };
+  const FK_SUB_REV_MAP = Object.fromEntries(Object.entries(FK_SUB_DIGIT_MAP).map(([a, b]) => [b, a]));
+  const FK_SUP_REV_MAP = Object.fromEntries(Object.entries(FK_SUP_DIGIT_MAP).map(([a, b]) => [b, a]));
+  const FK_ARROWS = ['→', '←', '⇌', '↑', '↓'];
+  const FK_SYMBOLS = ['°', '±', '×', '−', '·', 'Δ', 'α', 'β', 'γ', 'μ', 'π', '≥', '≤', '≈'];
+  const FK_COMMON_FORMULAS = ['H₂O', 'CO₂', 'O₂', 'N₂', 'NH₃', 'ATP', 'ADP', 'NAD⁺', 'NADH', 'NADP⁺', 'NADPH', 'C₆H₁₂O₆', 'Ca²⁺', 'Mg²⁺', 'Na⁺', 'K⁺', 'Cl⁻', 'PO₄³⁻', 'SO₄²⁻', 'HCO₃⁻', 'NO₃⁻'];
+
+  function fkMapChars(text, map) {
+    return Array.from(text).map(c => map[c] || c).join('');
+  }
+
+  // Sub/Sup buttons toggle a selection between plain and converted form: if it's already entirely
+  // in the target script (and has nothing left to convert), it converts back to plain.
+  function fkToggleScript(text, map, revMap) {
+    const chars = Array.from(text);
+    const hasPlain = chars.some(c => map.hasOwnProperty(c));
+    const hasConverted = chars.some(c => revMap.hasOwnProperty(c));
+    if (hasConverted && !hasPlain) return fkMapChars(text, revMap);
+    return fkMapChars(text, map);
+  }
+
+  // Converts one whitespace-free fragment from ASCII to Unicode notation: a digit run right after
+  // a letter/bracket becomes a subscript (an atom count, e.g. the "2" in H2O); a trailing sign,
+  // optionally preceded by one digit, becomes a superscript charge (Ca2+ -> Ca2+ split as "Ca" +
+  // "2+"). Only runs on tokens that contain a letter, so plain numbers, dates and units are never
+  // touched. Known limitation: a trailing single digit immediately before the sign is always read
+  // as charge magnitude, not as the molecule's own subscript (HCO3- -> HCO3- would come out as
+  // HCO with a superscript 3-, not HCO with a subscript 3 and a superscript - ); unlike Ca2+/SO4^2-
+  // /PO4^3-, that one case needs the one-tap HCO3- button instead -- disambiguating it from ASCII
+  // alone would need a chemistry dictionary, not a character-shape rule.
+  function fkFormatToken(tok) {
+    if (!/[A-Za-z]/.test(tok)) return tok;
+    let rest = tok, chargeSup = '';
+    const m = /^(.*?)([0-9]?)([+-])$/.exec(tok);
+    if (m && /[A-Za-z0-9)\]]$/.test(m[1])) {
+      rest = m[1];
+      chargeSup = fkMapChars(m[2] + m[3], FK_SUP_DIGIT_MAP);
+    }
+    rest = rest.replace(/([A-Za-z)\]])([0-9]+)/g, (full, pre, digits) => pre + fkMapChars(digits, FK_SUB_DIGIT_MAP));
+    return rest + chargeSup;
+  }
+
+  function fkFormatFormulaText(str) {
+    return str.replace(/<=>/g, '⇌').replace(/->/g, '→')
+      .split(/(\s+)/).map(part => (/^\s*$/.test(part) ? part : fkFormatToken(part))).join('');
+  }
+
+  // Inserts text at the caret, replacing any selection, via execCommand first -- so the field's
+  // native undo (Ctrl+Z) sees one ordinary edit -- falling back to setRangeText + a manual input
+  // event where execCommand('insertText') isn't supported.
+  function fkInsertAtCaret(el, text) {
+    el.focus();
+    let ok = false;
+    try { ok = !!(document.execCommand && document.execCommand('insertText', false, text)); } catch (e) { ok = false; }
+    if (!ok) {
+      const start = el.selectionStart, end = el.selectionEnd;
+      el.setRangeText(text, start, end, 'end');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+
+  function fkInsert(targetId, text) {
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    fkInsertAtCaret(el, text);
+  }
+
+  function fkShowHint(targetId, msg) {
+    const hint = document.getElementById(`fk-hint-${targetId}`);
+    if (!hint) return;
+    hint.textContent = msg;
+    clearTimeout(hint._fkTimer);
+    hint._fkTimer = setTimeout(() => { hint.textContent = ''; }, 2500);
+  }
+
+  function fkTransformSelection(targetId, transformFn, emptyMsg) {
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    const start = el.selectionStart, end = el.selectionEnd;
+    if (start === end) { fkShowHint(targetId, emptyMsg || 'Select some text first.'); return; }
+    const result = transformFn(el.value.slice(start, end));
+    el.focus();
+    el.setSelectionRange(start, end);
+    fkInsertAtCaret(el, result);
+    el.setSelectionRange(start, start + result.length);
+  }
+
+  function fkToggleSub(targetId) {
+    fkTransformSelection(targetId, t => fkToggleScript(t, FK_SUB_DIGIT_MAP, FK_SUB_REV_MAP));
+  }
+
+  function fkToggleSup(targetId) {
+    fkTransformSelection(targetId, t => fkToggleScript(t, FK_SUP_DIGIT_MAP, FK_SUP_REV_MAP));
+  }
+
+  function fkFormatSelection(targetId) {
+    fkTransformSelection(targetId, fkFormatFormulaText, 'Select the ASCII formula to convert first.');
+  }
+
+  function fkKeydown(targetId, e) {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    if (e.key === ',') { e.preventDefault(); fkToggleSub(targetId); }
+    else if (e.key === '.') { e.preventDefault(); fkToggleSup(targetId); }
+    else if (e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); fkFormatSelection(targetId); }
+  }
+
+  function fkInsertReaction(targetId) {
+    const reactantsEl = document.getElementById(`${targetId}-fk-rx-reactants`);
+    const productsEl = document.getElementById(`${targetId}-fk-rx-products`);
+    const condEl = document.getElementById(`${targetId}-fk-rx-cond`);
+    const arrowEl = document.getElementById(`${targetId}-fk-rx-arrow`);
+    const reactants = reactantsEl.value.trim(), products = productsEl.value.trim();
+    if (!reactants || !products) { fkShowHint(targetId, 'Enter both reactants and products first.'); return; }
+    const cond = condEl.value.trim();
+    const line = `${fkFormatFormulaText(reactants)} ${arrowEl.value} ${fkFormatFormulaText(products)}` + (cond ? ` (${cond})` : '');
+    fkInsert(targetId, line);
+    reactantsEl.value = ''; productsEl.value = ''; condEl.value = '';
+    fkShowHint(targetId, 'Inserted.');
+  }
+
+  function fkEsc(s) {
+    return String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  }
+
+  function fkButtonsRow(targetId, label, items) {
+    const btns = items.map(s =>
+      `<button type="button" class="fk-chip" title="Insert ${escapeAttr(s)}" onmousedown="event.preventDefault()" onclick="fkInsert('${targetId}','${fkEsc(s)}')">${escapeHtml(s)}</button>`
+    ).join('');
+    return `<div class="fk-row"><span class="fk-row-label">${escapeHtml(label)}</span><div class="fk-row-chips">${btns}</div></div>`;
+  }
+
+  function fkSubRow(targetId) {
+    const toggle = `<button type="button" class="fk-chip fk-chip-action" title="Subscript the selected text (Ctrl+,)" onmousedown="event.preventDefault()" onclick="fkToggleSub('${targetId}')">Sub</button>`;
+    const digits = '0123456789+-'.split('').map(c =>
+      `<button type="button" class="fk-chip" title="Insert ${FK_SUB_DIGIT_MAP[c]}" onmousedown="event.preventDefault()" onclick="fkInsert('${targetId}','${FK_SUB_DIGIT_MAP[c]}')">${FK_SUB_DIGIT_MAP[c]}</button>`
+    ).join('');
+    return `<div class="fk-row"><span class="fk-row-label">Subscript</span><div class="fk-row-chips">${toggle}${digits}</div></div>`;
+  }
+
+  function fkSupRow(targetId) {
+    const toggle = `<button type="button" class="fk-chip fk-chip-action" title="Superscript the selected text (Ctrl+.)" onmousedown="event.preventDefault()" onclick="fkToggleSup('${targetId}')">Sup</button>`;
+    const digits = '0123456789+-'.split('').map(c =>
+      `<button type="button" class="fk-chip" title="Insert ${FK_SUP_DIGIT_MAP[c]}" onmousedown="event.preventDefault()" onclick="fkInsert('${targetId}','${FK_SUP_DIGIT_MAP[c]}')">${FK_SUP_DIGIT_MAP[c]}</button>`
+    ).join('');
+    return `<div class="fk-row"><span class="fk-row-label">Superscript</span><div class="fk-row-chips">${toggle}${digits}</div></div>`;
+  }
+
+  function fkFormatRow(targetId) {
+    return `<div class="fk-row"><span class="fk-row-label">Format</span><div class="fk-row-chips">` +
+      `<button type="button" class="fk-chip fk-chip-action" title="Convert the selected ASCII formula, e.g. H2O or Ca2+ (Ctrl+Shift+F)" onmousedown="event.preventDefault()" onclick="fkFormatSelection('${targetId}')">Format formula</button>` +
+      `</div></div>`;
+  }
+
+  function fkReactionBuilder(targetId) {
+    return `
+      <div class="fk-rx">
+        <div class="fk-rx-title">Reaction builder</div>
+        <div class="fk-rx-row">
+          <input type="text" id="${targetId}-fk-rx-reactants" placeholder="Reactants, e.g. 6CO2 + 12H2O"/>
+          <select id="${targetId}-fk-rx-arrow">
+            <option value="→">→</option>
+            <option value="⇌">⇌</option>
+          </select>
+        </div>
+        <div class="fk-rx-row">
+          <input type="text" id="${targetId}-fk-rx-products" placeholder="Products, e.g. C6H12O6 + 6O2 + 6H2O"/>
+        </div>
+        <div class="fk-rx-row">
+          <input type="text" id="${targetId}-fk-rx-cond" placeholder="Conditions / enzyme (optional), e.g. light, chlorophyll"/>
+          <button type="button" class="action-btn" onmousedown="event.preventDefault()" onclick="fkInsertReaction('${targetId}')">Insert reaction</button>
+        </div>
+      </div>`;
+  }
+
+  // The toggle button sits above the box; renderFormulaKeyboardPanel's result sits below it (see
+  // callers in renderSectionEditorForm/renderInsertForm) -- opening the panel never covers or
+  // shifts the box itself. mode 'symbols' (headings) shows only the Greek-letter/operator row;
+  // mode 'full' (section/insert body text) shows every row, including the reaction builder.
+  function renderFormulaKeyboardButton(targetId) {
+    const open = fkDefaultOpen();
+    return `<div class="fk-bar"><button type="button" class="fk-toggle" id="fk-btn-${targetId}" aria-expanded="${open}" onmousedown="event.preventDefault()" onclick="fkTogglePanel('${targetId}')">Formula keyboard</button></div>`;
+  }
+
+  function renderFormulaKeyboardPanel(targetId, mode) {
+    const open = fkDefaultOpen();
+    const rows = mode === 'symbols'
+      ? fkButtonsRow(targetId, 'Symbols', FK_SYMBOLS)
+      : fkSubRow(targetId) + fkSupRow(targetId) + fkButtonsRow(targetId, 'Arrows', FK_ARROWS) +
+        fkButtonsRow(targetId, 'Symbols', FK_SYMBOLS) + fkButtonsRow(targetId, 'Common formulas', FK_COMMON_FORMULAS) +
+        fkFormatRow(targetId) + fkReactionBuilder(targetId);
+    return `<div class="fk-panel${open ? ' fk-open' : ''}" id="fk-panel-${targetId}">${rows}<div class="fk-hint" id="fk-hint-${targetId}"></div></div>`;
+  }
+
   // ---------------- Editable section rows (preview + loaded chapter) ----------------
   // Shared between the upload preview (#previewSections, mode {type:'preview', previewId}) and
   // the loaded-chapter detail (#detailSections, mode {type:'chapter', cls, subject, chapter}).
@@ -497,9 +738,15 @@
       : `<button type="button" class="action-btn" onclick="runSectionAction('${containerId}', ${i}, 'save')">Save</button>`;
     const headingOninput = isChapterMode ? ` oninput="onFieldEdited('${containerId}', ${i})"` : '';
     const textOninput = isChapterMode ? `onFieldEdited('${containerId}', ${i})` : `updateLiveWc('${containerId}', ${i})`;
+    const headingId = `${containerId}-heading-${i}`;
+    const textId = `${containerId}-text-${i}`;
     return `
-      <input type="text" id="${containerId}-heading-${i}" value="${escapeAttr(s.heading)}"${headingOninput}/>
-      <textarea id="${containerId}-text-${i}" oninput="${textOninput}">${escapeHtml(s.text)}</textarea>
+      ${renderFormulaKeyboardButton(headingId)}
+      <input type="text" id="${headingId}" value="${escapeAttr(s.heading)}"${headingOninput}/>
+      ${renderFormulaKeyboardPanel(headingId, 'symbols')}
+      ${renderFormulaKeyboardButton(textId)}
+      <textarea id="${textId}" oninput="${textOninput}" onkeydown="fkKeydown('${textId}', event)">${escapeHtml(s.text)}</textarea>
+      ${renderFormulaKeyboardPanel(textId, 'full')}
       <div class="edit-wc-live" id="${containerId}-wc-${i}">${wordCount(s.text)} words</div>
       <div class="edit-section-actions">
         ${saveBtn}
@@ -659,11 +906,17 @@
 
   function renderInsertForm(containerId, atIndex, open) {
     if (!open) return '';
+    const headingId = `${containerId}-insert-heading`;
+    const textId = `${containerId}-insert-text`;
     return `
       <div class="edit-section-row">
         <div class="edit-section-editor open">
-          <input type="text" id="${containerId}-insert-heading" placeholder="Heading, e.g. 6.1.4 New Topic"/>
-          <textarea id="${containerId}-insert-text" placeholder="Section text" oninput="updateInsertWc('${containerId}')"></textarea>
+          ${renderFormulaKeyboardButton(headingId)}
+          <input type="text" id="${headingId}" placeholder="Heading, e.g. 6.1.4 New Topic"/>
+          ${renderFormulaKeyboardPanel(headingId, 'symbols')}
+          ${renderFormulaKeyboardButton(textId)}
+          <textarea id="${textId}" placeholder="Section text" oninput="updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)"></textarea>
+          ${renderFormulaKeyboardPanel(textId, 'full')}
           <div class="edit-wc-live" id="${containerId}-insert-wc">0 words</div>
           <div class="edit-section-actions">
             <button type="button" class="action-btn" onclick="runInsertAction('${containerId}', ${atIndex})">Add section</button>
