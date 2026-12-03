@@ -3946,8 +3946,28 @@ loosely related line just to have something to quote:
 {_NCERT_SECTIONS_NONE}
 {_NCERT_BLOCK_END}"""
 
+# NCERT text now preserves real subscript/superscript digits and charge signs (H2O, Ca2+ --
+# see ncert_ingest_core.py's own formula-preservation module note) and, for a reaction, the
+# real Unicode arrow. A model's own quote of that same passage routinely retypes these in plain
+# ASCII (H2O, Ca2+, ->) rather than copying the exact Unicode glyph -- maps both sides of the
+# verbatim-substring check below onto the SAME ASCII form so that still counts as an exact match.
+# Never changes the quote actually SHOWN to the student: that's always the stored section's own
+# original text (see _locate_source_span, which applies this identical mapping only to find the
+# right offsets, then returns the ORIGINAL substring, formula glyphs and all).
+_NCERT_FORMULA_ASCII_MAP = {
+    "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4",
+    "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9",
+    "₊": "+", "₋": "-",
+    "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+    "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
+    "⁺": "+", "⁻": "-",
+    "→": "->", "⟶": "->", "⇒": "=>",
+    "←": "<-", "⇐": "<=", "⇌": "<=>", "↔": "<->",
+}
+
 def _normalize_ncert_quote_text(s: str) -> str:
     s = (s or "").replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    s = "".join(_NCERT_FORMULA_ASCII_MAP.get(ch, ch) for ch in s)
     return re.sub(r"\s+", " ", s).strip().lower()
 
 # Formatting-tolerant candidate split (2026-11-10): live testing found Qwen-Flash's block (both
@@ -4019,6 +4039,14 @@ def _locate_source_span(normalized_candidate: str, source_text: str):
         elif ch in "‘’":
             out_chars.append("'")
             offsets.append(i)
+        elif ch in _NCERT_FORMULA_ASCII_MAP:
+            # May expand to more than one ASCII character (an arrow -> "->") -- every expanded
+            # character still maps back to this SAME original index, so idx/idx+len-1 below
+            # always resolve to a real position in source_text no matter how many formula
+            # characters were expanded earlier in the string.
+            for mapped_ch in _NCERT_FORMULA_ASCII_MAP[ch]:
+                out_chars.append(mapped_ch)
+                offsets.append(i)
         elif ch.isspace():
             if out_chars and out_chars[-1] == " ":
                 continue

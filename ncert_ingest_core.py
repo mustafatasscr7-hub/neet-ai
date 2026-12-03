@@ -61,10 +61,272 @@ def deepseek_cost(cache_miss_tokens: int, cache_hit_tokens: int, output_tokens: 
     return (cache_miss_tokens * r["cache_miss"] + cache_hit_tokens * r["cache_hit"] + output_tokens * r["output"]) / 1_000_000
 
 
-def extract_pages_text_from_bytes(pdf_bytes: bytes):
+#   Formula-preserving extraction
+#
+# NCERT chapter text routinely carries chemical/biological formulas (H2O, CO2, C6H12O6, Ca2+,
+# NAD+) and PyMuPDF's plain page.get_text() flattens every subscript/superscript digit and charge
+# sign to an ordinary same-size character, losing the real typeset distinction entirely. Below
+# rebuilds that distinction from each span's own font size and baseline position (origin y) --
+# the same signal process_mock_exam_math.py's own _classify_shift already uses live for a
+# different PDF's inline math -- rather than guessing from character shape alone.
+#
+# Confirmed live against two real NCERT chapter PDFs (Biological Classification, Plant Kingdom,
+# Class 11 Biology): every page carries a recurring smaller-font run that sits at the EXACT SAME
+# baseline as a neighbouring larger heading (a running header/footer fragment) -- correctly left
+# alone below since "same baseline" never clears the offset threshold -- and one real subscript
+# digit was found rendered exactly as expected: smaller font, baseline shifted ~3.6pt off the
+# surrounding body text. No chapter in that pair happened to use Greek letters, math arrows, or a
+# "Symbol"-named font at all, so there is nothing confirmed-live to build a legacy Symbol-font
+# byte-encoding fallback table against (process_mock_exam_math.py's own Symbol-font table was
+# only built after inspecting that specific sample's real codepoints -- guessing one here from
+# memory risked silently substituting the WRONG Greek letter, worse than leaving it untouched). A
+# chapter whose own text relies on a broken font this way is still caught by validate_chapter's
+# existing garbled-character check, unchanged by anything below.
+#
+# Only a span whose ENTIRE text is digits/+/- is ever rewritten (never a bare letter exponent --
+# no Unicode subscript letter covers most of the alphabet anyway, so there is nothing safe to
+# guess there either). A row with no same-block body-sized neighbour within reach is never
+# touched at all -- this is what keeps an ordinary page number, a stand-alone running header, or
+# "Figure 2.4" from ever being misread as a formula: those have no SMALLER-still body-sized
+# sibling on the same visual row to even compare against.
+_SUBSCRIPT_ASCII_TO_UNICODE = {
+    "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+    "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+    "+": "₊", "-": "₋",
+}
+_SUPERSCRIPT_ASCII_TO_UNICODE = {
+    "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+    "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+    "+": "⁺", "-": "⁻",
+}
+_FORMULA_SHIFT_CHARS_RE = re.compile(r"^[0-9+\-]+$")
+
+# Same ratio/tolerance process_mock_exam_math._classify_shift already uses live for the identical
+# geometric signal -- a true PDF subscript/superscript is drawn the same way regardless of which
+# document produced it, so there is no reason to re-derive different numbers here.
+_SHIFT_SIZE_RATIO = 0.85
+_SHIFT_BASELINE_TOL = 1.0
+# How close two spans' own baselines (origin y) need to be to count as the SAME visual row for
+# body-size/baseline reference purposes -- wider than _SHIFT_BASELINE_TOL (a real subscript/
+# superscript's own baseline offset must still clear that tighter check to be classified as
+# shifted at all) but well short of real line-to-line spacing in running NCERT body text
+# (confirmed live on the same two chapters: consecutive text lines sit ~12-14pt apart at their
+# own 10-10.5pt body size, comfortably outside this tolerance).
+_ROW_CLUSTER_TOL = 6.0
+
+
+def _block_body_size(spans):
+    """The block's own dominant font size -- the size value carrying the most total characters
+    (not just the most common span), so one long sentence outweighs a couple of short captions.
+    Returns None for a block with no non-blank text at all."""
+    char_count_by_size = {}
+    for s in spans:
+        n = len(s["text"].strip())
+        if not n:
+            continue
+        key = round(s["size"], 1)
+        char_count_by_size[key] = char_count_by_size.get(key, 0) + n
+    if not char_count_by_size:
+        return None
+    return max(char_count_by_size, key=lambda sz: (char_count_by_size[sz], sz))
+
+
+def _cluster_spans_by_baseline(spans, tol):
+    """Greedy 1D clustering of spans into visual rows by baseline (origin y) proximity -- PyMuPDF
+    sometimes puts a same-baseline-but-smaller-size span on its own separate dict 'line' (confirmed
+    live via a synthetic-PDF experiment), so grouping by baseline rather than trusting PyMuPDF's
+    own line boundaries is what lets a subscript/superscript find its real body-text neighbour."""
+    by_y = sorted(spans, key=lambda s: s["origin"][1])
+    rows = []
+    for s in by_y:
+        y = s["origin"][1]
+        if rows and y - rows[-1][-1]["origin"][1] <= tol:
+            rows[-1].append(s)
+        else:
+            rows.append([s])
+    return rows
+
+
+def _row_local_baseline(row, body_size):
+    """The most common baseline among this row's own body-sized spans, or None when the row has
+    no body-sized reference at all (a caption/header row entirely smaller than the block's body --
+    never touched, see module note above)."""
+    baselines = [s["origin"][1] for s in row if s["text"].strip() and s["size"] >= body_size * _SHIFT_SIZE_RATIO]
+    if not baselines:
+        return None
+    return max(set(baselines), key=baselines.count)
+
+
+def _classify_span_shift(span, body_size, row_baseline):
+    if row_baseline is None or not span["text"].strip():
+        return "normal"
+    if span["size"] >= body_size * _SHIFT_SIZE_RATIO:
+        return "normal"
+    y = span["origin"][1]
+    if y < row_baseline - _SHIFT_BASELINE_TOL:
+        return "super"
+    if y > row_baseline + _SHIFT_BASELINE_TOL:
+        return "sub"
+    return "normal"
+
+
+def convert_formula_spans_in_block(block):
+    """Mutates this block's own span dicts in place (see module note above for exactly which
+    spans qualify), converting each qualifying span's digits/+/- to their Unicode subscript or
+    superscript form. Returns the number of distinct converted formula runs -- a maximal sequence
+    of adjacent same-direction converted spans counts once (so a two-span exponent like "1" + "2"
+    counts as one run, not two)."""
+    spans = [s for line in block.get("lines", []) for s in line.get("spans", [])]
+    body_size = _block_body_size(spans)
+    if body_size is None:
+        return 0
+    rows = _cluster_spans_by_baseline(spans, _ROW_CLUSTER_TOL)
+    row_baseline_by_id = {}
+    for row in rows:
+        baseline = _row_local_baseline(row, body_size)
+        for s in row:
+            row_baseline_by_id[id(s)] = baseline
+
+    conversions = 0
+    prev_shift = None
+    for s in spans:
+        shift = _classify_span_shift(s, body_size, row_baseline_by_id.get(id(s)))
+        if shift in ("super", "sub") and _FORMULA_SHIFT_CHARS_RE.match(s["text"]):
+            mapping = _SUPERSCRIPT_ASCII_TO_UNICODE if shift == "super" else _SUBSCRIPT_ASCII_TO_UNICODE
+            s["text"] = "".join(mapping[c] for c in s["text"])
+            if shift != prev_shift:
+                conversions += 1
+            prev_shift = shift
+        else:
+            prev_shift = None
+    return conversions
+
+
+def _render_text_blocks(blocks):
+    """Reproduces page.get_text()'s own plain-text output from the SAME page.get_text("dict")
+    structure: every span's text in a dict 'line' is concatenated with no separator (whatever
+    whitespace a line needs is already literally part of some span's own text), and one "\\n"
+    follows each line -- confirmed empirically against both real and synthetic PDFs, including a
+    page with an interleaved image block (contributes nothing) and a large inter-paragraph gap
+    (no extra blank-line separator at the block boundary, at least on this PyMuPDF version).
+    extract_pages_text_from_bytes below calls this FIRST with the spans completely unmodified and
+    compares the result against page.get_text() byte-for-byte before trusting this reconstruction
+    for anything -- see that function's own docstring for why."""
+    out = []
+    for b in blocks:
+        if b.get("type") != 0:
+            continue
+        for line in b.get("lines", []):
+            for s in line.get("spans", []):
+                out.append(s["text"])
+            out.append("\n")
+    return "".join(out)
+
+
+def _sub_unicode(ascii_text):
+    return "".join(_SUBSCRIPT_ASCII_TO_UNICODE.get(c, c) for c in ascii_text)
+
+
+def _sup_unicode(ascii_text):
+    return "".join(_SUPERSCRIPT_ASCII_TO_UNICODE.get(c, c) for c in ascii_text)
+
+
+# A SMALL, hand-picked whitelist of common Biology/Chemistry formulas and ions for text that
+# arrives already flattened to plain ASCII with no usable font-size/baseline signal at all (a
+# scanned-then-OCR'd page, or a PDF that simply never varied the font for these particular
+# characters) -- deliberately narrow and literal, no generic "number after a capital letter"
+# parsing, per this feature's own "no guessing elsewhere" requirement. Builds its Unicode values
+# from the SAME _sub_unicode/_sup_unicode helpers the geometry path uses, so either path produces
+# byte-identical output for the same formula.
+_ASCII_FORMULA_WHITELIST = {
+    "H2O": "H" + _sub_unicode("2") + "O",
+    "H2O2": "H" + _sub_unicode("2") + "O" + _sub_unicode("2"),
+    "CO2": "CO" + _sub_unicode("2"),
+    "CO3": "CO" + _sub_unicode("3"),
+    "O2": "O" + _sub_unicode("2"),
+    "N2": "N" + _sub_unicode("2"),
+    "NH3": "NH" + _sub_unicode("3"),
+    "C6H12O6": "C" + _sub_unicode("6") + "H" + _sub_unicode("12") + "O" + _sub_unicode("6"),
+    "C3H4O3": "C" + _sub_unicode("3") + "H" + _sub_unicode("4") + "O" + _sub_unicode("3"),
+    "NAD+": "NAD" + _sup_unicode("+"),
+    "NADP+": "NADP" + _sup_unicode("+"),
+    "FADH2": "FADH" + _sub_unicode("2"),
+    "Ca2+": "Ca" + _sup_unicode("2") + _sup_unicode("+"),
+    "Mg2+": "Mg" + _sup_unicode("2") + _sup_unicode("+"),
+    "Na+": "Na" + _sup_unicode("+"),
+    "K+": "K" + _sup_unicode("+"),
+    "Cl-": "Cl" + _sup_unicode("-"),
+    "PO4": "PO" + _sub_unicode("4"),
+    "SO4": "SO" + _sub_unicode("4"),
+    "HCO3-": "HCO" + _sub_unicode("3") + _sup_unicode("-"),
+    "NO3-": "NO" + _sub_unicode("3") + _sup_unicode("-"),
+}
+# Longest token first, so e.g. "H2O2" is tried whole before "H2O"/"O2" could otherwise claim part
+# of it. Neither boundary may be alphanumeric -- never matches "H2O" inside a longer run like
+# "CH2OH", and a trailing sign token like "NAD+" never matches with another digit/letter glued on.
+_ASCII_FORMULA_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    + "|".join(re.escape(t) for t in sorted(_ASCII_FORMULA_WHITELIST, key=len, reverse=True))
+    + r")(?![A-Za-z0-9])"
+)
+
+
+# Matches a run of ANY character this module's own conversion paths can introduce (either
+# mapping, geometry or whitelist both only ever emit these) -- used purely for the dry-run
+# report's own per-section/per-chapter counts in process_chapter_pdf_bytes, not for conversion
+# itself.
+_FORMULA_MARK_CHARS = sorted(set(_SUBSCRIPT_ASCII_TO_UNICODE.values()) | set(_SUPERSCRIPT_ASCII_TO_UNICODE.values()))
+_FORMULA_RUN_RE = re.compile("[" + "".join(re.escape(c) for c in _FORMULA_MARK_CHARS) + "]+")
+
+
+def _apply_ascii_formula_whitelist(text):
+    """Returns (new_text, count) -- count is the number of whitelist tokens replaced. A no-op
+    (returns text unchanged, count 0) when nothing in the whitelist appears at all, the common
+    case for most sections."""
+    count = 0
+
+    def _repl(m):
+        nonlocal count
+        count += 1
+        return _ASCII_FORMULA_WHITELIST[m.group(1)]
+
+    return _ASCII_FORMULA_TOKEN_RE.sub(_repl, text), count
+
+
+def extract_pages_text_from_bytes(pdf_bytes: bytes, convert_formulas: bool = True):
+    """Returns (doc, pages, page_formula_ok). pages matches page.get_text()'s own output
+    EXACTLY wherever convert_formulas finds nothing to convert on a page, and wherever it does,
+    only the identified subscript/superscript/whitelisted-formula characters differ -- everything
+    else on that page is still the same text get_text() would have produced (see
+    _render_text_blocks's own docstring for the reconstruction this relies on).
+
+    page_formula_ok is a list, one entry per page: True (conversion ran normally), False (this
+    page's own block/line structure didn't reproduce page.get_text() byte-for-byte when checked
+    BEFORE any conversion was applied, so conversion was skipped for that one page and its
+    original page.get_text() output was used untouched instead -- never risk a wrong rewrite over
+    a structure this module doesn't faithfully model), or None (convert_formulas=False)."""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    pages = [page.get_text() for page in doc]
-    return doc, pages
+    pages = []
+    page_formula_ok = []
+    for page in doc:
+        plain = page.get_text()
+        if not convert_formulas:
+            pages.append(plain)
+            page_formula_ok.append(None)
+            continue
+        page_dict = page.get_text("dict")
+        blocks = page_dict["blocks"]
+        if _render_text_blocks(blocks) != plain:
+            pages.append(plain)
+            page_formula_ok.append(False)
+            continue
+        for b in blocks:
+            if b.get("type") == 0:
+                convert_formula_spans_in_block(b)
+        rendered, _ = _apply_ascii_formula_whitelist(_render_text_blocks(blocks))
+        pages.append(rendered)
+        page_formula_ok.append(True)
+    return doc, pages, page_formula_ok
 
 
 def _is_heading_fragment(candidate):
@@ -462,9 +724,13 @@ def process_chapter_pdf_bytes(pdf_bytes: bytes):
     raw bytes, matching ncert_ingest.py's own per-chapter logic byte-for-byte. No Supabase/model
     calls -- deterministic only. Returns a dict: chapter_num, chapter_title, sections, flags,
     words, section_count, pages (PDF page count), extract_seconds (wall-clock time this function
-    took -- both logged to ncert_chapter_log by callers, see ncert_chapter_log.sql)."""
+    took -- both logged to ncert_chapter_log by callers, see ncert_chapter_log.sql), plus the
+    formula-preservation dry-run counts: formula_sections (number of sections containing at least
+    one converted subscript/superscript/whitelisted-formula run), formula_conversions (total count
+    of such runs across all sections), formula_pages_unverified (pages where conversion was
+    skipped -- see extract_pages_text_from_bytes's own docstring)."""
     start = time.perf_counter()
-    doc, pages = extract_pages_text_from_bytes(pdf_bytes)
+    doc, pages, page_formula_ok = extract_pages_text_from_bytes(pdf_bytes)
     try:
         raw_text = "\n\n".join(pages)
         raw_lines = merge_wrapped_headings(raw_text.replace("#", "").split("\n"))
@@ -490,6 +756,8 @@ def process_chapter_pdf_bytes(pdf_bytes: bytes):
         sections = load_mod.parse_sections(cleaned_text)
         flags = validate_chapter(chapter_num, chapter_title, blocks, sections, pages)
         words = sum(s["word_count"] for s in sections)
+        formula_sections = sum(1 for s in sections if _FORMULA_RUN_RE.search(s["text"]))
+        formula_conversions = sum(len(_FORMULA_RUN_RE.findall(s["text"])) for s in sections)
     finally:
         doc.close()
 
@@ -502,6 +770,9 @@ def process_chapter_pdf_bytes(pdf_bytes: bytes):
         "section_count": len(sections),
         "pages": len(pages),
         "extract_seconds": round(time.perf_counter() - start, 3),
+        "formula_sections": formula_sections,
+        "formula_conversions": formula_conversions,
+        "formula_pages_unverified": sum(1 for ok in page_formula_ok if ok is False),
     }
 
 

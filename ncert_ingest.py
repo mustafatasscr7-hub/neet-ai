@@ -181,7 +181,7 @@ def write_sections(supabase_url, service_key, cls, subj, chapter_title, sections
 
 
 def format_summary(results):
-    header = ["Chapter", "Status", "Sections", "Words", "Flags", "DeepSeek cost"]
+    header = ["Chapter", "Status", "Sections", "Words", "Formula sections", "Formulas", "Flags", "DeepSeek cost"]
     rows = []
     for r in results:
         flags = "; ".join(r.get("flags", [])) or "-"
@@ -190,6 +190,8 @@ def format_summary(results):
             r["status"],
             str(r.get("sections", 0)),
             str(r.get("words", 0)),
+            str(r.get("formula_sections", 0)),
+            str(r.get("formula_conversions", 0)),
             flags,
             f"${r.get('cost', 0.0):.4f}",
         ])
@@ -279,7 +281,11 @@ def main():
         sections = result["sections"]
         flags = result["flags"]
         words = result["words"]
-        row = {"chapter_title": chapter_title or pdf_path.name, "sections": len(sections), "words": words}
+        row = {
+            "chapter_title": chapter_title or pdf_path.name, "sections": len(sections), "words": words,
+            "formula_sections": result.get("formula_sections", 0),
+            "formula_conversions": result.get("formula_conversions", 0),
+        }
 
         if flags:
             row.update(status="REJECTED", flags=flags, cost=0.0)
