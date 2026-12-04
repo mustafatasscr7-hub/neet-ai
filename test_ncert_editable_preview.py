@@ -304,6 +304,27 @@ def test_editor_insert_above_and_below():
     check("insert with no heading is rejected with a plain string error", isinstance(data3.get("error"), str) and data3["error"], data3)
 
 
+def test_editor_insert_above_at_index_equal_to_length_appends():
+    print("\n# Insert above/below the very end of a non-empty list: index == len(sections) must append, not error")
+    # admin-ncert-content.html's client never sends action="insert_below" to the server -- it
+    # always pre-converts "insert below row i" to "insert_above" at index i+1 before calling this
+    # endpoint (see runInsertAction/jsApplySectionEditAction), and a persistent "Add section"
+    # button at the end of the list (the manual chapter editor) calls insert_above directly at
+    # index == len(sections). A previous version of this validation only accepted
+    # 0 <= index < len(sections), which silently broke both of those -- appending after the last
+    # section always failed with "Invalid section index.", even though the row-level "Insert
+    # section below" button on the last row is reachable in the real UI.
+    tc, fake = setup()
+    p = _new_preview(tc)
+    pid = p["preview_id"]
+    n = len(p["sections"])
+
+    data = _edit(tc, pid, "insert_above", n, "9.9 Appended At The Very End", "Freshly typed text appended after every existing section.")
+    check("insert_above at index == length succeeds (appends, does not error)", not data.get("error"), data)
+    check("one more section than before", data["section_count"] == n + 1, data)
+    check("new section really landed last", data["sections"][-1]["heading"] == "9.9 Appended At The Very End", data["sections"][-1])
+
+
 # ---------------------------------------------------------------------------
 # Part B: revalidation + "added by you" + contractor rejection + Apply(edited)
 # ---------------------------------------------------------------------------
@@ -592,6 +613,7 @@ def main():
     test_editor_merge_prev_at_start_refused()
     test_editor_move_up_and_down()
     test_editor_insert_above_and_below()
+    test_editor_insert_above_at_index_equal_to_length_appends()
 
     test_revalidation_catches_duplicate_and_empty_sections()
     test_added_by_you_is_informational_not_a_failure()

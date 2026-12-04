@@ -35,6 +35,12 @@
   .panel { background: #111; border: 1px solid #1e1e1e; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
   .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: #888; margin-bottom: 12px; }
 
+  /* Collapsible panel (the PDF-upload block) -- native <details>/<summary>, styled to match .panel h2. */
+  .panel > summary { cursor: pointer; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: #888; list-style: none; margin-bottom: 12px; }
+  .panel > summary::-webkit-details-marker { display: none; }
+  .panel > summary::before { content: '\25B8  '; color: #4f8ef7; }
+  .panel[open] > summary::before { content: '\25BE  '; }
+
   .q-field label { display: block; font-size: 10px; color: #666; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 5px; }
   .q-field textarea, .q-field input[type="text"], .q-field input[type="number"], .q-field select {
     width: 100%; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 6px; padding: 8px 10px;
@@ -207,8 +213,41 @@
     <button class="logout-btn" onclick="logout()">Log out</button>
   </div>
 
-  <div class="panel">
-    <h2>Upload a chapter PDF</h2>
+  <div class="panel" id="manualChapterPanel">
+    <h2>New chapter (manual)</h2>
+    <div class="form-row cols-2">
+      <div class="q-field">
+        <label>Class</label>
+        <select id="manualClass" onchange="saveManualDraft()">
+          <option value="11">11</option>
+          <option value="12">12</option>
+        </select>
+      </div>
+      <div class="q-field">
+        <label>Subject</label>
+        <select id="manualSubject" onchange="saveManualDraft()">
+          <option value="Biology">Biology</option>
+          <option value="Physics">Physics</option>
+          <option value="Chemistry">Chemistry</option>
+        </select>
+      </div>
+    </div>
+    <div class="q-field" style="margin-bottom: 12px;">
+      <label>Chapter name</label>
+      <input type="text" id="manualChapterName" placeholder="e.g. 6. Molecular Basis of Inheritance" oninput="saveManualDraft()"/>
+    </div>
+    <div class="preview-actions" style="margin-bottom: 12px;">
+      <label class="overwrite-check">
+        <input type="checkbox" id="manualOverwriteCheckbox"/> Overwrite the existing chapter
+      </label>
+      <button type="button" class="secondary-btn" onclick="discardManualDraft()">Discard draft</button>
+    </div>
+    <div class="flags-box" id="manualFlagsBox" style="display:none"></div>
+    <div class="detail-sections" id="manualSections"></div>
+  </div>
+
+  <details class="panel">
+    <summary>Upload from PDF (optional)</summary>
     <div class="exists-warning" id="draftRestoreNotice" style="display:none"></div>
     <div class="form-row">
       <div class="q-field">
@@ -250,7 +289,7 @@
         <button type="button" class="secondary-btn" onclick="cancelPreview(); setUploadStatus('', '')">Cancel</button>
       </div>
     </div>
-  </div>
+  </details>
 
   <div class="panel">
     <h2>Loaded chapters</h2>
@@ -668,13 +707,14 @@
     if (!flags || !flags.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
     el.style.display = 'block';
     el.innerHTML = 'Structural validation failed -- Apply/Save is disabled until this is fixed:<ul>' +
-      flags.map(f => `<li>${escapeHtml(f)}</li>`).join('') + '</ul>Edit a section below (or use the manual section form) to fix it.';
+      flags.map(f => `<li>${escapeHtml(f)}</li>`).join('') + '</ul>Edit a section below to fix it.';
   }
 
-  // A section carries _dirty/_origHeading/_origText only in chapter mode -- the preview editor
-  // (not yet applied to the database) keeps its original immediate-save behavior unchanged.
+  // A section carries _dirty/_origHeading/_origText in chapter and manual mode (both commit
+  // heading/text edits live, on every keystroke -- see onFieldEdited) -- the preview editor (not
+  // yet applied to the database) keeps its original immediate-save-on-click behavior unchanged.
   function stampOriginals(sections, mode) {
-    if (mode.type !== 'chapter') return sections || [];
+    if (mode.type === 'preview') return sections || [];
     return (sections || []).map(s => Object.assign({}, s, { _dirty: false, _origHeading: s.heading, _origText: s.text }));
   }
 
@@ -692,20 +732,36 @@
       </div>`;
   }
 
+  // The manual "New chapter" editor has no stored chapter to diff against -- Save all always
+  // (re)writes every section it currently holds, so this bar has no dirty count, just a plain
+  // always-enabled button (disabled only while a save is in flight, see saveManualChapter).
+  function renderManualSaveBar(containerId, pos) {
+    const statusDiv = pos === 'top' ? `<div class="edit-section-status" id="${containerId}-saveall-status"></div>` : '';
+    return `
+      <div class="save-all-bar save-all-bar-${pos}">
+        <button type="button" class="primary-btn" id="${containerId}-saveall-${pos}" onclick="saveManualChapter()">Save all</button>
+        ${statusDiv}
+      </div>`;
+  }
+
   function renderEditableSectionsList(containerId) {
     const state = window._editState[containerId];
     const container = document.getElementById(containerId);
     if (!state) { container.innerHTML = ''; return; }
     const sections = state.sections;
     const isChapterMode = state.mode.type === 'chapter';
+    const isManualMode = state.mode.type === 'manual';
     const dirtyCount = isChapterMode ? sections.filter(s => s._dirty).length : 0;
-    const topBar = isChapterMode ? renderSaveAllBar(containerId, dirtyCount, 'top') : '';
-    const bottomBar = isChapterMode ? renderSaveAllBar(containerId, dirtyCount, 'bottom') : '';
+    const topBar = isChapterMode ? renderSaveAllBar(containerId, dirtyCount, 'top') : isManualMode ? renderManualSaveBar(containerId, 'top') : '';
+    const bottomBar = isChapterMode ? renderSaveAllBar(containerId, dirtyCount, 'bottom') : isManualMode ? renderManualSaveBar(containerId, 'bottom') : '';
+    const addSectionRow = (atIndex) => isManualMode && state.insertAt !== atIndex
+      ? `<div class="insert-row"><button type="button" class="action-btn" onclick="showInsertForm('${containerId}', ${atIndex})">Add section</button></div>`
+      : '';
 
     if (!sections.length) {
       container.innerHTML = topBar +
         '<div class="edit-section-row"><div class="edit-section-row-head"><span class="heading">No sections found.</span></div></div>' +
-        renderInsertForm(containerId, 0, state.insertAt === 0) + bottomBar;
+        renderInsertForm(containerId, 0, state.insertAt === 0) + addSectionRow(0) + bottomBar;
       return;
     }
     let html = topBar;
@@ -724,20 +780,25 @@
         </div>`;
     }
     if (state.insertAt === sections.length) html += renderInsertForm(containerId, sections.length, true);
+    html += addSectionRow(sections.length);
     html += bottomBar;
     container.innerHTML = html;
   }
 
   function renderSectionEditorForm(containerId, i, s) {
-    const isChapterMode = containerId === 'detailSections';
-    const regenBtn = isChapterMode
+    const modeType = window._editState[containerId].mode.type;
+    // Chapter and manual mode both commit heading/text into memory on every keystroke (no
+    // separate per-section Save click) -- manual mode just has nothing stored server-side yet to
+    // regenerate keywords against, so only chapter mode gets that button.
+    const liveCommit = modeType === 'chapter' || modeType === 'manual';
+    const regenBtn = modeType === 'chapter'
       ? `<button type="button" class="action-btn" onclick="regenerateSectionKeywords('${containerId}', ${i})">Regenerate keywords</button>`
       : '';
-    const saveBtn = isChapterMode
+    const saveBtn = liveCommit
       ? ''
       : `<button type="button" class="action-btn" onclick="runSectionAction('${containerId}', ${i}, 'save')">Save</button>`;
-    const headingOninput = isChapterMode ? ` oninput="onFieldEdited('${containerId}', ${i})"` : '';
-    const textOninput = isChapterMode ? `onFieldEdited('${containerId}', ${i})` : `updateLiveWc('${containerId}', ${i})`;
+    const headingOninput = liveCommit ? ` oninput="onFieldEdited('${containerId}', ${i})"` : '';
+    const textOninput = liveCommit ? `onFieldEdited('${containerId}', ${i})` : `updateLiveWc('${containerId}', ${i})`;
     const headingId = `${containerId}-heading-${i}`;
     const textId = `${containerId}-text-${i}`;
     return `
@@ -778,7 +839,10 @@
     updateLiveWc(containerId, i);
     const dot = document.getElementById(`${containerId}-dot-${i}`);
     if (dot) dot.style.display = s._dirty ? 'inline-block' : 'none';
-    updateSaveAllButtons(containerId);
+    // The manual editor's Save all button has no dirty count to refresh (it always writes the
+    // whole chapter) -- only chapter mode's batch-edit bar needs this.
+    if (state.mode.type === 'chapter') updateSaveAllButtons(containerId);
+    if (state.mode.type === 'manual') saveManualDraft();
   }
 
   function updateSaveAllButtons(containerId) {
@@ -1030,10 +1094,12 @@
       return [sections, null];
     }
 
-    // insert_above / insert_below
+    // insert_above / insert_below -- index == n (one past the last section) is valid here, unlike
+    // every action above: it means "append after the last section" (e.g. "Insert section below"
+    // on the last row, or a persistent "Add section" button at the end of the list).
     const newHeading = (heading || '').trim();
     if (!newHeading) return [null, 'Heading is required for the new section.'];
-    if (!(index >= 0 && index < n) && n > 0) return [null, 'Invalid section index.'];
+    if (!(index >= 0 && index <= n)) return [null, 'Invalid section index.'];
     let insertAt = action === 'insert_above' ? index : index + 1;
     insertAt = Math.max(0, Math.min(insertAt, sections.length));
     sections.splice(insertAt, 0, { heading: newHeading, text: text || '' });
@@ -1137,7 +1203,9 @@
     }
     const nextOpen = action === 'delete' ? null : (action === 'move_down' ? i + 1 : (action === 'move_up' ? i - 1 : i));
 
-    if (state.mode.type === 'preview') {
+    // Preview (not yet applied) and manual (not yet saved) both run entirely client-side -- there
+    // is no stored chapter on the server yet for either of them to round-trip against.
+    if (state.mode.type === 'preview' || state.mode.type === 'manual') {
       const result = runLocalSectionEdit(state, action, i, heading, text);
       if (result.error) {
         if (statusEl) { statusEl.textContent = result.error; statusEl.className = 'edit-section-status error'; }
@@ -1164,7 +1232,7 @@
     const text = document.getElementById(`${containerId}-insert-text`).value;
     const statusEl = document.getElementById(`${containerId}-insert-status`);
 
-    if (state.mode.type === 'preview') {
+    if (state.mode.type === 'preview' || state.mode.type === 'manual') {
       const result = runLocalSectionEdit(state, 'insert_above', atIndex, heading, text);
       if (result.error) {
         if (statusEl) { statusEl.textContent = result.error; statusEl.className = 'edit-section-status error'; }
@@ -1199,6 +1267,9 @@
         saveDraft();
       }
       refreshPreviewBanner();
+    } else if (state.mode.type === 'manual') {
+      renderFlagsBox('manualFlagsBox', data.flags || []);
+      saveManualDraft();
     } else {
       renderFlagsBox('detailFlagsBox', data.flags || []);
       loadChapters();
@@ -1253,6 +1324,7 @@
     loadChapters();
     loadRetrievalStatus();
     checkForDraftRestore();
+    initManualChapterFromDraftOrFresh();
   }
 
   async function loadRetrievalStatus() {
@@ -1271,8 +1343,130 @@
     }
   }
 
-  if (adminKey) {
-    enterDashboard();
+  // ---------------- New chapter (manual) ----------------
+  // Builds a chapter entirely by hand -- no PDF, no extraction, nothing auto-formatted on paste.
+  // Reuses the exact same editable-section-row machinery as the preview/loaded-chapter editors
+  // above (add/insert/delete/move/merge, formula keyboard, live word count) via mode {type:
+  // 'manual'}: every structural action runs locally (same as an unsaved preview, since there is
+  // nothing stored server-side yet) and heading/text edits commit live into memory on every
+  // keystroke (same as the loaded-chapter editor's onFieldEdited), so "Save all" can just submit
+  // whatever is currently in window._editState.manualSections.sections. A browser draft (class,
+  // subject, chapter name and every section) is mirrored into localStorage on every change so a
+  // reload or server restart never loses typing in progress -- restored silently on page load,
+  // since unlike the PDF-preview draft there is no server-side preview that could have gone stale.
+  const NCERT_MANUAL_DRAFT_KEY = 'ncert_content_manual_draft';
+
+  function loadManualDraft() {
+    try {
+      const raw = localStorage.getItem(NCERT_MANUAL_DRAFT_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveManualDraft() {
+    const state = window._editState['manualSections'];
+    if (!state) return;
+    try {
+      localStorage.setItem(NCERT_MANUAL_DRAFT_KEY, JSON.stringify({
+        cls: document.getElementById('manualClass').value,
+        subject: document.getElementById('manualSubject').value,
+        chapterName: document.getElementById('manualChapterName').value,
+        sections: state.sections.map(s => ({ heading: s.heading, text: s.text })),
+      }));
+    } catch (e) { /* localStorage unavailable/full -- editing still works, just without autosave */ }
+  }
+
+  function initManualChapter(sections, cls, subject, chapterName) {
+    window._editState['manualSections'] = {
+      sections: stampOriginals((sections && sections.length ? sections : [{ heading: '', text: '' }]), { type: 'manual' }),
+      mode: { type: 'manual' }, openIndex: 0, insertAt: null,
+    };
+    document.getElementById('manualClass').value = cls || '11';
+    document.getElementById('manualSubject').value = subject || 'Biology';
+    document.getElementById('manualChapterName').value = chapterName || '';
+    document.getElementById('manualOverwriteCheckbox').checked = false;
+    renderFlagsBox('manualFlagsBox', []);
+    renderEditableSectionsList('manualSections');
+  }
+
+  function initManualChapterFromDraftOrFresh() {
+    const draft = loadManualDraft();
+    if (draft && Array.isArray(draft.sections) && draft.sections.length) {
+      initManualChapter(draft.sections, draft.cls, draft.subject, draft.chapterName);
+    } else {
+      initManualChapter([], '11', 'Biology', '');
+    }
+  }
+
+  function discardManualDraft() {
+    try { localStorage.removeItem(NCERT_MANUAL_DRAFT_KEY); } catch (e) { /* ignore */ }
+    initManualChapter([], document.getElementById('manualClass').value, document.getElementById('manualSubject').value, '');
+  }
+
+  // Writes the whole hand-typed chapter in ONE request -- POST /admin/ncert-content/chapter/create,
+  // which reuses _sanitize_client_sections (the same structural checks the stateless /apply
+  // fallback already runs: required heading, duplicate ordinals, size limit) and
+  // _write_chapter_sections_safely (the same safe-replace write /chapter/save-all uses) on the
+  // server. No keyword generation happens here -- that only runs when the admin later clicks
+  // "Generate keywords" on the saved chapter, same as any other loaded chapter.
+  async function saveManualChapter() {
+    const state = window._editState['manualSections'];
+    if (!state) return;
+    const cls = document.getElementById('manualClass').value;
+    const subject = document.getElementById('manualSubject').value;
+    const chapterName = document.getElementById('manualChapterName').value.trim();
+    const overwrite = document.getElementById('manualOverwriteCheckbox').checked;
+    const statusEl = document.getElementById('manualSections-saveall-status');
+
+    if (!chapterName) {
+      if (statusEl) { statusEl.textContent = 'Chapter name is required.'; statusEl.className = 'edit-section-status error'; }
+      return;
+    }
+
+    ['manualSections-saveall-top', 'manualSections-saveall-bottom'].forEach(id => {
+      const btn = document.getElementById(id);
+      if (btn) btn.disabled = true;
+    });
+    if (statusEl) { statusEl.textContent = 'Saving...'; statusEl.className = 'edit-section-status'; }
+
+    const sections = state.sections.map(s => ({ heading: s.heading, text: s.text }));
+    let data;
+    try {
+      const res = await fetch(`${API_BASE}/admin/ncert-content/chapter/create`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ class: cls, subject, chapter_title: chapterName, sections, overwrite }),
+      });
+      if (res.status === 401) { logout(); return; }
+      data = res.ok ? await res.json() : { error: await describeHttpError(res) };
+    } catch (e) {
+      data = { error: 'Could not reach server.' };
+    }
+
+    ['manualSections-saveall-top', 'manualSections-saveall-bottom'].forEach(id => {
+      const btn = document.getElementById(id);
+      if (btn) btn.disabled = false;
+    });
+    const freshStatusEl = document.getElementById('manualSections-saveall-status');
+
+    if (data.error) {
+      if (freshStatusEl) { freshStatusEl.textContent = data.error; freshStatusEl.className = 'edit-section-status error'; }
+      renderFlagsBox('manualFlagsBox', data.flags || []);
+      return;
+    }
+
+    const successMsg = `Saved "${data.chapter}" with ${data.section_count} section(s).`;
+    try { localStorage.removeItem(NCERT_MANUAL_DRAFT_KEY); } catch (e) { /* ignore */ }
+    // initManualChapter rebuilds #manualSections' whole DOM subtree (a fresh single empty
+    // section) -- freshStatusEl above is about to be detached, so the success message has to be
+    // written to the NEW status element that replaces it, or it would be set and destroyed in the
+    // same tick without the admin ever seeing it.
+    initManualChapter([], cls, subject, '');
+    const resetStatusEl = document.getElementById('manualSections-saveall-status');
+    if (resetStatusEl) { resetStatusEl.textContent = successMsg; resetStatusEl.className = 'edit-section-status success'; }
+    await loadChapters();
   }
 
   // ---------------- Upload / preview / apply ----------------
@@ -1712,7 +1906,14 @@
     }
   }
 
-
+  // Runs last, after every function/const above this point has been defined -- enterDashboard()
+  // (via initManualChapterFromDraftOrFresh) depends on NCERT_MANUAL_DRAFT_KEY, which is a const
+  // declared further down the script than this used to sit; calling it any earlier risked a
+  // temporal-dead-zone ReferenceError on an auto-relogin reload, silently swallowed by
+  // loadManualDraft's own try/catch, which made a real draft look like none existed.
+  if (adminKey) {
+    enterDashboard();
+  }
 </script>
 </body>
 </html>

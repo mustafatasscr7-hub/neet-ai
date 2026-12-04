@@ -228,6 +228,10 @@ _BODY_SIZE_OVERRIDES = {
     # fallback also needs the original base64 PDF (to re-run the text cross-check with no stored
     # preview to read pdf_bytes from), so it gets the same cap as /preview and /verify.
     "/admin/ncert-content/preview/reverify": 21 * 1024 * 1024,
+    # /admin/ncert-content/chapter/create -> the "New chapter (manual)" editor's Save all: a whole
+    # hand-typed chapter's sections in one plain-JSON body, same shape/size as the /apply stateless
+    # fallback above, so it gets the same cap.
+    "/admin/ncert-content/chapter/create": 3 * 1024 * 1024,
 }
 
 def _max_body_bytes_for_path(path: str) -> int:
@@ -17602,11 +17606,13 @@ def _apply_section_edit_action(sections: list, action: str, index, heading: str 
         sections[index], sections[index + 1] = sections[index + 1], sections[index]
         return _renumber_sections(sections), None
 
-    # insert_above / insert_below
+    # insert_above / insert_below -- index == n (one past the last section) is valid here, unlike
+    # every action above: it means "append after the last section" (e.g. "Insert section below"
+    # on the last row, or a persistent "Add section" button at the end of the list).
     new_heading = (heading or "").strip()
     if not new_heading:
         return None, "Heading is required for the new section."
-    if not (0 <= index < n) and n > 0:
+    if not (0 <= index <= n):
         return None, "Invalid section index."
     insert_at = index if action == "insert_above" else index + 1
     insert_at = max(0, min(insert_at, len(sections)))
@@ -17994,22 +18000,26 @@ async def admin_ncert_content_chapter_rename(request: Request, _: None = Depends
     return {"class": cls, "subject": subject, "chapter": new_chapter}
 
 
-def _sanitize_client_sections(body: dict):
+def _sanitize_client_sections(
+    body: dict,
+    empty_error: str = "This preview has expired or was not found. Upload and preview the PDF again.",
+    too_large_suffix: str = " Upload and preview the PDF again.",
+):
     """Validates and sanitizes a client-submitted {class, subject, chapter_title, sections} body
     into (cls, subject, chapter_title, sections, error). error is always a plain string (never
     raised); on success error is None and the other 4 values are populated. Shared by
-    admin_ncert_content_apply's stateless fallback and admin_ncert_content_preview_reverify's
-    stateless fallback -- both need to re-validate a chapter's current, possibly-edited sections
-    straight from what the admin page already holds client-side, with no stored preview to read
-    them from. ordinal/word_count always come from each entry's own position/text, never trusted
-    from the client -- same rule _apply_section_edit_action/_write_chapter_sections_safely already
-    follow."""
+    admin_ncert_content_apply's stateless fallback, admin_ncert_content_preview_reverify's
+    stateless fallback, and admin_ncert_content_chapter_create (the "New chapter (manual)" editor
+    -- no preview or PDF involved at all there, hence the two optional wording overrides: both
+    default callers keep their original PDF-specific message unchanged). ordinal/word_count always
+    come from each entry's own position/text, never trusted from the client -- same rule
+    _apply_section_edit_action/_write_chapter_sections_safely already follow."""
     cls = (body.get("class") or "").strip()
     subject = (body.get("subject") or "").strip()
     chapter_title = (body.get("chapter_title") or "").strip()
     raw_sections = body.get("sections")
     if not chapter_title or not isinstance(raw_sections, list) or not raw_sections:
-        return None, None, None, None, "This preview has expired or was not found. Upload and preview the PDF again."
+        return None, None, None, None, empty_error
     if cls not in NCERT_CONTENT_CLASSES:
         return None, None, None, None, f"class must be one of {', '.join(NCERT_CONTENT_CLASSES)}"
     if subject not in NCERT_CONTENT_SUBJECTS:
@@ -18034,10 +18044,55 @@ def _sanitize_client_sections(body: dict):
         text = s.get("text") or ""
         total_chars += len(heading) + len(text)
         if total_chars > NCERT_CONTENT_MAX_APPLY_SECTION_CHARS:
-            return None, None, None, None, f"This chapter's edited text is too large to re-apply directly (over {NCERT_CONTENT_MAX_APPLY_SECTION_CHARS} characters). Upload and preview the PDF again."
+            return None, None, None, None, f"This chapter's edited text is too large to re-apply directly (over {NCERT_CONTENT_MAX_APPLY_SECTION_CHARS} characters).{too_large_suffix}"
         sections.append({"heading": heading, "text": text, "ordinal": i, "word_count": len(text.split())})
 
     return cls, subject, chapter_title, sections, None
+
+
+@app.post("/admin/ncert-content/chapter/create")
+async def admin_ncert_content_chapter_create(request: Request, _: None = Depends(verify_admin), __: None = Depends(rate_limit(40, 300, by="ip"))):
+    """Creates (or, with overwrite, replaces) a chapter entirely from hand-typed sections -- the
+    "New chapter (manual)" editor in admin-ncert-content.html. No PDF, no extraction, no model
+    calls here at all (keyword generation only happens later, on request, same as any other loaded
+    chapter). Body: {class, subject, chapter_title, sections: [{heading, text}, ...], overwrite}.
+
+    Reuses _sanitize_client_sections for the same structural checks the stateless /apply fallback
+    already runs (chapter name + at least one section required, required heading, duplicate
+    ordinals, size limit) and validate_sections for the rest (empty heading/text, duplicate
+    headings, minimum section count/words) before ever writing, then _write_chapter_sections_safely
+    -- the same safe-replace helper /chapter/save-all uses -- for the actual write. That helper
+    works unchanged whether chapter_title already has rows or not: the delete-old-rows step is
+    simply a no-op when there are none, so one code path creates a brand new chapter and replaces
+    an existing one (when overwrite is ticked)."""
+    try:
+        body = await request.json()
+    except Exception:
+        return {"error": "Invalid request body."}
+
+    cls, subject, chapter_title, sections, err = _sanitize_client_sections(
+        body,
+        empty_error="Chapter name and at least one section are required.",
+        too_large_suffix="",
+    )
+    if err:
+        return {"error": err}
+
+    # Free-text chapter names (unlike a PDF-extracted title) could otherwise collide with the
+    # internal temp-label marker _write_chapter_sections_safely/the apply endpoint use mid-write.
+    if "__ncert_content_tmp__" in chapter_title:
+        return {"error": "Chapter name cannot contain '__ncert_content_tmp__'."}
+
+    overwrite = bool(body.get("overwrite"))
+    exists = await _ncert_content_chapter_exists(cls, subject, chapter_title)
+    if exists and not overwrite:
+        return {"error": 'A chapter with this class, subject and title already exists. Check "Overwrite the existing chapter" to replace it.'}
+
+    flags = ncert_ingest_core_mod.validate_sections(sections)
+    if flags:
+        return {"error": "This chapter failed validation and cannot be saved: " + "; ".join(flags)}
+
+    return await _write_chapter_sections_safely(cls, subject, chapter_title, sections, flags)
 
 
 @app.post("/admin/ncert-content/apply")
