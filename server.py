@@ -14809,6 +14809,227 @@ async def admin_mock_exams_unpublish(body: MockExamUnpublishRequest, _: None = D
         print(f"MOCK EXAMS UNPUBLISH ERROR: {type(e).__name__}", flush=True)
         return {"error": "Something went wrong. Please try again."}
 
+# ---------- Admin: Mocks panel -- delete a mock exam entirely ----------
+# Admin only (verify_admin, contractor key never reaches this). Permanently removes every
+# source='mock' pyq row for one mock_name, the mock_exams metadata row, their diagram storage
+# objects in Q-Daigrams-BIO that no other row still uses, and the mock's processed_pdfs scan
+# record(s) (soft-deleted, same as the Processed PDFs popup's own Remove button -- never a hard
+# delete there). Gated on a typed confirmation (the exact mock_name, re-checked here too, never
+# trusted from the UI alone) and refused outright, with no override, if the mock is published or
+# has any student attempt/result -- mock_test_attempts/mock_results both reference
+# mock_exams(mock_name) on delete set null (mock_exams.sql), so this refusal also avoids silently
+# orphaning a real student's attempt/result history, not just a UX nicety.
+#
+# The in-memory scan-job tracker (_scan_jobs above) has nothing to clean up here: jobs are keyed
+# by a random job_id with no mock_name recorded at all, and are already TTL-pruned automatically --
+# there is no persistent "job record" there to delete.
+
+_MOCK_DIAGRAM_FIELDS = ("diagram_url", "option_a_diagram_url", "option_b_diagram_url", "option_c_diagram_url", "option_d_diagram_url")
+
+async def _table_count(table: str, params: dict) -> int:
+    """Exact row count for an arbitrary table via Prefer: count=exact -- same technique as
+    _pyq_count, generalized since this needs it for mock_test_attempts and mock_results too."""
+    resp = await async_client.get(
+        f"{SUPABASE_URL}/rest/v1/{table}", headers={**ADMIN_HEADERS, "Prefer": "count=exact"},
+        params={**params, "select": "id", "limit": 1}
+    )
+    tail = resp.headers.get("content-range", "").split("/")[-1]
+    return int(tail) if tail.isdigit() else 0
+
+async def _mock_delete_preview(mock_name: str) -> dict:
+    """Everything the delete-confirmation dialog shows, and what admin_mock_exams_delete itself
+    re-checks server-side before ever deleting anything -- never trusts a client-supplied count.
+    Returns {"error": ...} only on a real read failure; a mock that doesn't exist is a normal,
+    all-zero result (exists=False), not an error."""
+    try:
+        rows_resp, exam_resp, attempts, results = await asyncio.gather(
+            async_client.get(
+                f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+                params={"source": "eq.mock", "mock_name": f"eq.{mock_name}",
+                        "select": "id,subject,language,review_status," + ",".join(_MOCK_DIAGRAM_FIELDS),
+                        "limit": 1000}
+            ),
+            async_client.get(
+                f"{SUPABASE_URL}/rest/v1/mock_exams", headers=ADMIN_HEADERS,
+                params={"mock_name": f"eq.{mock_name}", "select": "mock_name,title,published"}
+            ),
+            _table_count("mock_test_attempts", {"mock_name": f"eq.{mock_name}"}),
+            _table_count("mock_results", {"mock_name": f"eq.{mock_name}"}),
+        )
+        if rows_resp.status_code >= 400:
+            return {"error": rows_resp.text}
+        if exam_resp.status_code >= 400:
+            return {"error": exam_resp.text}
+        rows = rows_resp.json()
+        exams = exam_resp.json()
+        exam = exams[0] if exams else {}
+        approved = [r for r in rows if r.get("review_status") == "approved"]
+        with_diagram = sum(1 for r in rows if any((r.get(f) or "").strip() for f in _MOCK_DIAGRAM_FIELDS))
+        return {
+            "mock_name": mock_name, "title": exam.get("title") or mock_name,
+            "exists": bool(rows) or bool(exams) or attempts > 0 or results > 0,
+            "published": bool(exam.get("published")),
+            "total": len(rows), "approved": len(approved), "with_diagram": with_diagram,
+            "attempts": attempts, "results": results, "rows": rows,
+        }
+    except Exception as e:
+        print(f"MOCK DELETE PREVIEW ERROR: {type(e).__name__}", flush=True)
+        return {"error": "Something went wrong. Please try again."}
+
+@app.get("/admin/mock-exams/delete-check")
+async def admin_mock_exams_delete_check(mock_name: str, _: None = Depends(verify_admin)):
+    """Read-only -- populates the Delete confirmation dialog. Never deletes anything."""
+    name = (mock_name or "").strip()
+    if not (1 <= len(name) <= 120):
+        return {"error": "mock_name is required"}
+    preview = await _mock_delete_preview(name)
+    if preview.get("error"):
+        return preview
+    if not preview["exists"]:
+        return {"error": "No such mock."}
+    preview.pop("rows", None)
+    return preview
+
+async def _delete_unshared_mock_diagrams(rows: list):
+    """Best-effort cleanup of Q-Daigrams-BIO storage objects for a just-deleted mock's rows --
+    never raises; a failed delete just leaves an orphaned object, not a correctness problem. Runs
+    AFTER the mock's own pyq rows are already gone, so re-checking the live pyq table for any of
+    these same URLs can only ever find a genuinely different row -- no id-exclusion bookkeeping
+    needed. If that re-check itself fails, nothing is deleted (fails closed, never guesses)."""
+    urls = sorted({(r.get(f) or "").strip() for r in rows for f in _MOCK_DIAGRAM_FIELDS if (r.get(f) or "").strip()})
+    if not urls:
+        return
+    still_referenced = set(urls)
+    try:
+        or_value = "(" + ",".join(f"{f}.in.({','.join(urls)})" for f in _MOCK_DIAGRAM_FIELDS) + ")"
+        check_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+            params={"or": or_value, "select": ",".join(_MOCK_DIAGRAM_FIELDS), "limit": len(urls) * 2 + 10}
+        )
+        if check_resp.status_code < 400:
+            still_referenced = {
+                (r.get(f) or "").strip()
+                for r in check_resp.json() for f in _MOCK_DIAGRAM_FIELDS if (r.get(f) or "").strip()
+            }
+        else:
+            print(f"MOCK DELETE DIAGRAM REFERENCE CHECK FAILED: {check_resp.status_code}", flush=True)
+    except Exception as e:
+        print(f"MOCK DELETE DIAGRAM REFERENCE CHECK FAILED: {e}", flush=True)
+
+    prefix = f"{SUPABASE_URL}/storage/v1/object/public/Q-Daigrams-BIO/"
+    for url in urls:
+        if url in still_referenced or not url.startswith(prefix):
+            continue
+        path = url[len(prefix):]
+        try:
+            resp = await async_client.delete(f"{SUPABASE_URL}/storage/v1/object/Q-Daigrams-BIO/{path}", headers=ADMIN_HEADERS)
+            if resp.status_code >= 400:
+                print(f"MOCK DELETE STORAGE CLEANUP FAILED ({path}): {resp.status_code}", flush=True)
+        except Exception as e:
+            print(f"MOCK DELETE STORAGE CLEANUP FAILED ({path}): {e}", flush=True)
+
+async def _soft_delete_mock_processed_pdfs(mock_name: str):
+    """Soft-deletes this mock's processed_pdfs scan record(s) (tracked under subject
+    "Mock: <mock_name>", see admin_scan_pdf) -- same deleted_at convention as the Processed PDFs
+    popup's own per-row Remove button, never a hard delete. Best-effort: a failure here just
+    leaves a stale scan record visible, not a correctness problem."""
+    try:
+        resp = await async_client.patch(
+            f"{SUPABASE_URL}/rest/v1/processed_pdfs", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+            params={"subject": f"eq.Mock: {mock_name}", "deleted_at": "is.null"},
+            json={"deleted_at": datetime.now(timezone.utc).isoformat()}
+        )
+        if resp.status_code < 400:
+            _invalidate_processed_pdfs_cache()
+        else:
+            print(f"MOCK DELETE PROCESSED_PDFS CLEANUP FAILED: {resp.status_code}", flush=True)
+    except Exception as e:
+        print(f"MOCK DELETE PROCESSED_PDFS CLEANUP FAILED: {e}", flush=True)
+
+async def _log_mock_delete(mock_name: str, deleted_by: str, questions_count: int, approved_count: int):
+    """Audit record for a mock deletion -- always to the server log, best-effort to
+    mock_delete_log too (mock_delete_log.sql; table may not exist yet, same convention as
+    pyq_delete_log/ncert_chapter_log -- a failed insert here never blocks or risks the delete,
+    which has already succeeded by the time this runs)."""
+    print(f"MOCK DELETE: mock_name={mock_name!r} by={deleted_by} questions={questions_count} approved={approved_count}", flush=True)
+    try:
+        resp = await async_client.post(
+            f"{SUPABASE_URL}/rest/v1/mock_delete_log", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+            json={"mock_name": mock_name, "deleted_by": deleted_by,
+                  "questions_count": questions_count, "approved_count": approved_count}
+        )
+        if resp.status_code >= 400:
+            print(f"MOCK DELETE LOG FAILED (mock_name={mock_name!r}): {resp.status_code} {resp.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"MOCK DELETE LOG FAILED (mock_name={mock_name!r}): {e}", flush=True)
+
+class MockExamDeleteRequest(BaseModel):
+    mock_name: str
+    confirm: str
+
+@app.post("/admin/mock-exams/delete")
+async def admin_mock_exams_delete(body: MockExamDeleteRequest, request: Request, _: None = Depends(verify_admin)):
+    name = (body.mock_name or "").strip()
+    if not (1 <= len(name) <= 120):
+        return {"error": "mock_name is required"}
+    if (body.confirm or "").strip() != name:
+        return {"error": "Confirmation text does not match the mock name."}
+
+    preview = await _mock_delete_preview(name)
+    if preview.get("error"):
+        return preview
+    if not preview["exists"]:
+        return {"error": "No such mock."}
+    if preview["published"]:
+        return {"error": "This mock is published. Unpublish it first."}
+    if preview["attempts"] or preview["results"]:
+        return {"error": f"Cannot delete: {preview['attempts']} student attempt(s) and {preview['results']} result(s) exist for this mock."}
+
+    rows = preview["rows"]
+    questions_count = preview["total"]
+    approved_count = preview["approved"]
+    pairs = {(r.get("subject"), r.get("language")) for r in rows if r.get("subject")}
+
+    try:
+        del_resp = await async_client.delete(
+            f"{SUPABASE_URL}/rest/v1/pyq", headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
+            params={"source": "eq.mock", "mock_name": f"eq.{name}"}
+        )
+        if del_resp.status_code >= 400:
+            return {"error": del_resp.text}
+        deleted = del_resp.json()
+    except Exception as e:
+        print(f"MOCK EXAMS DELETE ERROR: {e}", flush=True)
+        return {"error": "Something went wrong. Please try again."}
+
+    # Metadata row, right after -- surfaced as its own distinct error if it fails, since the
+    # questions are already gone by this point and there is no real cross-table transaction
+    # between two separate REST calls to fall back on.
+    try:
+        exam_del = await async_client.delete(
+            f"{SUPABASE_URL}/rest/v1/mock_exams", headers=ADMIN_HEADERS,
+            params={"mock_name": f"eq.{name}"}
+        )
+        if exam_del.status_code >= 400:
+            return {"error": f"Deleted {len(deleted)} question(s) but could not remove the mock's metadata row: {exam_del.text}. Contact an engineer before retrying."}
+    except Exception as e:
+        print(f"MOCK EXAMS DELETE METADATA ERROR: {e}", flush=True)
+        return {"error": f"Deleted {len(deleted)} question(s) but could not remove the mock's metadata row. Contact an engineer before retrying."}
+
+    _invalidate_processed_pdfs_cache()
+    if pairs:
+        _invalidate_pyq_dup_caches(pairs)
+
+    # Storage/processed_pdfs cleanup and the audit log all run before responding (not fire-and-
+    # forget) -- this is a rare, deliberate, one-shot admin action, never a hot path, so there is
+    # no latency pressure to defer them, and the admin's next Mocks-panel refresh (and anyone
+    # verifying the cleanup) should never have to guess whether it has finished yet.
+    await _delete_unshared_mock_diagrams(rows)
+    await _soft_delete_mock_processed_pdfs(name)
+    await _log_mock_delete(name, _client_ip(request), questions_count, approved_count)
+
+    return {"success": True, "mock_name": name, "deleted_questions": len(deleted), "deleted_approved": approved_count}
+
 # ---------- Mock exam: add one question above/below an existing position ----------
 # admin-pyq-preview.html's main review queue and contractor-pdf-review.html's Needs fix queue
 # both show individual mock questions in position order -- this lets a human sitting on one of

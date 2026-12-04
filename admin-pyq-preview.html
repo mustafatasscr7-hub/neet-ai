@@ -2343,7 +2343,8 @@
         </td>
         <td>${m.published
           ? '<button type="button" class="action-btn danger" onclick="unpublishMock(this)">Unpublish</button>'
-          : `<button type="button" class="q-approve-btn" onclick="publishMock(this)"${m.ready ? '' : ' disabled style="opacity:0.4;cursor:not-allowed;"'}>Publish</button>`}</td>
+          : `<button type="button" class="q-approve-btn" onclick="publishMock(this)"${m.ready ? '' : ' disabled style="opacity:0.4;cursor:not-allowed;"'}>Publish</button>`}
+          <button type="button" class="q-delete-btn" style="margin-left:6px;" onclick="deleteMock(this)">Delete</button></td>
       </tr>`;
     }
 
@@ -2629,6 +2630,66 @@
         alert('Could not reach server.');
         btn.disabled = false;
       }
+    }
+
+    // Delete mock -- permanently removes every question, the mock_exams metadata row, its unshared
+    // diagram images and scan record (POST /admin/mock-exams/delete). Fetches a fresh count summary
+    // (GET /admin/mock-exams/delete-check) right before showing the dialog rather than trusting
+    // mocksData, which can be a few seconds stale by the time the admin clicks. The server re-checks
+    // and enforces the real rules (published, attempts/results) regardless of what this dialog shows
+    // -- its error (shown via onConfirm's return value) is the actual source of truth, this is only
+    // to inform the admin before they type anything.
+    async function deleteMock(btn) {
+      const tr = btn.closest('tr');
+      const mockName = tr.dataset.mockName;
+      btn.disabled = true;
+      let info;
+      try {
+        const res = await fetch(`${API_BASE}/admin/mock-exams/delete-check?mock_name=${encodeURIComponent(mockName)}`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        info = await res.json().catch(() => ({}));
+        if (!res.ok || info.error) { alert('Could not load delete info: ' + (info.detail || info.error || res.status)); btn.disabled = false; return; }
+      } catch (e) {
+        alert('Could not reach server.');
+        btn.disabled = false;
+        return;
+      }
+      btn.disabled = false;
+
+      const message = `This permanently deletes "${mockName}":\n` +
+        `${info.total} question(s), ${info.approved} approved (these count toward contractor mock pay)\n` +
+        `${info.with_diagram} question(s) with a crop or diagram image\n` +
+        `${info.attempts} student attempt(s), ${info.results} result(s)`;
+
+      const deleted = await showTypedConfirmModal({
+        title: 'Delete mock',
+        message,
+        confirmWord: mockName,
+        prompt: 'Type the mock name to confirm.',
+        confirmLabel: 'Delete',
+        busyLabel: 'Deleting...',
+        cancelLabel: 'Cancel',
+        danger: true,
+        onConfirm: async () => {
+          try {
+            const res = await fetch(`${API_BASE}/admin/mock-exams/delete`, {
+              method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({ mock_name: mockName, confirm: mockName })
+            });
+            if (res.status === 401) { logout(); return 'Logged out.'; }
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.error) return data.detail || data.error || `HTTP ${res.status}`;
+            return true;
+          } catch (e) {
+            return 'Could not reach server.';
+          }
+        }
+      });
+      if (!deleted) return;
+      // Refreshes the Mocks panel/filter dropdown and the main review queue (never scoped to a
+      // mock that no longer exists) without a page reload.
+      loadMocks();
+      onFilterChange();
     }
 
     // After an edit, the warnings shown are the ones from before it -- re-ask the server.
