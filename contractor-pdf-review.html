@@ -2514,6 +2514,16 @@
   let fixImages = {}; // id -> {diagram_url, option_a_diagram_url, ...} as edited here
   const FIX_IMAGE_FIELDS = [['diagram_url', 'Question image'], ['option_a_diagram_url', 'Option A image'],
     ['option_b_diagram_url', 'Option B image'], ['option_c_diagram_url', 'Option C image'], ['option_d_diagram_url', 'Option D image']];
+  let fixListPendingCount = 0; // from the server, kept around so insert/remove/save can rebuild the summary line without refetching
+
+  // Unsaved "Add question above/below" cards on the Needs fix queue -- client-only pseudo-rows,
+  // never a real DB row until saveUnsavedFixCard succeeds. mockUnsavedFixCards is the durable
+  // source of truth (persisted per mock to localStorage); the SAME object references get pushed
+  // into fixRows so an edit to one is automatically visible via the other.
+  let mockUnsavedFixCards = [];
+  let unsavedFixCardSeq = 1;
+  const MQA_UNSAVED_FIX_PREFIX = 'mqa-unsaved-contractor-fix-';
+  let unsavedFixDraftsLoaded = false;
 
   // Populates a mock_name <select> from a set of rows (Mock exam mode only -- PYQ rows carry no
   // mock_name) and shows/hides it; "All mocks" keeps the full list.
@@ -2535,10 +2545,12 @@
     if (!mockMode) return rows;
     const sel = document.getElementById(selectId);
     const chosen = sel ? sel.value : '';
-    // A row pinned in by insertAddedFixRow (_justAdded) stays visible even under a different
-    // mock_name filter -- same "shown regardless of the active filter" rule admin-pyq-preview.html
-    // applies, so switching the mock dropdown is the only thing that clears it (see renderFixList).
-    const filtered = chosen ? rows.filter(r => r.mock_name === chosen || r._justAdded) : rows;
+    // A row pinned in by insertAddedFixRow (_justAdded) or an unsaved add card (_unsaved) stays
+    // visible even under a different mock_name filter -- same "shown regardless of the active
+    // filter" rule admin-pyq-preview.html applies, so switching the mock dropdown is the only
+    // thing that clears a _justAdded note (see renderFixList); an unsaved card stays until it's
+    // saved or removed.
+    const filtered = chosen ? rows.filter(r => r.mock_name === chosen || r._justAdded || r._unsaved) : rows;
     return [...filtered].sort((a, b) => (a.mock_position ?? 9999) - (b.mock_position ?? 9999));
   }
 
@@ -2551,42 +2563,153 @@
   // The new row itself always starts review_status "pending" (not needs_fix), so a real
   // loadFixList() refetch would never include it -- insertAddedFixRow pins it into fixRows
   // in place instead, with a note, so Save is never silent and nothing else in the list moves.
+  // onInsert only ever adds an unsaved, client-only card (insertUnsavedFixCard) -- no server call
+  // happens here at all.
   function openMockAddAbove(btn) {
     MockQuestionAdd.open({
       mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'above',
-      addEndpoint: '/contractor/mock-question-add', extraFields: { uploader_name: currentUploaderName },
-      onSaved: (created) => insertAddedFixRow(created)
+      onInsert: (position, subject) => insertUnsavedFixCard(btn.dataset.mockName, position, subject)
     });
   }
   function openMockAddBelow(btn) {
     MockQuestionAdd.open({
       mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'below',
-      addEndpoint: '/contractor/mock-question-add', extraFields: { uploader_name: currentUploaderName },
-      onSaved: (created) => insertAddedFixRow(created)
+      onInsert: (position, subject) => insertUnsavedFixCard(btn.dataset.mockName, position, subject)
     });
   }
 
-  // Splices a just-added mock question into fixRows in position order and re-renders the Needs
-  // fix list in place -- see openMockAddAbove's comment above for why a plain loadFixList() can
-  // never show it. _justAdded both marks the explainer note (fixCardHtml) and keeps the row
-  // visible under filterAndSortRows regardless of the mock dropdown, until the next real
-  // loadFixList() (a genuine needs_fix row never carries this flag, so this never promotes a real
-  // needs_fix row across mock filters).
-  function insertAddedFixRow(created) {
-    if (!created || !created.id) { loadFixList(); return; }
-    created._justAdded = true;
-    // filterAndSortRows always re-sorts by mock_position for display, so the raw array order
-    // here doesn't matter -- appending is enough.
-    fixRows.push(created);
-    fixImages[created.id] = Object.fromEntries(FIX_IMAGE_FIELDS.map(([f]) => [f, created[f] || null]));
-    populateMockFilter('fixListMockFilter', fixRows);
+  function renderFixListSummaryLine() {
+    const realCount = fixRows.filter(r => !r._unsaved).length;
+    const unsavedSuffix = mockUnsavedFixCards.length ? ` · ${mockUnsavedFixCards.length} unsaved` : '';
+    document.getElementById('fixListSummary').textContent =
+      `${realCount} to fix · ${fixListPendingCount} of your uploads waiting for review${unsavedSuffix}`;
+  }
+
+  function mqaFixDraftKey(mockName) { return MQA_UNSAVED_FIX_PREFIX + encodeURIComponent(mockName); }
+
+  function serializeUnsavedFixCard(c) {
+    return {
+      id: c.id, mock_name: c.mock_name, mock_position: c.mock_position, subject: c.subject,
+      question: c.question, option_a: c.option_a, option_b: c.option_b, option_c: c.option_c, option_d: c.option_d,
+      correct_answer: c.correct_answer, chapter: c.chapter, diagram_url: c.diagram_url
+    };
+  }
+
+  function persistUnsavedFixCardsForMock(mockName) {
+    const cards = mockUnsavedFixCards.filter(c => c.mock_name === mockName).map(serializeUnsavedFixCard);
+    if (cards.length) MockQuestionAdd.storage.set(mqaFixDraftKey(mockName), cards);
+    else MockQuestionAdd.storage.remove(mqaFixDraftKey(mockName));
+  }
+
+  let unsavedFixPersistTimers = {};
+  function scheduleUnsavedFixPersist(mockName) {
+    clearTimeout(unsavedFixPersistTimers[mockName]);
+    unsavedFixPersistTimers[mockName] = setTimeout(() => persistUnsavedFixCardsForMock(mockName), 800);
+  }
+
+  // Guarded by unsavedFixDraftsLoaded so this only ever runs once per page load -- every edit
+  // after that is kept live via scheduleUnsavedFixPersist, so re-scanning localStorage on a later
+  // openFixList() would only ever read back what's already in memory.
+  function loadAllUnsavedFixDraftsFromStorage() {
+    if (unsavedFixDraftsLoaded) return;
+    unsavedFixDraftsLoaded = true;
+    let keys = [];
+    try { keys = Object.keys(localStorage).filter(k => k.startsWith(MQA_UNSAVED_FIX_PREFIX)); } catch (e) { return; }
+    keys.forEach(k => {
+      const cards = MockQuestionAdd.storage.get(k) || [];
+      cards.forEach(c => mockUnsavedFixCards.push(Object.assign({}, c, { _unsaved: true, _restored: true })));
+    });
+  }
+
+  // Called right after loadFixList() rebuilds fixRows from the server -- these never exist
+  // server-side yet, so they're re-pushed back in every time.
+  function mergeUnsavedFixCardsIntoFixRows() {
+    mockUnsavedFixCards.forEach(c => { c._unsaved = true; fixRows.push(c); });
+  }
+
+  function insertUnsavedFixCard(mockName, position, subject) {
+    const card = {
+      id: 'uf' + (unsavedFixCardSeq++), mock_name: mockName, mock_position: position, subject,
+      question: '', option_a: '', option_b: '', option_c: '', option_d: '', correct_answer: '',
+      chapter: null, diagram_url: null, _unsaved: true, _restored: false
+    };
+    mockUnsavedFixCards.push(card);
+    fixRows.push(card);
+    persistUnsavedFixCardsForMock(mockName);
     renderFixList();
-    const cardEl = document.getElementById('fix-card-' + created.id);
+    const cardEl = document.getElementById('fix-card-' + card.id);
     if (cardEl) {
       cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
       cardEl.classList.add('q-just-added-flash');
       setTimeout(() => cardEl.classList.remove('q-just-added-flash'), 2000);
+      const qText = cardEl.querySelector('[data-field="question"]');
+      if (qText) qText.focus();
     }
+  }
+
+  function removeUnsavedFixCard(id) {
+    fixRows = fixRows.filter(r => r.id !== id);
+    const card = mockUnsavedFixCards.find(c => c.id === id);
+    mockUnsavedFixCards = mockUnsavedFixCards.filter(c => c.id !== id);
+    if (card) persistUnsavedFixCardsForMock(card.mock_name);
+    renderFixList();
+  }
+
+  function onUnsavedFixFieldInput(id, el) {
+    const r = fixRows.find(x => x.id === id);
+    if (!r) return;
+    r[el.dataset.field] = el.value;
+    scheduleUnsavedFixPersist(r.mock_name);
+  }
+
+  async function uploadUnsavedFixDiagram(inputEl, id) {
+    const file = inputEl.files[0];
+    if (!file) return;
+    const statusEl = document.getElementById('mqa-unsaved-fix-diag-status-' + id);
+    if (statusEl) statusEl.textContent = 'Uploading...';
+    const result = await MockQuestionAdd.uploadDiagram(file);
+    if (!result.ok) { if (statusEl) statusEl.textContent = 'Upload failed: ' + result.error; return; }
+    const r = fixRows.find(x => x.id === id);
+    if (r) { r.diagram_url = result.url; scheduleUnsavedFixPersist(r.mock_name); }
+    renderFixList();
+  }
+
+  function removeUnsavedFixDiagram(id) {
+    const r = fixRows.find(x => x.id === id);
+    if (r) { r.diagram_url = null; scheduleUnsavedFixPersist(r.mock_name); }
+    renderFixList();
+  }
+
+  async function saveUnsavedFixCard(id) {
+    const r = fixRows.find(x => x.id === id);
+    if (!r) return;
+    const btn = document.getElementById('mqa-unsaved-fix-save-' + id);
+    const errEl = document.getElementById('mqa-unsaved-fix-error-' + id);
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+    if (errEl) errEl.textContent = '';
+
+    const result = await MockQuestionAdd.saveNewRow({
+      mockName: r.mock_name, position: r.mock_position,
+      question: r.question, option_a: r.option_a, option_b: r.option_b, option_c: r.option_c, option_d: r.option_d,
+      correct_answer: r.correct_answer, diagram_url: r.diagram_url, chapter: r.chapter,
+      addEndpoint: '/contractor/mock-question-add', extraFields: { uploader_name: currentUploaderName }
+    });
+    if (result.unauthorized) return logout();
+    if (!result.ok) {
+      btn.disabled = false;
+      btn.textContent = 'Save';
+      if (errEl) errEl.textContent = result.error;
+      return;
+    }
+
+    // The saved row is a normal pending mock row now, not a needs-fix one -- it doesn't need to
+    // reappear in this list, same as a real needs-fix row leaving after saveFix already does.
+    fixRows = fixRows.filter(x => x.id !== id);
+    mockUnsavedFixCards = mockUnsavedFixCards.filter(c => c.id !== id);
+    persistUnsavedFixCardsForMock(r.mock_name);
+    renderFixList();
   }
 
   async function loadFixList() {
@@ -2599,10 +2722,10 @@
       const data = await res.json();
       if (data.error) { listEl.textContent = 'Could not load: ' + data.error; return; }
       fixRows = data.rows || [];
+      mergeUnsavedFixCardsIntoFixRows();
       fixImages = {};
-      fixRows.forEach(r => { fixImages[r.id] = Object.fromEntries(FIX_IMAGE_FIELDS.map(([f]) => [f, r[f] || null])); });
-      document.getElementById('fixListSummary').textContent =
-        `${fixRows.length} to fix · ${data.pending_count} of your uploads waiting for review`;
+      fixRows.forEach(r => { if (!r._unsaved) fixImages[r.id] = Object.fromEntries(FIX_IMAGE_FIELDS.map(([f]) => [f, r[f] || null])); });
+      fixListPendingCount = data.pending_count;
       populateMockFilter('fixListMockFilter', fixRows);
       renderFixList();
     } catch (e) {
@@ -2612,14 +2735,16 @@
 
   function updateFixButton() {
     const btn = document.getElementById('fixListBtn');
-    // A _justAdded row (insertAddedFixRow) is pending, not needs_fix -- it shouldn't inflate the
-    // badge that's supposed to tell the contractor how many real fixes are outstanding.
-    const realCount = fixRows.filter(r => !r._justAdded).length;
+    // A _justAdded row (insertAddedFixRow) is pending, not needs_fix, and an _unsaved card isn't
+    // a real row at all yet -- neither should inflate the badge that's supposed to tell the
+    // contractor how many real fixes are outstanding.
+    const realCount = fixRows.filter(r => !r._justAdded && !r._unsaved).length;
     btn.textContent = realCount ? `Needs fix (${realCount})` : 'Needs fix';
     btn.classList.toggle('has-fixes', realCount > 0);
   }
 
   function openFixList() {
+    loadAllUnsavedFixDraftsFromStorage();
     document.getElementById('fixListOverlay').style.display = 'flex';
     document.getElementById('fixList').textContent = 'Loading...';
     loadFixList();
@@ -2724,7 +2849,55 @@
       </div>`;
   }
 
+  // Single diagram slot for an unsaved "Add question above/below" card -- the add endpoint only
+  // ever accepts one diagram_url, unlike the real fix card's five-field Images section.
+  function unsavedFixDiagramSlotHtml(id, url) {
+    return `
+      <div class="fix-image-slot">
+        ${url ? `<img src="${escapeHtml(url)}" alt=""><button type="button" onclick="removeUnsavedFixDiagram('${id}')">Remove</button>`
+          : '<div style="color:#555;margin:6px 0;">None</div>'}
+        <input type="file" accept="image/*" onchange="uploadUnsavedFixDiagram(this, '${id}')"/>
+        <div class="diag-status" id="mqa-unsaved-fix-diag-status-${id}"></div>
+      </div>`;
+  }
+
+  // Card for a brand-new, unsaved "Add question above/below" row -- deliberately trimmed to just
+  // the fields the dedicated /contractor/mock-question-add endpoint accepts (question, 4 options,
+  // answer, chapter, one diagram). Subject is shown read-only (never the editable <select> a real
+  // fix card uses) -- it's always server-derived from the position the picker already fixed. No
+  // "Add question above/below" buttons here -- chaining an add off an unsaved neighbor isn't
+  // supported.
+  function unsavedFixCardHtml(r) {
+    const textField = (field, label, rows) => `
+      <div class="q-field">
+        <label>${label}</label>
+        <textarea data-field="${field}" rows="${rows}" oninput="autoResizeTextarea(this); onUnsavedFixFieldInput('${r.id}', this)">${escapeHtml(r[field] || '')}</textarea>
+      </div>`;
+    const answer = String(r.correct_answer || '').trim().toUpperCase();
+    return `
+      <div class="q-block" id="fix-card-${r.id}">
+        <div style="font-size:11px;color:#888;margin-bottom:6px;">${escapeHtml(r.subject || '')} &middot; Mock: ${escapeHtml(r.mock_name || '')} &middot; position ${r.mock_position}</div>
+        <span class="mqa-unsaved-badge">Unsaved</span>
+        ${r._restored ? '<div class="q-just-added-note">Restored from an unsaved draft saved earlier on this device.</div>' : ''}
+        <div class="q-field"><label>Chapter</label><select data-field="chapter" onchange="onUnsavedFixFieldInput('${r.id}', this)">${fixChapterOptionsHtml(r.subject, r.chapter)}</select></div>
+        ${textField('question', 'Question', 3)}
+        <div class="q-options-grid">
+          ${textField('option_a', 'Option A', 1)}${textField('option_b', 'Option B', 1)}
+          ${textField('option_c', 'Option C', 1)}${textField('option_d', 'Option D', 1)}
+        </div>
+        <div class="q-field" style="max-width:160px;"><label>Correct answer</label>
+          <select data-field="correct_answer" onchange="onUnsavedFixFieldInput('${r.id}', this)"><option value="">—</option>${['A', 'B', 'C', 'D'].map(l => `<option ${l === answer ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+        <div class="q-field"><label>Image</label>${unsavedFixDiagramSlotHtml(r.id, r.diagram_url)}</div>
+        <div class="q-block-footer">
+          <button type="button" class="save-btn" id="mqa-unsaved-fix-save-${r.id}" onclick="saveUnsavedFixCard('${r.id}')">Save</button>
+          <button type="button" class="action-btn" onclick="removeUnsavedFixCard('${r.id}')">Remove</button>
+          <div class="q-dup-warning" id="mqa-unsaved-fix-error-${r.id}"></div>
+        </div>
+      </div>`;
+  }
+
   function fixCardHtml(r) {
+    if (r._unsaved) return unsavedFixCardHtml(r);
     const textField = (field, label, rows) => `
       <div class="q-field">
         <label>${label}</label>
@@ -2768,6 +2941,7 @@
 
   function renderFixList() {
     updateFixButton();
+    renderFixListSummaryLine();
     const listEl = document.getElementById('fixList');
     const rows = filterAndSortRows(fixRows, 'fixListMockFilter');
     if (!rows.length) { listEl.innerHTML = '<div class="empty-hint">Nothing to fix right now.</div>'; return; }
@@ -3759,7 +3933,7 @@
   }
 
   window.addEventListener('beforeunload', (e) => {
-    if (!hasUnsavedEdits()) return;
+    if (!hasUnsavedEdits() && mockUnsavedFixCards.length === 0) return;
     e.preventDefault();
     e.returnValue = '';
   });
@@ -3773,7 +3947,9 @@
     get currentSubject() { return currentSubject; },
     get pendingDraft() { return pendingDraft; },
     saveDraftNow, clearDraft, checkForDraftAndShowBanner, resumeDraft, discardDraft,
-    DRAFT_STORAGE_KEY, hasUnsavedEdits
+    DRAFT_STORAGE_KEY, hasUnsavedEdits,
+    get fixRows() { return fixRows; },
+    get mockUnsavedFixCards() { return mockUnsavedFixCards; }
   };
 </script>
 </body>
