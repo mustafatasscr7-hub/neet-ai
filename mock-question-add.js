@@ -1,19 +1,29 @@
-// Shared "Add question above" / "Add question below" modal for the mock exam review surfaces --
-// admin-pyq-preview.html's main review queue, contractor-pdf-review.html's Needs fix queue, and
-// admin-pdf-review.html's scanned-block review list. Also exports MockSubjectTabs, the subject
-// tab row (All Questions / Physics / Chemistry / Biology, "N/target - M approved") those same
-// pages render above whichever list they show. Both pages already define API_BASE, authHeaders(),
-// escapeHtml() and fileToBase64() identically (same inclusion pattern as confirm-modal.js) -- this
-// file only adds window.MockQuestionAdd and window.MockSubjectTabs, it assumes those four already
-// exist on the page.
+// Shared "Add question above" / "Add question below" position picker for the mock exam review
+// surfaces -- admin-pyq-preview.html's main review queue, contractor-pdf-review.html's Needs fix
+// queue, and admin-pdf-review.html's scanned-block review list. Also exports MockSubjectTabs, the
+// subject tab row (All Questions / Physics / Chemistry / Biology, "N/target - M approved") those
+// same pages render above whichever list they show. Both pages already define API_BASE,
+// authHeaders(), escapeHtml() and fileToBase64() identically (same inclusion pattern as
+// confirm-modal.js) -- this file only adds window.MockQuestionAdd and window.MockSubjectTabs, it
+// assumes those four already exist on the page.
+//
+// This dialog only ever picks a POSITION -- it never creates a database row. Each page inserts its
+// own unsaved, editable card at that position (same layout/fields as its other cards) and saves it
+// through its own Save button, which calls MockQuestionAdd.saveNewRow below. That split is on
+// purpose: the position check (free/occupied, 1-180) has to happen before a card can exist at all,
+// but the question/options/answer/chapter/image fields live in each page's own card template, not
+// in a shared modal, so Save can reuse a page's existing field ids and upload widgets.
 //
 // Include via <script src="./mock-question-add.js"></script>, then from a button's onclick:
 //   MockQuestionAdd.open({
 //     mockName: 'Mock Test 3', neighborPosition: 46, direction: 'above',
-//     addEndpoint: '/admin/mock-question-add',       // or '/contractor/mock-question-add'
-//     extraFields: { uploader_name: currentUploaderName },  // optional, merged into the POST body
-//     onSaved: function(createdRow) { loadResults(); }      // called after a successful save
+//     onInsert: function (position, subject) { ... insert this page's own unsaved card ... }
 //   });
+// and from that card's own Save button:
+//   MockQuestionAdd.saveNewRow({
+//     mockName, position, question, option_a, option_b, option_c, option_d, correct_answer,
+//     diagram_url, chapter, addEndpoint: '/admin/mock-question-add', extraFields: {...}
+//   }).then(function (result) { ... });
 (function () {
   var STYLE_ID = 'mock-question-add-styles';
   if (!document.getElementById(STYLE_ID)) {
@@ -21,17 +31,11 @@
     style.id = STYLE_ID;
     style.textContent =
       '.mqa-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 3100; display: flex; align-items: center; justify-content: center; padding: 20px; overflow-y: auto; }' +
-      '.mqa-modal { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 14px; padding: 22px; width: 520px; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); overflow-y: auto; box-shadow: 0 12px 32px rgba(0,0,0,0.5); font-family: "Inter", sans-serif; }' +
+      '.mqa-modal { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 14px; padding: 22px; width: 420px; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); overflow-y: auto; box-shadow: 0 12px 32px rgba(0,0,0,0.5); font-family: "Inter", sans-serif; }' +
       '.mqa-title { color: #ececec; font-size: 15px; font-weight: 700; margin-bottom: 4px; }' +
       '.mqa-subtitle { color: #888; font-size: 12px; margin-bottom: 16px; }' +
       '.mqa-field { margin-bottom: 12px; }' +
       '.mqa-field label { display: block; font-size: 11px; color: #999; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.3px; }' +
-      // Lets a field's "∑ Formula" button sit on the same line as its label, right-aligned --
-      // same layout admin-pdf-review.html/admin-pyq-preview.html/contractor-pdf-review.html
-      // already use for their own formula buttons (.q-field-label-row/.q-edit-label-row), just
-      // scoped under this file's own class since those three pages don't share one class name.
-      '.mqa-field-label-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }' +
-      '.mqa-field-label-row label { margin-bottom: 0; }' +
       '.mqa-field input[type=text], .mqa-field input[type=number], .mqa-field textarea, .mqa-field select { width: 100%; box-sizing: border-box; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 8px 10px; color: #ececec; font-size: 13px; font-family: "Inter", sans-serif; outline: none; }' +
       '.mqa-field input:focus, .mqa-field textarea:focus, .mqa-field select:focus { border-color: #4f8ef7; }' +
       '.mqa-row { display: flex; gap: 12px; }' +
@@ -39,7 +43,6 @@
       '.mqa-readonly { padding: 8px 10px; font-size: 13px; color: #ccc; }' +
       '.mqa-hint { font-size: 11px; color: #888; margin-top: 4px; line-height: 1.5; }' +
       '.mqa-hint.taken { color: #f59e0b; }' +
-      '.mqa-options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }' +
       '.mqa-image-row { display: flex; align-items: center; gap: 10px; }' +
       '.mqa-image-row img { max-width: 120px; max-height: 80px; border-radius: 6px; border: 1px solid #2a2a2a; }' +
       '.mqa-remove-img { background: transparent; border: 1px solid #2a2a2a; color: #999; padding: 4px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; font-family: "Inter", sans-serif; }' +
@@ -53,40 +56,14 @@
       '.mqa-save:disabled { opacity: 0.5; cursor: not-allowed; }' +
       '.mqa-add-btn { background: transparent; border: 1px solid #2a2a2a; color: #4f8ef7; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; font-family: "Inter", sans-serif; }' +
       '.mqa-add-btn:hover { border-color: #4f8ef7; }' +
-      '.mqa-toast { position: fixed; bottom: 20px; right: 20px; z-index: 3200; background: #1a1a1a; border: 1px solid #4f8ef7; border-radius: 10px; padding: 12px 14px; max-width: 360px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); font-family: "Inter", sans-serif; display: flex; gap: 10px; align-items: flex-start; }' +
-      '.mqa-toast-text { font-size: 12px; color: #ececec; line-height: 1.5; }' +
-      '.mqa-toast-text b { color: #4f8ef7; }' +
-      '.mqa-toast-close { background: transparent; border: none; color: #888; font-size: 16px; line-height: 1; cursor: pointer; padding: 0; }' +
-      '.mqa-toast-close:hover { color: #ccc; }' +
+      '.mqa-unsaved-badge { font-size: 11px; background: #4f8ef720; color: #4f8ef7; padding: 2px 8px; border-radius: 20px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }' +
       'body.light-mode .mqa-modal { background: #ffffff !important; border-color: #e3e3ea !important; }' +
       'body.light-mode .mqa-title, body.light-mode .mqa-readonly { color: #16161d !important; }' +
-      'body.light-mode .mqa-field input, body.light-mode .mqa-field textarea, body.light-mode .mqa-field select { background: #f6f6f9 !important; border-color: #d5d5dd !important; color: #16161d !important; }' +
-      'body.light-mode .mqa-toast { background: #ffffff !important; }' +
-      'body.light-mode .mqa-toast-text { color: #16161d !important; }';
+      'body.light-mode .mqa-field input, body.light-mode .mqa-field textarea, body.light-mode .mqa-field select { background: #f6f6f9 !important; border-color: #d5d5dd !important; color: #16161d !important; }';
     document.head.appendChild(style);
   }
 
   var GET_ENDPOINT = '/admin/mock-question-get';
-
-  // Stays on screen until the viewer dismisses it or starts another add (the next MockQuestionAdd.
-  // open() call clears whatever toast is still showing) -- the old 700ms auto-hide inside the modal
-  // itself was too easy to miss, especially under a status-scoped queue where the new row doesn't
-  // even land in the visible list (see insertAddedMockQuestion/insertAddedFixRow's own comments).
-  function showSavedToast(row) {
-    var existing = document.getElementById('mqaToast');
-    if (existing) existing.remove();
-    var words = (row.question || '').trim().split(/\s+/).slice(0, 10).join(' ');
-    var toast = document.createElement('div');
-    toast.id = 'mqaToast';
-    toast.className = 'mqa-toast';
-    toast.innerHTML =
-      '<div class="mqa-toast-text">Saved question <b>' + row.mock_position + '</b> (' + escapeHtml(row.subject || '') + '): ' +
-      '"' + escapeHtml(words) + (words.length < (row.question || '').trim().length ? '...' : '') + '"</div>' +
-      '<button type="button" class="mqa-toast-close" aria-label="Dismiss">&times;</button>';
-    toast.querySelector('.mqa-toast-close').onclick = function () { toast.remove(); };
-    document.body.appendChild(toast);
-  }
-
   var DIAGRAM_UPLOAD_ENDPOINT = '/admin/pyq-diagram-upload';
   var DEFAULT_POSITIONS_ENDPOINT = '/admin/mock-question-positions';
 
@@ -128,28 +105,20 @@
   }
 
   window.MockQuestionAdd = {
+    // Picks a position only -- never talks to the server beyond the read-only positions check.
+    // opts.onInsert(position, subject, positionsUsed, positionsFree) fires once a free, in-range
+    // position is confirmed; the caller is responsible for inserting its own unsaved card.
     open: function (opts) {
-      // "The next action" (per showSavedToast's own comment) starts here -- opening another add
-      // clears whatever saved-toast is still showing from a previous one.
-      var prevToast = document.getElementById('mqaToast');
-      if (prevToast) prevToast.remove();
-
       var mockName = opts.mockName;
       var direction = opts.direction === 'above' ? 'above' : 'below';
       var neighborPosition = opts.neighborPosition;
-      var addEndpoint = opts.addEndpoint;
       var positionsEndpoint = opts.positionsEndpoint || DEFAULT_POSITIONS_ENDPOINT;
-      var extraFields = opts.extraFields || {};
-      var onSaved = opts.onSaved || function () {};
+      var onInsert = opts.onInsert || function () {};
+      var onCancel = opts.onCancel || function () {};
 
       var candidate = direction === 'above' ? neighborPosition - 1 : neighborPosition + 1;
-      var diagramUrl = null;
       var positionsUsed = [];
       var positionsFree = [];
-      // Guards the Save click itself, not just the button's disabled state -- a second click
-      // already queued before the first click's synchronous saveBtn.disabled=true takes effect
-      // would otherwise still run this handler and double-POST, creating a duplicate row.
-      var saving = false;
 
       var existing = document.getElementById('mqaOverlay');
       if (existing) existing.remove();
@@ -166,22 +135,10 @@
             '<div class="mqa-field"><label>Subject</label><div class="mqa-readonly" id="mqaSubject">-</div></div>' +
           '</div>' +
           '<div class="mqa-hint" id="mqaPositionHint">Checking positions...</div>' +
-          '<div class="mqa-field"><div class="mqa-field-label-row"><label>Question</label><button type="button" class="formula-btn" onclick="openFormulaEditor(\'mqaQuestion\')">∑ Formula</button></div><textarea id="mqaQuestion" rows="3"></textarea></div>' +
-          '<div class="mqa-options">' +
-            '<div class="mqa-field"><div class="mqa-field-label-row"><label>Option A</label><button type="button" class="formula-btn" onclick="openFormulaEditor(\'mqaOptionA\')">∑ Formula</button></div><input type="text" id="mqaOptionA" /></div>' +
-            '<div class="mqa-field"><div class="mqa-field-label-row"><label>Option B</label><button type="button" class="formula-btn" onclick="openFormulaEditor(\'mqaOptionB\')">∑ Formula</button></div><input type="text" id="mqaOptionB" /></div>' +
-            '<div class="mqa-field"><div class="mqa-field-label-row"><label>Option C</label><button type="button" class="formula-btn" onclick="openFormulaEditor(\'mqaOptionC\')">∑ Formula</button></div><input type="text" id="mqaOptionC" /></div>' +
-            '<div class="mqa-field"><div class="mqa-field-label-row"><label>Option D</label><button type="button" class="formula-btn" onclick="openFormulaEditor(\'mqaOptionD\')">∑ Formula</button></div><input type="text" id="mqaOptionD" /></div>' +
-          '</div>' +
-          '<div class="mqa-field" style="max-width:160px;"><label>Correct answer</label>' +
-            '<select id="mqaAnswer"><option value="">-</option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="D">D</option></select></div>' +
-          '<div class="mqa-field"><label>Image (optional -- diagram or math crop)</label>' +
-            '<div class="mqa-image-row" id="mqaImageRow"><input type="file" accept="image/*" id="mqaImageFile" /></div>' +
-            '<div class="mqa-hint" id="mqaImageStatus"></div></div>' +
           '<div class="mqa-error" id="mqaError"></div>' +
           '<div class="mqa-actions">' +
             '<button type="button" class="mqa-cancel" id="mqaCancel">Cancel</button>' +
-            '<button type="button" class="mqa-save" id="mqaSave">Add question</button>' +
+            '<button type="button" class="mqa-save" id="mqaInsert">Insert</button>' +
           '</div>' +
         '</div>';
       document.body.appendChild(overlay);
@@ -190,9 +147,6 @@
       var subjectEl = overlay.querySelector('#mqaSubject');
       var hintEl = overlay.querySelector('#mqaPositionHint');
       var errorEl = overlay.querySelector('#mqaError');
-      var saveBtn = overlay.querySelector('#mqaSave');
-      var imageStatusEl = overlay.querySelector('#mqaImageStatus');
-      var imageRow = overlay.querySelector('#mqaImageRow');
 
       function updateSubject() {
         subjectEl.textContent = subjectForPosition(parseInt(positionInput.value, 10)) || '-';
@@ -233,125 +187,107 @@
 
       positionInput.addEventListener('input', updateSubject);
 
-      function wireImageInput() {
-        var fileInput = imageRow.querySelector('#mqaImageFile');
-        if (fileInput) fileInput.addEventListener('change', onImageFileChange);
-      }
-
-      function onImageFileChange(e) {
-        var file = e.target.files && e.target.files[0];
-        if (!file) return;
-        imageStatusEl.textContent = 'Uploading...';
-        fileToBase64(file).then(function (b64) {
-          return fetchJson(API_BASE + DIAGRAM_UPLOAD_ENDPOINT, {
-            method: 'POST',
-            headers: authHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ filename: file.name || 'image.png', data: b64, media_type: file.type || 'image/png' })
-          });
-        }).then(function (r) {
-          if (!r.res.ok || r.data.error) {
-            imageStatusEl.textContent = 'Upload failed: ' + describeError(r.data, r.res.status);
-            return;
-          }
-          diagramUrl = r.data.url;
-          imageStatusEl.textContent = '';
-          renderImageRow();
-        }).catch(function () {
-          imageStatusEl.textContent = 'Upload failed -- check connection.';
-        });
-      }
-
-      function renderImageRow() {
-        if (diagramUrl) {
-          imageRow.innerHTML = '<img src="' + escapeHtml(diagramUrl) + '" alt=""><button type="button" class="mqa-remove-img" id="mqaRemoveImg">Remove</button>';
-          imageRow.querySelector('#mqaRemoveImg').onclick = function () { diagramUrl = null; renderImageRow(); };
-        } else {
-          imageRow.innerHTML = '<input type="file" accept="image/*" id="mqaImageFile" />';
-          wireImageInput();
-        }
-      }
-
-      wireImageInput();
-
       function closeModal() {
         overlay.remove();
         document.removeEventListener('keydown', onKeydown);
       }
-      function onKeydown(e) { if (e.key === 'Escape') closeModal(); }
+      function onKeydown(e) { if (e.key === 'Escape') { closeModal(); onCancel(); } }
       document.addEventListener('keydown', onKeydown);
-      overlay.addEventListener('mousedown', function (e) { if (e.target === overlay) closeModal(); });
-      overlay.querySelector('#mqaCancel').onclick = closeModal;
+      overlay.addEventListener('mousedown', function (e) { if (e.target === overlay) { closeModal(); onCancel(); } });
+      overlay.querySelector('#mqaCancel').onclick = function () { closeModal(); onCancel(); };
 
-      overlay.querySelector('#mqaSave').onclick = function () {
-        if (saving) return;
+      overlay.querySelector('#mqaInsert').onclick = function () {
         errorEl.textContent = '';
         var position = parseInt(positionInput.value, 10);
-        var question = overlay.querySelector('#mqaQuestion').value.trim();
-        var a = overlay.querySelector('#mqaOptionA').value.trim();
-        var b = overlay.querySelector('#mqaOptionB').value.trim();
-        var c = overlay.querySelector('#mqaOptionC').value.trim();
-        var d = overlay.querySelector('#mqaOptionD').value.trim();
-        var answer = overlay.querySelector('#mqaAnswer').value;
-
         if (!position || position < 1 || position > 180) { errorEl.textContent = 'Choose a position between 1 and 180.'; return; }
         if (positionsUsed.indexOf(position) !== -1) { errorEl.textContent = 'Position ' + position + ' is already used in this mock. Free positions: ' + formatPositionList(positionsFree); return; }
-        if (!question) { errorEl.textContent = 'Question text is required.'; return; }
-        var options = [a, b, c, d];
-        if (options.some(function (o) { return !o; })) { errorEl.textContent = 'All four options are required.'; return; }
-        if (new Set(options).size < 4) { errorEl.textContent = 'Options must be different from each other.'; return; }
+        var subject = subjectForPosition(position);
+        closeModal();
+        onInsert(position, subject, positionsUsed.slice(), positionsFree.slice());
+      };
+    },
 
-        saving = true;
-        saveBtn.disabled = true;
-        saveBtn.textContent = 'Adding...';
-        var payload = Object.assign({
-          mock_name: mockName, mock_position: position,
-          question: question, option_a: a, option_b: b, option_c: c, option_d: d,
-          correct_answer: answer, diagram_url: diagramUrl
-        }, extraFields);
-        fetchJson(API_BASE + addEndpoint, {
+    // Turns one filled-in unsaved card into a real row. Validates locally first (mirroring the
+    // server's own rules in _mock_question_add_row -- correct_answer is OPTIONAL, see edebcf6),
+    // POSTs to addEndpoint, then re-fetches the row by id (GET_ENDPOINT) rather than trusting the
+    // POST response directly, so the card a viewer sees always comes from a confirmed server read.
+    // Resolves {ok:true, row} / {ok:false, error} / {ok:false, unauthorized:true} -- never throws.
+    saveNewRow: function (opts) {
+      var question = (opts.question || '').trim();
+      var a = (opts.option_a || '').trim();
+      var b = (opts.option_b || '').trim();
+      var c = (opts.option_c || '').trim();
+      var d = (opts.option_d || '').trim();
+      var answer = (opts.correct_answer || '').trim().toUpperCase();
+
+      if (!opts.position || opts.position < 1 || opts.position > 180) {
+        return Promise.resolve({ ok: false, error: 'Position must be between 1 and 180.' });
+      }
+      if (!question) return Promise.resolve({ ok: false, error: 'Question text is required.' });
+      var options = [a, b, c, d];
+      if (options.some(function (o) { return !o; })) return Promise.resolve({ ok: false, error: 'All four options are required.' });
+      if (new Set(options).size < 4) return Promise.resolve({ ok: false, error: 'Options must be different from each other.' });
+      if (answer && ['A', 'B', 'C', 'D'].indexOf(answer) === -1) {
+        return Promise.resolve({ ok: false, error: 'Correct answer must be A, B, C or D.' });
+      }
+
+      var payload = Object.assign({
+        mock_name: opts.mockName, mock_position: opts.position,
+        question: question, option_a: a, option_b: b, option_c: c, option_d: d,
+        correct_answer: answer, diagram_url: opts.diagram_url || null, chapter: opts.chapter || null
+      }, opts.extraFields || {});
+
+      return fetchJson(API_BASE + opts.addEndpoint, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload)
+      }).then(function (r) {
+        if (r.res.status === 401) return { ok: false, unauthorized: true };
+        if (!r.res.ok || r.data.error) return { ok: false, error: describeError(r.data, r.res.status) };
+        var created = r.data.created;
+        return fetchJson(API_BASE + GET_ENDPOINT + '?id=' + encodeURIComponent(created.id), { headers: authHeaders() })
+          .then(function (g) {
+            var row = (g.res.ok && g.data.row) ? g.data.row : created;
+            return { ok: true, row: row };
+          });
+      }).catch(function () {
+        return { ok: false, error: 'Could not reach server.' };
+      });
+    },
+
+    // One shared image upload for the single diagram_url slot every unsaved card offers (the add
+    // endpoint has no per-option diagram fields) -- each page writes its own onchange handler and
+    // thumbnail markup around this.
+    uploadDiagram: function (file) {
+      return fileToBase64(file).then(function (b64) {
+        return fetchJson(API_BASE + DIAGRAM_UPLOAD_ENDPOINT, {
           method: 'POST',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify(payload)
-        }).then(function (r) {
-          if (r.res.status === 401) { closeModal(); return; }
-          if (!r.res.ok || r.data.error) {
-            saving = false;
-            errorEl.className = 'mqa-error';
-            errorEl.textContent = describeError(r.data, r.res.status);
-            saveBtn.disabled = false;
-            saveBtn.textContent = 'Add question';
-            return;
-          }
-          // The row is saved at this point -- always review_status "pending", regardless of
-          // whatever status the surrounding page's list is currently scoped to (the main review
-          // queue's own status filter, or the Needs-fix queue, which only ever shows needs_fix
-          // rows). A plain refresh under an unrelated scope silently filters the new row right
-          // back out, which reads exactly like Save did nothing. showSavedToast's persistent
-          // toast is the one place guaranteed to show regardless of that, so a save is never
-          // silent -- it does not auto-hide, see its own comment for why.
-          var created = r.data.created;
-          saveBtn.textContent = 'Added';
-          errorEl.className = 'mqa-error mqa-success';
-          errorEl.textContent = 'Added as question ' + created.mock_position + '. Opening it...';
-          // Never render the card straight from this POST response -- re-fetch it by id so the
-          // card the viewer sees always comes from a confirmed server read. addEndpoint already
-          // returns the full row (return=representation), so this is deliberately redundant on
-          // the happy path; it is what actually catches the add endpoint ever becoming partial
-          // in the future, which a direct render from `created` alone could not.
-          fetchJson(API_BASE + GET_ENDPOINT + '?id=' + encodeURIComponent(created.id), { headers: authHeaders() })
-            .then(function (g) {
-              var row = (g.res.ok && g.data.row) ? g.data.row : created;
-              closeModal();
-              showSavedToast(row);
-              onSaved(row);
-            });
-        }).catch(function () {
-          saving = false;
-          errorEl.textContent = 'Could not reach server.';
-          saveBtn.disabled = false;
-          saveBtn.textContent = 'Add question';
+          body: JSON.stringify({ filename: file.name || 'image.png', data: b64, media_type: file.type || 'image/png' })
         });
-      };
+      }).then(function (r) {
+        if (!r.res.ok || r.data.error) return { ok: false, error: describeError(r.data, r.res.status) };
+        return { ok: true, url: r.data.url };
+      }).catch(function () {
+        return { ok: false, error: 'Upload failed -- check connection.' };
+      });
+    },
+
+    // localStorage can be full or disabled (private browsing, quota) -- every call here is
+    // try/catch so a draft-persistence failure never breaks the page it's a convenience for.
+    storage: {
+      get: function (key) {
+        try {
+          var raw = localStorage.getItem(key);
+          return raw ? JSON.parse(raw) : null;
+        } catch (e) { return null; }
+      },
+      set: function (key, value) {
+        try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+      },
+      remove: function (key) {
+        try { localStorage.removeItem(key); } catch (e) {}
+      }
     }
   };
 

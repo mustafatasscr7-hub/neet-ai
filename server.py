@@ -15060,6 +15060,9 @@ class MockQuestionAddRequest(BaseModel):
     option_d: str
     correct_answer: str
     diagram_url: Optional[str] = None
+    # Chapter picker on each page's own unsaved-card template -- a normal, already-migrated pyq
+    # column, same as every other create path in this file; no gating needed.
+    chapter: Optional[str] = None
     # Contractor tool's "Who is uploading?" picker (currentUploaderName) -- same free-text
     # attribution label admin_pyq_bulk_create already accepts from either role. Validated the same
     # way below; admin-pyq-preview.html never sends one, so admin-added rows keep uploader_name
@@ -15140,6 +15143,7 @@ async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str,
         "is_active": True,
         "review_status": "pending",
         "uploaded_by": uploaded_by,
+        "chapter": body.chapter.strip() if body.chapter and body.chapter.strip() else None,
     }
     if uploader_name:
         item["uploader_name"] = uploader_name
