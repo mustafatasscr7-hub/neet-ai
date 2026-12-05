@@ -103,6 +103,19 @@ async def main():
             check("has_diagram is set when diagram_url is given",
                   r["created"].get("has_diagram") is True and bool(r["created"].get("diagram_url")), r["created"])
 
+        # ---- chapter passthrough against the real schema (unsaved-card Chapter field) ----
+        # Deleted right away (not left for the final cleanup pass), same reasoning as the
+        # concurrent-add race probe below -- the later position-count checks in this test assume
+        # an exact row count under this mock_name, and this row must not throw that off.
+        r = await server.admin_mock_question_add(add_request(server, mock_position=8, chapter="Human Reproduction"), _=None)
+        check("add with a chapter succeeds against the real schema", "created" in r, r)
+        if "created" in r:
+            check("chapter is stored as given", r["created"].get("chapter") == "Human Reproduction", r["created"])
+            await server.async_client.delete(
+                f"{server.SUPABASE_URL}/rest/v1/pyq", headers=server.ADMIN_HEADERS,
+                params={"id": f"eq.{r['created']['id']}"},
+            )
+
         # ---- contractor add at a free position ----
         r = await server.contractor_mock_question_add(add_request(server, mock_position=3), _=None)
         check("contractor add succeeds against the real schema", "created" in r, r)

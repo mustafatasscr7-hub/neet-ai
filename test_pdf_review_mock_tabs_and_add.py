@@ -310,63 +310,64 @@ def test_pdf_review_tabs_and_sequential_adds(server, sync_playwright):
                 has_both = page.evaluate(has_both_buttons_js, block_id)
                 check(f"card {block_id} has both Add above/below buttons", has_both)
 
-            # ---- first add: below position 2 (Physics), with a real uploaded image ----
-            page.evaluate("document.getElementById('block-s2').querySelector('button[onclick*=\"openMockAddBelowForBlock\"]').click()")
-            page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
-            page.wait_for_function("document.getElementById('mqaPositionHint').textContent !== 'Checking positions...'", timeout=10000)
-            check("default candidate position for Add below #2 is 3", page.evaluate("document.getElementById('mqaPosition').value") == "3")
-            page.fill("#mqaQuestion", "Sequential add A -- full text check")
-            page.fill("#mqaOptionA", "A opt A"); page.fill("#mqaOptionB", "A opt B")
-            page.fill("#mqaOptionC", "A opt C"); page.fill("#mqaOptionD", "A opt D")
-            page.select_option("#mqaAnswer", "B")
-            page.set_input_files("#mqaImageFile", {"name": "test.png", "mimeType": "image/png", "buffer": TINY_PNG})
-            page.wait_for_function("document.getElementById('mqaImageStatus').textContent === ''", timeout=15000)
-            page.click("#mqaSave")
-            page.wait_for_selector("#mqaOverlay", state="hidden", timeout=10000)
-            page.wait_for_function("document.querySelectorAll('.q-block').length === 3", timeout=15000)
+            # Deferred-save flow: the picker only ever inserts an unsaved, client-only block (no
+            # DB row, no toast) -- Save lives on the card itself (saveAddedMockBlock), and the
+            # block's client-side id is never reassigned across that save, so one id covers both
+            # phases (unlike admin-pyq-preview.html's server-id swap).
+            def insert_block(trigger_js):
+                page.evaluate(trigger_js)
+                page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
+                page.wait_for_function("document.getElementById('mqaPositionHint').textContent !== 'Checking positions...'", timeout=10000)
+                candidate = page.evaluate("document.getElementById('mqaPosition').value")
+                page.click("#mqaInsert")
+                page.wait_for_selector("#mqaOverlay", state="hidden", timeout=5000)
+                page.wait_for_selector(".q-just-added-flash", timeout=10000)
+                block_id = page.evaluate("document.querySelector('.q-just-added-flash').id").removeprefix("block-")
+                return block_id, candidate
 
-            a_card = page.evaluate("document.querySelector('.q-just-added-flash').id")
-            check("new card id uses the saved-row prefix", a_card.startswith("block-db"), a_card)
-            a_id = a_card[len("block-"):]
+            def fill_block(block_id, question, a, b, c, d, answer):
+                page.fill(f"#q-text-{block_id}", question)
+                page.fill(f"#opt-a-{block_id}", a)
+                page.fill(f"#opt-b-{block_id}", b)
+                page.fill(f"#opt-c-{block_id}", c)
+                page.fill(f"#opt-d-{block_id}", d)
+                page.fill(f"#ans-{block_id}", answer)
+
+            # ---- first add: below position 2 (Physics), with a real uploaded image ----
+            a_id, candidate_a = insert_block("document.getElementById('block-s2').querySelector('button[onclick*=\"openMockAddBelowForBlock\"]').click()")
+            check("default candidate position for Add below #2 is 3", candidate_a == "3")
+            check("A is marked Unsaved right after insert, no DB row yet",
+                  page.evaluate(f"!!document.getElementById('block-{a_id}').querySelector('.mqa-unsaved-badge')"))
+            fill_block(a_id, "Sequential add A -- full text check", "A opt A", "A opt B", "A opt C", "A opt D", "b")
+            page.check(f"#hasdiagram-{a_id}")
+            page.set_input_files(f"#diagram-file-{a_id}", {"name": "test.png", "mimeType": "image/png", "buffer": TINY_PNG})
+            page.wait_for_function(f"!!document.querySelector('#diagram-preview-{a_id} img')", timeout=15000)
+            page.click(f"#save-btn-{a_id}")
+            page.wait_for_function(f"!document.getElementById('block-{a_id}').querySelector('.mqa-unsaved-badge')", timeout=25000)
+
             check("A shows the Saved badge", page.evaluate(f"document.getElementById('saved-badge-{a_id}').style.display") == "inline-flex")
             check("A's diagram checkbox is checked (image persisted)", page.evaluate(f"document.getElementById('hasdiagram-{a_id}').checked") is True)
             check("A shows an uploaded diagram preview image", page.evaluate(f"!!document.querySelector('#diagram-preview-{a_id} img')"))
-            toast_a = page.evaluate("(() => { const t = document.getElementById('mqaToast'); return t ? t.textContent : ''; })()")
-            check("saved toast names A's position, subject and question text", "3" in toast_a and "Physics" in toast_a and "Sequential add A" in toast_a, toast_a)
             page.wait_for_function(
                 "[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent.includes('3/45')",
                 timeout=10000,
             )
             check("tab counts updated live after add A, no reload", True)
 
-            # ---- second, immediate add: below the just-added card ----
-            page.evaluate(f"document.getElementById('block-{a_id}').querySelector('button[onclick*=\"openMockAddBelowForBlock\"]').click()")
-            page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
-            page.wait_for_function("document.getElementById('mqaPositionHint').textContent !== 'Checking positions...'", timeout=10000)
-            check("default candidate position for Add below A is 4", page.evaluate("document.getElementById('mqaPosition').value") == "4")
-            page.fill("#mqaQuestion", "Sequential add B -- full text check")
-            page.fill("#mqaOptionA", "B opt A"); page.fill("#mqaOptionB", "B opt B")
-            page.fill("#mqaOptionC", "B opt C"); page.fill("#mqaOptionD", "B opt D")
-            page.select_option("#mqaAnswer", "A")
-            page.click("#mqaSave")
-            page.wait_for_selector("#mqaOverlay", state="hidden", timeout=10000)
-            page.wait_for_function("document.querySelectorAll('.q-block').length === 4", timeout=15000)
-            # A's own flash (2s animation) can still be on screen when B's lands right after it --
-            # querySelector would just return A's again, so this excludes whichever one is a_card.
-            b_card = page.evaluate(
-                "(aCard) => [...document.querySelectorAll('.q-just-added-flash')].map(e => e.id).find(id => id !== aCard)",
-                a_card,
-            )
-            check("B's card is a different, newly-flashed card from A's", bool(b_card) and b_card != a_card, b_card)
-            b_id = b_card[len("block-"):]
+            # ---- second, immediate add: below the just-added (and now saved) card ----
+            b_id, candidate_b = insert_block(f"document.getElementById('block-{a_id}').querySelector('button[onclick*=\"openMockAddBelowForBlock\"]').click()")
+            check("default candidate position for Add below A is 4", candidate_b == "4")
+            fill_block(b_id, "Sequential add B -- full text check", "B opt A", "B opt B", "B opt C", "B opt D", "a")
+            page.click(f"#save-btn-{b_id}")
+            page.wait_for_function(f"!document.getElementById('block-{b_id}').querySelector('.mqa-unsaved-badge')", timeout=25000)
 
-            a_after = page.evaluate(f"[...document.querySelectorAll('#{a_card} textarea')].map(t => t.value)")
+            a_after = page.evaluate(f"[...document.querySelectorAll('#block-{a_id} textarea')].map(t => t.value)")
             check("A's question/options are still present, unchanged, after B is added",
                   a_after and a_after[0] == "Sequential add A -- full text check" and a_after[1:5] == ["A opt A", "A opt B", "A opt C", "A opt D"], a_after)
             check("A's answer is still correct after B is added", page.evaluate(f"document.getElementById('ans-{a_id}').value") == "b")
             check("A's image is still present after B is added", page.evaluate(f"!!document.querySelector('#diagram-preview-{a_id} img')"))
-            b_after = page.evaluate(f"[...document.querySelectorAll('#{b_card} textarea')].map(t => t.value)")
-            check("B's own question/options are present right after its own add",
+            b_after = page.evaluate(f"[...document.querySelectorAll('#block-{b_id} textarea')].map(t => t.value)")
+            check("B's own question/options are present right after its own save",
                   b_after and b_after[0] == "Sequential add B -- full text check" and b_after[1:5] == ["B opt A", "B opt B", "B opt C", "B opt D"], b_after)
             check("no other card was blanked or removed (still 4 cards)", page.evaluate("document.querySelectorAll('.q-block').length") == 4)
 
@@ -380,16 +381,11 @@ def test_pdf_review_tabs_and_sequential_adds(server, sync_playwright):
             check("tab counts reflect both adds live, no reload", "4/45" in approved_text)
             check("approved count unchanged by plain adds (still 1 approved)", "1 approved" in approved_text, approved_text)
 
-            # ---- a quick double click on Save must not create a duplicate row ----
-            page.evaluate(f"document.getElementById('block-{b_id}').querySelector('button[onclick*=\"openMockAddBelowForBlock\"]').click()")
-            page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
-            page.wait_for_function("document.getElementById('mqaPositionHint').textContent !== 'Checking positions...'", timeout=10000)
-            page.fill("#mqaQuestion", "Double click add -- should create exactly one row")
-            page.fill("#mqaOptionA", "C opt A"); page.fill("#mqaOptionB", "C opt B")
-            page.fill("#mqaOptionC", "C opt C"); page.fill("#mqaOptionD", "C opt D")
-            page.select_option("#mqaAnswer", "A")
-            page.evaluate("document.getElementById('mqaSave').click(); document.getElementById('mqaSave').click();")
-            page.wait_for_selector("#mqaOverlay", state="hidden", timeout=10000)
+            # ---- a quick double click on the card's own Save button must not create a duplicate row ----
+            c_id, _ = insert_block(f"document.getElementById('block-{b_id}').querySelector('button[onclick*=\"openMockAddBelowForBlock\"]').click()")
+            fill_block(c_id, "Double click add -- should create exactly one row", "C opt A", "C opt B", "C opt C", "C opt D", "a")
+            page.evaluate(f"document.getElementById('save-btn-{c_id}').click(); document.getElementById('save-btn-{c_id}').click();")
+            page.wait_for_function(f"!document.getElementById('block-{c_id}').querySelector('.mqa-unsaved-badge')", timeout=25000)
             page.wait_for_function("document.querySelectorAll('.q-block').length === 5", timeout=15000)
             check("double click created exactly one new card, not two", page.evaluate("document.querySelectorAll('.q-block').length") == 5)
             check("no duplicate card ids in the DOM after the double click",

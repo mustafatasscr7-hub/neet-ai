@@ -187,6 +187,13 @@ async def main():
     check("row attributed to admin", created.get("uploaded_by") == "admin", created)
     check("admin add never sets uploader_name on its own", created.get("uploader_name") is None, created)
 
+    # ---- chapter passthrough (unsaved-card Chapter field, added for the deferred-save flow) ----
+    r = await server.admin_mock_question_add(add_request(mock_position=12, chapter="Human Reproduction"), _=None)
+    check("add with a chapter succeeds", "created" in r, r)
+    check("chapter is stored as given", r["created"].get("chapter") == "Human Reproduction", r)
+    r = await server.admin_mock_question_add(add_request(mock_position=13), _=None)
+    check("chapter is optional -- omitting it stores null, not an error", "created" in r and r["created"].get("chapter") is None, r)
+
     # ---- free position: contractor ----
     r = await server.contractor_mock_question_add(add_request(mock_position=11), _=None)
     check("contractor add at a free position succeeds", "created" in r, r)

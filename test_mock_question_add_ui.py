@@ -1,10 +1,12 @@
-"""Browser regression test for "Add question above/below" on admin-pyq-preview.html, covering the
-bug this was written for: saving used to replace the whole review queue with the single newly-
-added question (admin-pyq-preview.html's old openAddedMockQuestion), which looked exactly like
-every neighbouring card had vanished. insertAddedMockQuestion (admin-pyq-preview.html) now splices
-the new row into the existing list instead -- this drives the real page with Playwright, against
-the real app and real Supabase, and checks neighbouring cards survive a save, the new card lands
-in position order, and a fast double-click on Save never creates two rows.
+"""Browser regression test for "Add question above/below" on admin-pyq-preview.html, covering two
+things: the bug this was originally written for (saving used to replace the whole review queue
+with the single newly-added question, which looked exactly like every neighbouring card had
+vanished -- insertAddedMockQuestion fixed that by splicing the new row in), and the deferred-save
+rework (mock-question-add.js's picker dialog only ever inserts an unsaved, client-only card now --
+no network call, no DB row -- and that card's own Save button is what actually creates the row).
+This drives the real page with Playwright, against the real app and real Supabase, and checks:
+neighbouring cards survive an insert+save, the new card lands in position order, and a fast
+double-click on the unsaved card's own Save button never creates two rows.
 
 Run with: .venv/Scripts/python.exe test_mock_question_add_ui.py
 Needs the real SUPABASE_URL/SUPABASE_SERVICE_KEY/ADMIN_PASSWORD in the environment (.env) and the
@@ -97,18 +99,12 @@ def main():
 
     server._embed_pyq_row_background = _noop_embed
 
-    # Same-origin static routes so the browser never has to deal with the real CORS allowlist
-    # (locked to the production site's own origin) -- only the API_BASE constant is patched, the
-    # file on disk is read fresh on every request, never modified.
     import uvicorn
     from fastapi.responses import HTMLResponse, Response
 
-    port = 8000 + (os.getpid() % 1000) + 17000  # a high, pid-derived port to dodge collisions
+    port = 8000 + (os.getpid() % 1000) + 17000
     base = f"http://127.0.0.1:{port}"
 
-    # Served at the real root paths, not some /_test/ prefix -- admin-pyq-preview.html loads
-    # mock-question-add.js via a page-relative "./mock-question-add.js" <script src>, so a prefix
-    # here would 404 that request silently and the Add-question modal would just never open.
     @server.app.get("/admin-pyq-preview.html")
     def _serve_admin_page():
         with open(os.path.join(HERE, "admin-pyq-preview.html"), "r", encoding="utf-8") as f:
@@ -123,10 +119,6 @@ def main():
         with open(os.path.join(HERE, "mock-question-add.js"), "r", encoding="utf-8") as f:
             return Response(f.read(), media_type="application/javascript")
 
-    # The real lifespan() creates server.async_client (and friends) bound to whatever event loop
-    # is running when uvicorn's startup event fires -- that has to be THIS thread's own loop, and
-    # every one of this test's own DB calls (seed/fetch/cleanup) has to run on that same loop too,
-    # or httpx raises "bound to a different event loop". run_on_server_loop below is how.
     config = uvicorn.Config(server.app, host="127.0.0.1", port=port, log_level="warning")
     uv_server = uvicorn.Server(config)
     uv_loop_holder = {}
@@ -163,9 +155,6 @@ def main():
                 page.add_init_script(f"sessionStorage.setItem('admin_key', {server.ADMIN_PASSWORD!r});")
                 page.goto(f"{base}/admin-pyq-preview.html")
                 page.wait_for_selector("#dashboard", state="visible", timeout=15000)
-                # enterDashboard() fires its own unscoped loadResults() on login -- scoping to our
-                # mock and calling loadResults() again races it (whichever response lands last
-                # wins), so wait for that first call to settle before issuing ours.
                 page.wait_for_function("document.getElementById('resultCount').textContent !== ''", timeout=15000)
 
                 page.evaluate(
@@ -186,9 +175,19 @@ def main():
                         "[...document.querySelectorAll('.question-card .q-admin-id')].map(e => e.textContent)"
                     )
 
+                def fill_and_save_unsaved_card(local_id, question, a, b, c, d, answer):
+                    sel = f'#q-card-{local_id}'
+                    page.fill(f'{sel} [data-field="question"]', question)
+                    page.fill(f'{sel} [data-field="option_a"]', a)
+                    page.fill(f'{sel} [data-field="option_b"]', b)
+                    page.fill(f'{sel} [data-field="option_c"]', c)
+                    page.fill(f'{sel} [data-field="option_d"]', d)
+                    page.select_option(f'{sel} [data-field="correct_answer"]', answer)
+
                 before_ids = card_admin_ids()
                 check("5 cards visible before the add", len(before_ids) == 5, before_ids)
 
+                # ---- insert below position 3 (candidate 4, free) -- no row yet ----
                 page.evaluate(
                     """() => {
                         const btn = [...document.querySelectorAll('.mqa-add-btn')]
@@ -198,36 +197,42 @@ def main():
                 )
                 page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
                 page.wait_for_function("document.getElementById('mqaPosition').value === '4'", timeout=5000)
-                page.fill("#mqaQuestion", "ZZ throwaway UI test question -- newly added")
-                page.fill("#mqaOptionA", "New A")
-                page.fill("#mqaOptionB", "New B")
-                page.fill("#mqaOptionC", "New C")
-                page.fill("#mqaOptionD", "New D")
-                page.select_option("#mqaAnswer", "B")
-                page.click("#mqaSave")
-                page.wait_for_selector("#mqaOverlay", state="hidden", timeout=10000)
-                # insertAddedMockQuestion awaits getChaptersForSubject before it re-renders (same
-                # cold-cache round trip any first Edit click on that subject pays elsewhere on this
-                # page) -- poll for the real end state instead of a fixed sleep. A generous timeout
-                # because the real (free-tier) Supabase project occasionally has multi-second
-                # latency spikes, same as documented for other admin pages in this repo.
-                page.wait_for_function("document.querySelectorAll('.question-card').length === 6", timeout=25000)
+                rows_before_insert = run_on_server_loop(fetch_rows(server, MOCK_NAME))
+                page.click("#mqaInsert")
+                page.wait_for_selector("#mqaOverlay", state="hidden", timeout=5000)
+                page.wait_for_function("document.querySelectorAll('.question-card').length === 6", timeout=10000)
+                rows_after_insert = run_on_server_loop(fetch_rows(server, MOCK_NAME))
+                check("inserting the picker's choice creates no DB row",
+                      len(rows_after_insert) == len(rows_before_insert), (rows_before_insert, rows_after_insert))
+
+                new_id = page.evaluate(
+                    "(() => { const f = document.querySelector('.q-just-added-flash'); return f ? f.id.replace('q-card-', '') : null; })()"
+                )
+                check("the newly-inserted unsaved card is highlighted and addressable", bool(new_id), new_id)
 
                 after_ids = card_admin_ids()
-                check("6 cards visible after the add (no neighbour vanished)", len(after_ids) == 6, after_ids)
-                check("every pre-existing card is still present",
+                check("every pre-existing card is still present after the insert",
                       all(i in after_ids for i in before_ids), (before_ids, after_ids))
 
-                flashed = page.evaluate("!!document.querySelector('.q-just-added-flash')")
-                check("the newly-added card is highlighted", flashed)
+                fill_and_save_unsaved_card(new_id, "ZZ throwaway UI test question -- newly added", "New A", "New B", "New C", "New D", "B")
+                page.click(f"#mqa-unsaved-save-{new_id}")
+                # saveUnsavedCard awaits getChaptersForSubject-free (chapter already cached from
+                # insert) but still round-trips the real (free-tier) Supabase project, which
+                # occasionally has multi-second latency spikes, same as documented elsewhere here.
+                page.wait_for_function("document.querySelectorAll('.question-card').length === 6", timeout=25000)
+                page.wait_for_function(f"!document.getElementById('q-card-{new_id}')", timeout=25000)
 
-                new_id_el = page.evaluate(
-                    "(() => { const f = document.querySelector('.q-just-added-flash'); return f ? f.querySelector('.q-admin-id').textContent : null; })()"
-                )
-                if new_id_el:
-                    created_ids.append(new_id_el)
+                after_save_ids = card_admin_ids()
+                check("6 cards with real ids visible after save (no neighbour vanished)", len(after_save_ids) == 6, after_save_ids)
+                check("every pre-existing card is still present after save",
+                      all(i in after_save_ids for i in before_ids), (before_ids, after_save_ids))
 
-                # ---- double-click guard: add below position 6 (candidate 7, free), click Save twice fast ----
+                new_real_id = [i for i in after_save_ids if i not in before_ids]
+                check("exactly one new real row appeared after save", len(new_real_id) == 1, after_save_ids)
+                if new_real_id:
+                    created_ids.append(new_real_id[0])
+
+                # ---- double-click guard: add below position 6 (candidate 7, free) ----
                 page.evaluate(
                     """() => {
                         const btn = [...document.querySelectorAll('.mqa-add-btn')]
@@ -237,15 +242,17 @@ def main():
                 )
                 page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
                 page.wait_for_function("document.getElementById('mqaPosition').value === '7'", timeout=5000)
-                page.fill("#mqaQuestion", "ZZ throwaway UI test question -- dup click check")
-                page.fill("#mqaOptionA", "Dbl A")
-                page.fill("#mqaOptionB", "Dbl B")
-                page.fill("#mqaOptionC", "Dbl C")
-                page.fill("#mqaOptionD", "Dbl D")
-                page.select_option("#mqaAnswer", "A")
-                page.evaluate("document.getElementById('mqaSave').click(); document.getElementById('mqaSave').click();")
-                page.wait_for_selector("#mqaOverlay", state="hidden", timeout=10000)
-                page.wait_for_function("document.querySelectorAll('.question-card').length === 7", timeout=25000)
+                page.click("#mqaInsert")
+                page.wait_for_selector("#mqaOverlay", state="hidden", timeout=5000)
+                page.wait_for_function("document.querySelectorAll('.question-card').length === 7", timeout=10000)
+
+                dbl_id = page.evaluate(
+                    "(() => { const f = document.querySelector('.q-just-added-flash'); return f ? f.id.replace('q-card-', '') : null; })()"
+                )
+                fill_and_save_unsaved_card(dbl_id, "ZZ throwaway UI test question -- dup click check", "Dbl A", "Dbl B", "Dbl C", "Dbl D", "A")
+                page.evaluate(f"document.getElementById('mqa-unsaved-save-{dbl_id}').click(); document.getElementById('mqa-unsaved-save-{dbl_id}').click();")
+                page.wait_for_function(f"!document.getElementById('q-card-{dbl_id}')", timeout=25000)
+                page.wait_for_function("document.querySelectorAll('.question-card').length === 7", timeout=10000)
 
                 final_ids = card_admin_ids()
                 check("7 cards visible after the second add (one row, not two)", len(final_ids) == 7, final_ids)

@@ -200,43 +200,58 @@ def test_admin_tabs_and_sequential_adds(server, sync_playwright):
                   not page.evaluate("document.querySelectorAll('.mock-subject-tab')[0].classList.contains('active')"))
 
             # ---- two consecutive adds: full content survives, in order, counts update live ----
-            page.evaluate(
-                "() => { const btn = [...document.querySelectorAll('.mqa-add-btn')].find(b => b.textContent.includes('below') && b.dataset.position === '2'); btn.click(); }"
-            )
-            page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
-            page.wait_for_function("document.getElementById('mqaPositionHint').textContent !== 'Checking positions...'", timeout=10000)
-            page.fill("#mqaQuestion", "Sequential add A -- full text check")
-            page.fill("#mqaOptionA", "A opt A"); page.fill("#mqaOptionB", "A opt B")
-            page.fill("#mqaOptionC", "A opt C"); page.fill("#mqaOptionD", "A opt D")
-            page.select_option("#mqaAnswer", "B")
-            page.click("#mqaSave")
-            page.wait_for_selector("#mqaOverlay", state="hidden", timeout=10000)
+            # Deferred-save flow: the picker only ever inserts an unsaved, client-only card
+            # (no DB row, no toast) -- Save lives on the card itself, and a successful save opens
+            # it for editing (startEdit), same as the old immediate-save flow already did.
+            def insert_fill_save(question, a, b, c, d, answer, neighbor_position=None, scope_card_id=None):
+                known_ids = page.evaluate("[...document.querySelectorAll('.q-admin-id')].map(e => e.textContent)")
+                if scope_card_id:
+                    page.evaluate(
+                        "(cardId) => { const btn = [...document.querySelectorAll(`#q-card-${cardId} .mqa-add-btn`)].find(b => b.textContent.includes('below')); btn.click(); }",
+                        scope_card_id,
+                    )
+                else:
+                    page.evaluate(
+                        "(pos) => { const btn = [...document.querySelectorAll('.mqa-add-btn')].find(b => b.textContent.includes('below') && b.dataset.position === pos); btn.click(); }",
+                        neighbor_position,
+                    )
+                page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
+                page.wait_for_function("document.getElementById('mqaPositionHint').textContent !== 'Checking positions...'", timeout=10000)
+                page.click("#mqaInsert")
+                page.wait_for_selector("#mqaOverlay", state="hidden", timeout=5000)
+                page.wait_for_selector(".q-just-added-flash", timeout=10000)
+                local_id = page.evaluate("(() => { const f = document.querySelector('.q-just-added-flash'); return f ? f.id.replace('q-card-', '') : null; })()")
+                sel = f"#q-card-{local_id}"
+                page.fill(f'{sel} [data-field="question"]', question)
+                page.fill(f'{sel} [data-field="option_a"]', a)
+                page.fill(f'{sel} [data-field="option_b"]', b)
+                page.fill(f'{sel} [data-field="option_c"]', c)
+                page.fill(f'{sel} [data-field="option_d"]', d)
+                page.select_option(f'{sel} [data-field="correct_answer"]', answer)
+                page.click(f"#mqa-unsaved-save-{local_id}")
+                page.wait_for_function(f"!document.getElementById('q-card-{local_id}')", timeout=25000)
+                page.wait_for_function(
+                    "(known) => [...document.querySelectorAll('.q-admin-id')].some(e => !known.includes(e.textContent))",
+                    arg=known_ids, timeout=25000,
+                )
+                now_ids = page.evaluate("[...document.querySelectorAll('.q-admin-id')].map(e => e.textContent)")
+                return [i for i in now_ids if i not in known_ids][0]
+
+            a_id = insert_fill_save("Sequential add A -- full text check", "A opt A", "A opt B", "A opt C", "A opt D", "B", neighbor_position="2")
             page.wait_for_function("document.querySelectorAll('.question-card').length === 3", timeout=25000)
-            a_id = page.evaluate("(() => { const f = document.querySelector('.q-just-added-flash'); return f ? f.querySelector('.q-admin-id').textContent : null; })()")
             created_ids.append(a_id)
             check("A has its own Add question below button while in edit mode (Change 2)",
                   page.evaluate(f"!!document.getElementById('q-card-{a_id}').querySelector('.mqa-add-btn')"))
-            toast_a = page.evaluate("(() => { const t = document.getElementById('mqaToast'); return t ? t.textContent : ''; })()")
-            check("saved toast names A's position, subject and question text", "3" in toast_a and "Physics" in toast_a and "Sequential add A" in toast_a, toast_a)
+            check("A opens in edit mode right after its own save (q-save-btn present)",
+                  page.evaluate(f"!!document.getElementById('q-card-{a_id}').querySelector('.q-save-btn')"))
             page.wait_for_function(
                 "[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent.includes('3/45')",
                 timeout=10000,
             )
             check("tab counts updated live after adding A, no reload", True)
 
-            page.evaluate(
-                f"() => {{ const btn = [...document.querySelectorAll('#q-card-{a_id} .mqa-add-btn')].find(b => b.textContent.includes('below')); btn.click(); }}"
-            )
-            page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
-            page.wait_for_function("document.getElementById('mqaPositionHint').textContent !== 'Checking positions...'", timeout=10000)
-            page.fill("#mqaQuestion", "Sequential add B -- full text check")
-            page.fill("#mqaOptionA", "B opt A"); page.fill("#mqaOptionB", "B opt B")
-            page.fill("#mqaOptionC", "B opt C"); page.fill("#mqaOptionD", "B opt D")
-            page.select_option("#mqaAnswer", "A")
-            page.click("#mqaSave")
-            page.wait_for_selector("#mqaOverlay", state="hidden", timeout=10000)
+            b_id = insert_fill_save("Sequential add B -- full text check", "B opt A", "B opt B", "B opt C", "B opt D", "A", scope_card_id=a_id)
             page.wait_for_function("document.querySelectorAll('.question-card').length === 4", timeout=25000)
-            b_id = page.evaluate("(() => { const f = document.querySelector('.q-just-added-flash'); return f ? f.querySelector('.q-admin-id').textContent : null; })()")
             created_ids.append(b_id)
 
             a_after = page.evaluate(f"[...document.querySelectorAll('#q-card-{a_id} textarea')].map(t => t.value)")
