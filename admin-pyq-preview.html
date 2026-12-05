@@ -765,6 +765,13 @@
     let reportedRowsMap = {}; // pyq_id -> full row, for editing a reported question in place
     let editingIds = new Set();
     let editDrafts = {}; // id -> pending diagram_url / option_a-d_diagram_url while a card is being edited
+    // Unsaved "Add question above/below" cards -- client-only pseudo-rows, never real DB rows
+    // until saveUnsavedCard succeeds. mockUnsavedCards is the durable source of truth (persisted
+    // per mock to localStorage); the SAME object references get spliced into currentRows so an
+    // edit to one is automatically visible via the other, with no separate sync step needed.
+    let mockUnsavedCards = [];
+    let unsavedCardSeq = 1;
+    const MQA_UNSAVED_PREFIX = 'mqa-unsaved-admin-review-';
     let chapterCacheBySubject = {}; // subject -> [chapter names], for the edit form's chapter datalist
     let noteOpenIds = new Set(); // cards with the "Needs fix" note box open
     let noteDrafts = {}; // id -> unsent note text, kept across re-renders
@@ -893,6 +900,7 @@
       document.getElementById('gateOverlay').style.display = 'none';
       document.getElementById('dashboard').style.display = 'block';
       const urlId = new URLSearchParams(window.location.search).get('id');
+      loadAllUnsavedDraftsFromStorage();
       loadReviewSummary();
       loadAutoApproveStats();
       // Both feed the status pill row / Contractor payout panel/header even while collapsed,
@@ -941,60 +949,167 @@
       return openSingleQuestionById(id, 'Opened directly from a report link.', '1 question (opened via direct link)');
     }
 
-    // Mirrors the per-row fields loadResults() filters on, server-side, so a freshly-added row can
-    // be checked against the CURRENT filter bar without a round trip. Used only to decide whether
-    // insertAddedMockQuestion needs to pin the row in with a "shown because it was just added"
-    // note -- it only has to be right about rows that would otherwise vanish, not a byte-for-byte
-    // match of every server-side rule (reviewMode's own "reviewed=false" scope is deliberately
-    // left out: a brand new row is always "pending", which already reads as not-yet-reviewed).
-    function rowMatchesActiveFilters(q) {
-      if (contractorMode) return q.uploader_name === CONTRACTOR_UPLOADER_NAME && q.review_status === 'pending';
-      const mockName = document.getElementById('filterMock').value;
-      if (mockName && q.mock_name !== mockName) return false;
-      const subject = document.getElementById('filterSubject').value;
-      if (subject && q.subject !== subject) return false;
-      const chapter = document.getElementById('filterChapter').value;
-      if (chapter && q.chapter !== chapter) return false;
-      const reviewStatus = document.getElementById('filterReviewStatus').value;
-      if (reviewStatus && q.review_status !== reviewStatus) return false;
-      const uploaderName = document.getElementById('filterUploadedBy').value;
-      if (uploaderName && q.uploader_name !== uploaderName) return false;
-      if (document.getElementById('filterDiagram').checked && !q.diagram_url) return false;
-      return true;
+    // ---------------- Unsaved "Add question above/below" cards ----------------
+    // These are client-only pseudo-rows (never a real DB row) that sit inside currentRows so they
+    // render through the normal list, survive filter/tab changes and loadResults() refreshes, and
+    // are kept in a per-mock localStorage draft so a reload restores them. mockUnsavedCards is the
+    // durable list; spliceUnsavedCardIntoCurrentRows pushes the SAME object reference into
+    // currentRows (never a clone), so a field edit on the rendered card is automatically reflected
+    // in both places with no separate sync-before-render step needed.
+
+    function mqaDraftKey(mockName) { return MQA_UNSAVED_PREFIX + encodeURIComponent(mockName); }
+
+    function serializeUnsavedCard(c) {
+      return {
+        id: c.id, mock_name: c.mock_name, mock_position: c.mock_position, subject: c.subject,
+        question: c.question, option_a: c.option_a, option_b: c.option_b, option_c: c.option_c, option_d: c.option_d,
+        correct_answer: c.correct_answer, chapter: c.chapter, diagram_url: c.diagram_url
+      };
     }
 
-    // A question just added via "Add question above/below" (mock-question-add.js) always starts
-    // review_status "pending" -- if the queue is scoped to a different status (the Mocks panel's
-    // own status pills, setMockScopeStatus, or any manual status filter), the row wouldn't match
-    // it. Rather than replace the whole list with just this one row (which used to make every
-    // other card look like it had vanished), this splices it into currentRows in position order
-    // and re-renders the real list -- same renderResults() every other change on this page already
-    // uses -- then opens it for review and scrolls it into view. If it wouldn't match the active
-    // filter, _justAdded pins it in anyway (with a note) until the next real loadResults() call.
-    async function insertAddedMockQuestion(created) {
-      if (!created || !created.id) { loadResults(); return; }
-      if (duplicatesMode || reportsMode) { loadResults(); return; }
-      created._justAdded = !rowMatchesActiveFilters(created);
-      // currentRows is only sorted by mock_position when the list is actually scoped to this
-      // mock (loadResults' own sort_by switch) -- the Add button itself doesn't require that
-      // scope, so outside it this just appends rather than guessing a position in a list sorted
-      // some other way (newest-first, etc).
+    function persistUnsavedCardsForMock(mockName) {
+      const cards = mockUnsavedCards.filter(c => c.mock_name === mockName).map(serializeUnsavedCard);
+      if (cards.length) MockQuestionAdd.storage.set(mqaDraftKey(mockName), cards);
+      else MockQuestionAdd.storage.remove(mqaDraftKey(mockName));
+    }
+
+    let unsavedPersistTimers = {};
+    function scheduleUnsavedPersist(mockName) {
+      clearTimeout(unsavedPersistTimers[mockName]);
+      unsavedPersistTimers[mockName] = setTimeout(() => persistUnsavedCardsForMock(mockName), 800);
+    }
+
+    // Scans every localStorage key this page's namespace could have written, across every mock --
+    // a restored card should reappear regardless of which mock is currently selected in the
+    // filter, the same way a freshly-inserted one does. Called once on login.
+    function loadAllUnsavedDraftsFromStorage() {
+      let keys = [];
+      try { keys = Object.keys(localStorage).filter(k => k.startsWith(MQA_UNSAVED_PREFIX)); } catch (e) { return; }
+      const subjects = new Set();
+      keys.forEach(k => {
+        const cards = MockQuestionAdd.storage.get(k) || [];
+        cards.forEach(c => {
+          mockUnsavedCards.push(Object.assign({}, c, { _unsaved: true, _restored: true, source: 'mock' }));
+          if (c.subject) subjects.add(c.subject);
+        });
+      });
+      if (subjects.size) {
+        Promise.all([...subjects].map(getChaptersForSubject)).then(() => renderResults());
+      }
+    }
+
+    function spliceUnsavedCardIntoCurrentRows(card) {
+      card._unsaved = true;
+      card.source = 'mock';
       let idx = currentRows.length;
-      if (document.getElementById('filterMock').value === created.mock_name) {
-        idx = currentRows.findIndex(r => r.mock_position != null && created.mock_position != null && r.mock_position > created.mock_position);
+      if (document.getElementById('filterMock').value === card.mock_name) {
+        idx = currentRows.findIndex(r => r.mock_position != null && card.mock_position != null && r.mock_position > card.mock_position);
         if (idx === -1) idx = currentRows.length;
       }
-      currentRows.splice(idx, 0, created);
-      totalRows += 1;
+      currentRows.splice(idx, 0, card);
+    }
+
+    // Called after every loadResults() rebuilds currentRows from the server -- these never exist
+    // server-side yet, so they're re-spliced back in every time, and totalRows is deliberately
+    // left untouched (unsaved cards never count toward totals/readiness/pay until saved).
+    function mergeUnsavedCardsIntoCurrentRows() {
+      mockUnsavedCards.forEach(spliceUnsavedCardIntoCurrentRows);
+    }
+
+    async function insertUnsavedMockCard(mockName, position, subject) {
+      await getChaptersForSubject(subject);
+      const card = {
+        id: 'u' + (unsavedCardSeq++), mock_name: mockName, mock_position: position, subject,
+        question: '', option_a: '', option_b: '', option_c: '', option_d: '', correct_answer: '',
+        chapter: null, diagram_url: null, _unsaved: true, _restored: false, source: 'mock'
+      };
+      mockUnsavedCards.push(card);
+      spliceUnsavedCardIntoCurrentRows(card);
+      persistUnsavedCardsForMock(mockName);
+      renderResults();
       updateResultCountText();
       renderPagination();
-      await startEdit(created.id);
-      const cardEl = document.getElementById(`q-card-${created.id}`);
+      const cardEl = document.getElementById(`q-card-${card.id}`);
       if (cardEl) {
         cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
         cardEl.classList.add('q-just-added-flash');
         setTimeout(() => cardEl.classList.remove('q-just-added-flash'), 2000);
+        const qText = cardEl.querySelector('[data-field="question"]');
+        if (qText) qText.focus();
       }
+    }
+
+    function removeUnsavedCard(id) {
+      const idx = currentRows.findIndex(r => r.id === id);
+      if (idx !== -1) currentRows.splice(idx, 1);
+      const card = mockUnsavedCards.find(c => c.id === id);
+      mockUnsavedCards = mockUnsavedCards.filter(c => c.id !== id);
+      if (card) persistUnsavedCardsForMock(card.mock_name);
+      renderResults();
+      updateResultCountText();
+    }
+
+    function onUnsavedFieldInput(id, el) {
+      const q = currentRows.find(r => r.id === id);
+      if (!q) return;
+      q[el.dataset.field] = el.value;
+      scheduleUnsavedPersist(q.mock_name);
+    }
+
+    async function uploadUnsavedDiagram(inputEl, id) {
+      const file = inputEl.files[0];
+      if (!file) return;
+      const statusEl = document.getElementById('mqa-unsaved-diag-status-' + id);
+      if (statusEl) statusEl.textContent = 'Uploading...';
+      const result = await MockQuestionAdd.uploadDiagram(file);
+      if (!result.ok) { if (statusEl) statusEl.textContent = 'Upload failed: ' + result.error; return; }
+      const q = currentRows.find(r => r.id === id);
+      if (q) q.diagram_url = result.url;
+      scheduleUnsavedPersist(q ? q.mock_name : null);
+      renderResults();
+    }
+
+    function removeUnsavedDiagram(id) {
+      const q = currentRows.find(r => r.id === id);
+      if (q) { q.diagram_url = null; scheduleUnsavedPersist(q.mock_name); }
+      renderResults();
+    }
+
+    async function saveUnsavedCard(id) {
+      const q = currentRows.find(r => r.id === id);
+      if (!q) return;
+      const btn = document.getElementById('mqa-unsaved-save-' + id);
+      const errEl = document.getElementById('mqa-unsaved-error-' + id);
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
+      if (errEl) errEl.textContent = '';
+
+      const result = await MockQuestionAdd.saveNewRow({
+        mockName: q.mock_name, position: q.mock_position,
+        question: q.question, option_a: q.option_a, option_b: q.option_b, option_c: q.option_c, option_d: q.option_d,
+        correct_answer: q.correct_answer, diagram_url: q.diagram_url, chapter: q.chapter,
+        addEndpoint: '/admin/mock-question-add'
+      });
+      if (result.unauthorized) return logout();
+      if (!result.ok) {
+        btn.disabled = false;
+        btn.textContent = 'Save';
+        if (errEl) errEl.textContent = result.error;
+        return;
+      }
+
+      const idx = currentRows.findIndex(r => r.id === id);
+      if (idx !== -1) currentRows[idx] = result.row;
+      mockUnsavedCards = mockUnsavedCards.filter(c => c.id !== id);
+      persistUnsavedCardsForMock(q.mock_name);
+      // Opens the just-saved row for editing, same as the old immediate-save flow already did --
+      // lets the admin keep refining it (chapter, diagram, etc) right away instead of having to
+      // find and re-open it from the plain list.
+      await startEdit(result.row.id);
+      updateResultCountText();
+      syncMockScope(true);
+      loadMocks();
     }
 
     async function onSubjectChange() {
@@ -1512,6 +1627,7 @@
         if (duplicatesMode || reportsMode || diagramMode) return;
         currentRows = data.rows || [];
         totalRows = data.total || 0;
+        mergeUnsavedCardsIntoCurrentRows();
         renderResults();
         renderPagination();
         updateResultCountText();
@@ -2382,27 +2498,20 @@
     // "Add question above/below" on a mock question's card (mock-question-add.js) -- the button
     // itself carries mock_name/position as data attributes (not inlined into the onclick string)
     // so a mock_name with a quote or apostrophe in it can't break the handler, same reasoning as
-    // publishMock/unpublishMock's own tr.dataset.mockName just below.
-    // onSaved splices the new row into the list in place (insertAddedMockQuestion, see its own
-    // comment above) instead of a plain loadResults() or a single-row swap -- a status-scoped
-    // queue would otherwise filter the new "pending" row straight back out, and a single-row swap
-    // used to make every other card on screen look like it had vanished. Also forces the scoped
-    // counts/gaps refresh (syncMockScope(true), loadMocks()) rather than relying on loadResults()'s
-    // own syncMockScope(false) -- the mock/subject scope itself doesn't change when a question is
-    // added to it, so that cheaper path would otherwise skip the refetch and leave the new
-    // question's status out of every scoped count.
+    // publishMock/unpublishMock's own tr.dataset.mockName just below. onInsert only ever adds an
+    // unsaved, client-only card (insertUnsavedMockCard) -- no server call happens here at all; the
+    // scoped counts/gaps refresh (syncMockScope/loadMocks) only happens once that card is actually
+    // saved (saveUnsavedCard), not on insert.
     function openMockAddAbove(btn) {
       MockQuestionAdd.open({
         mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'above',
-        addEndpoint: '/admin/mock-question-add',
-        onSaved: (created) => { insertAddedMockQuestion(created); syncMockScope(true); loadMocks(); }
+        onInsert: (position, subject) => insertUnsavedMockCard(btn.dataset.mockName, position, subject)
       });
     }
     function openMockAddBelow(btn) {
       MockQuestionAdd.open({
         mockName: btn.dataset.mockName, neighborPosition: parseInt(btn.dataset.position, 10), direction: 'below',
-        addEndpoint: '/admin/mock-question-add',
-        onSaved: (created) => { insertAddedMockQuestion(created); syncMockScope(true); loadMocks(); }
+        onInsert: (position, subject) => insertUnsavedMockCard(btn.dataset.mockName, position, subject)
       });
     }
 
@@ -2847,9 +2956,10 @@
       // The Duplicates filter writes its own "N flagged questions" count (renderContractorDuplicatesList)
       // -- leave it alone here rather than stomping it with the page's normal row count.
       if (contractorMode && contractorDupFilterOn) return;
-      document.getElementById('resultCount').textContent = reviewMode
+      const unsavedSuffix = mockUnsavedCards.length ? ` · ${mockUnsavedCards.length} unsaved` : '';
+      document.getElementById('resultCount').textContent = (reviewMode
         ? `${totalRows} question${totalRows === 1 ? '' : 's'} awaiting review`
-        : `${totalRows} matching row${totalRows === 1 ? '' : 's'}`;
+        : `${totalRows} matching row${totalRows === 1 ? '' : 's'}`) + unsavedSuffix;
     }
 
     // ---------------- Bulk select ----------------
@@ -3282,6 +3392,85 @@
         </div>`;
     }
 
+    // Single diagram slot for an unsaved "Add question above/below" card -- the add endpoint only
+    // ever accepts one diagram_url, so this is deliberately not editDiagramSlotHtml's 5-field
+    // version (which belongs to real rows' full edit form only).
+    function unsavedDiagramSlotHtml(id, url) {
+      if (url) {
+        return `<div class="q-edit-field q-diagram-edit-slot"><img class="q-diagram-img" src="${escapeHtml(url)}">` +
+          `<div><button type="button" class="q-edit-btn" onclick="removeUnsavedDiagram('${id}')">&#10005; Remove photo</button></div></div>`;
+      }
+      return `<div class="q-edit-field q-diagram-edit-slot">` +
+        `<input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" onchange="uploadUnsavedDiagram(this, '${id}')"/>` +
+        `<div class="edit-diagram-status" id="mqa-unsaved-diag-status-${id}"></div></div>`;
+    }
+
+    // Card for a brand-new, unsaved "Add question above/below" row -- same visual shell as
+    // editFormHtml (so the Formula button's .closest('.q-edit-field') lookup and autoResizeTextarea
+    // keep working unmodified) but deliberately trimmed to just the fields the dedicated
+    // /admin/mock-question-add endpoint accepts: question, 4 options, answer, chapter, one
+    // diagram. Subject is shown read-only (never the editable <select> editFormHtml uses) --
+    // it's always server-derived from the position the picker already fixed.
+    function unsavedCardHtml(card) {
+      const id = card.id;
+      const correctLetter = (card.correct_answer || '').toUpperCase().trim();
+      const chapters = chapterCacheBySubject[card.subject] || [];
+      return `
+        <div class="question-card" id="q-card-${escapeHtml(id)}">
+          <div class="q-meta">
+            <span class="mqa-unsaved-badge">Unsaved</span>
+            <span>${escapeHtml(card.subject || '')} &middot; ${escapeHtml(card.mock_name || '')} &middot; position ${card.mock_position}</span>
+          </div>
+          ${card._restored ? '<div class="q-just-added-note">Restored from an unsaved draft saved earlier on this device.</div>' : ''}
+          <div class="q-edit-field">
+            <div class="q-edit-label-row"><label>Question</label><button type="button" class="formula-btn" onclick="openFormulaEditor(this)">∑ Formula</button></div>
+            <textarea data-field="question" rows="3" oninput="autoResizeTextarea(this); onUnsavedFieldInput('${id}', this)">${escapeHtml(card.question)}</textarea>
+          </div>
+          <div class="q-edit-field">
+            <div class="q-edit-label-row"><label>Option A</label><button type="button" class="formula-btn" onclick="openFormulaEditor(this)">∑ Formula</button></div>
+            <textarea data-field="option_a" rows="1" oninput="autoResizeTextarea(this); onUnsavedFieldInput('${id}', this)">${escapeHtml(card.option_a)}</textarea>
+          </div>
+          <div class="q-edit-field">
+            <div class="q-edit-label-row"><label>Option B</label><button type="button" class="formula-btn" onclick="openFormulaEditor(this)">∑ Formula</button></div>
+            <textarea data-field="option_b" rows="1" oninput="autoResizeTextarea(this); onUnsavedFieldInput('${id}', this)">${escapeHtml(card.option_b)}</textarea>
+          </div>
+          <div class="q-edit-field">
+            <div class="q-edit-label-row"><label>Option C</label><button type="button" class="formula-btn" onclick="openFormulaEditor(this)">∑ Formula</button></div>
+            <textarea data-field="option_c" rows="1" oninput="autoResizeTextarea(this); onUnsavedFieldInput('${id}', this)">${escapeHtml(card.option_c)}</textarea>
+          </div>
+          <div class="q-edit-field">
+            <div class="q-edit-label-row"><label>Option D</label><button type="button" class="formula-btn" onclick="openFormulaEditor(this)">∑ Formula</button></div>
+            <textarea data-field="option_d" rows="1" oninput="autoResizeTextarea(this); onUnsavedFieldInput('${id}', this)">${escapeHtml(card.option_d)}</textarea>
+          </div>
+          <label class="q-edit-active-check"><input type="checkbox" ${card.diagram_url ? 'checked' : ''} onchange="toggleEditSlot(this, '#mqa-unsaved-diagram-${id}')"/> Question has diagram</label>
+          <div id="mqa-unsaved-diagram-${id}" style="display:${card.diagram_url ? 'block' : 'none'}">
+            ${unsavedDiagramSlotHtml(id, card.diagram_url)}
+          </div>
+          <div class="q-edit-row">
+            <div class="q-edit-field">
+              <label>Correct answer</label>
+              <select data-field="correct_answer" onchange="onUnsavedFieldInput('${id}', this)">
+                <option value="">--</option>
+                <option value="A" ${correctLetter === 'A' ? 'selected' : ''}>A</option>
+                <option value="B" ${correctLetter === 'B' ? 'selected' : ''}>B</option>
+                <option value="C" ${correctLetter === 'C' ? 'selected' : ''}>C</option>
+                <option value="D" ${correctLetter === 'D' ? 'selected' : ''}>D</option>
+              </select>
+            </div>
+            <div class="q-edit-field">
+              <label>Chapter</label>
+              <select data-field="chapter" onchange="onUnsavedFieldInput('${id}', this)">${chapterOptionsHtml(chapters, card.chapter)}</select>
+            </div>
+          </div>
+          <div class="q-admin-bar">
+            <span class="mqa-unsaved-badge">Unsaved</span>
+            <div class="mqa-error" id="mqa-unsaved-error-${id}"></div>
+            <button type="button" class="q-edit-btn" onclick="removeUnsavedCard('${id}')">Remove</button>
+            <button type="button" class="q-save-btn" id="mqa-unsaved-save-${id}" onclick="saveUnsavedCard('${id}')">Save</button>
+          </div>
+        </div>`;
+    }
+
     function rerenderCurrentView() {
       if (duplicatesMode) {
         renderDuplicatePairs(document.getElementById('filterSubject').value);
@@ -3389,6 +3578,7 @@
     }
 
     function questionCardHtml(q, opts_) {
+      if (q._unsaved) return unsavedCardHtml(q);
       if (editingIds.has(q.id)) return editFormHtml(q);
       // minimalActions: used only by the Contractor Queue's Duplicates filter -- that view's
       // cards aren't tracked in currentRows (they come from the duplicate-check response
@@ -5425,6 +5615,18 @@
       currentPage = next;
       loadResults();
     }
+
+    window.addEventListener('beforeunload', (e) => {
+      if (mockUnsavedCards.length === 0) return;
+      e.preventDefault();
+      e.returnValue = '';
+    });
+
+    // Read-only state accessors for automated testing only -- nothing in the real UI uses this.
+    window.__test = {
+      get currentRows() { return currentRows; },
+      get mockUnsavedCards() { return mockUnsavedCards; }
+    };
 
     if (adminKey) {
       enterDashboard();
