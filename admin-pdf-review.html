@@ -2011,7 +2011,13 @@
     const similar = [];
     rows.forEach(row => {
       if (normalizeForCompare(row.question) === normalizedNew) { exactMatch = row; return; }
-      if (scopeChapter && row.chapter !== scopeChapter) return;
+      // Fuzzy similarity needs a chapter to scope against -- with none chosen yet (e.g. a
+      // just-scanned or Vision-flagged card the reviewer hasn't classified), comparing against
+      // the WHOLE subject's question pool instead produces false "looks similar" matches from
+      // ordinary shared wording, silently turning the Save button into "Save anyway?" on the
+      // first click for an otherwise-fine question. The unambiguous exact-text check above still
+      // runs regardless of chapter.
+      if (!scopeChapter || row.chapter !== scopeChapter) return;
       const existingWords = new Set(tokenize(row.question));
       const intersection = [...newWords].filter(w => existingWords.has(w)).length;
       const union = new Set([...newWords, ...existingWords]).size;

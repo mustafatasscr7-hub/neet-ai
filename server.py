@@ -2,7 +2,7 @@ from fastapi import FastAPI, Header, Depends, HTTPException, Request, Response, 
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.datastructures import MutableHeaders
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List, Dict, Union
 from collections import OrderedDict, Counter
 from contextlib import asynccontextmanager
@@ -1279,6 +1279,14 @@ class SummarizeAnswerRequest(BaseModel):
     user_id: str = ""
 
 class PyqQuestionCreate(BaseModel):
+    # populate_by_name lets `class_` (the field's own Python name, what admin-pdf-review.html and
+    # contractor-pdf-review.html's buildCreatePayload/readBlockFromDom actually send as the JSON
+    # key) validate too, not just its alias "class" -- without this, Pydantic only recognizes the
+    # alias, so every request keyed "class_" silently fell through as an unrecognized extra field
+    # and class_ stayed at its None default. This was real, silent data loss: any mock or PYQ
+    # question saved with a Class (11/12) picked always stored it as null, admin/contractor and
+    # Save/Save All Reviewed alike, with the Save button still reporting success.
+    model_config = ConfigDict(populate_by_name=True)
     # Only ever set by the admin tool's undo-delete restore path -- normal question creation
     # (PDF scan review, scanned-paste parser) omits it so Postgres assigns a fresh id as before.
     id: Optional[str] = None
