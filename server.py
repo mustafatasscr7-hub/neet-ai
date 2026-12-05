@@ -17163,6 +17163,12 @@ NCERT_CONTENT_MAX_APPLY_SECTION_CHARS = 2_000_000
 NCERT_CONTENT_KEYWORDS_COST_CAP = 0.10  # DeepSeek spend cap per /keywords request (see below)
 NCERT_CONTENT_KEYWORDS_SECTION_CAP = 60  # section-count cap per /keywords request
 NCERT_CONTENT_KEYWORDS_CONCURRENCY = 6  # DeepSeek keyword calls in flight at once (see below)
+# Separate, larger-scope caps for /keywords/all-pending below -- that endpoint runs the SAME
+# per-chapter call as /keywords (so a single chapter still can't exceed NCERT_CONTENT_KEYWORDS_
+# COST_CAP/SECTION_CAP on its own), just chapter by chapter across every chapter with any pending
+# section, until one of these two bigger totals is reached.
+NCERT_CONTENT_ALL_PENDING_COST_CAP = 0.10  # DeepSeek spend cap for one whole all-pending run
+NCERT_CONTENT_ALL_PENDING_SECTION_CAP = 300  # section-count cap for one whole all-pending run
 
 # preview_id -> {class, subject, chapter_title, sections, flags, verify, pdf_bytes, edited,
 # created_at}. In-memory only (one worker today, same caveat as _scan_jobs/_admin_login_attempts
@@ -17812,6 +17818,118 @@ async def admin_ncert_content_generate_keywords(request: Request, _: None = Depe
         "succeeded": succeeded, "failed": len(attempted) - succeeded, "calls": len(attempted),
         "cost": round(kw_cost, 6), "capped": len(attempted) < len(candidates),
         "remaining": max(len(candidates) - len(attempted), 0), "results": results,
+    }
+
+@app.post("/admin/ncert-content/keywords/all-pending")
+async def admin_ncert_content_generate_keywords_all_pending(request: Request, _: None = Depends(verify_admin), __: None = Depends(rate_limit(5, 300, by="ip"))):
+    """"Generate keywords for all pending chapters" button above the chapters table -- runs the
+    exact same pending-only generation as POST /admin/ncert-content/keywords above, one chapter at
+    a time, across every chapter that currently has at least one section with empty keywords.
+    Takes no body: there is nothing per-chapter for the admin to choose here, unlike the single-
+    chapter endpoint's mode radio.
+
+    Capped at NCERT_CONTENT_ALL_PENDING_COST_CAP dollars and NCERT_CONTENT_ALL_PENDING_SECTION_CAP
+    sections TOTAL for the whole run, not per chapter -- a single chapter's own call still can't
+    exceed NCERT_CONTENT_KEYWORDS_COST_CAP/SECTION_CAP on its own (same per-request limits
+    admin_ncert_content_generate_keywords already enforces), it just also counts against this
+    bigger, run-wide budget. A chapter is skipped (never even queried) once either total cap is
+    already reached before its turn; a chapter whose turn has already started still finishes its
+    own call, so (like the single-chapter endpoint) the run can land slightly over either cap,
+    never far over it. One failing section never stops the rest of its chapter, and one chapter
+    erroring out (e.g. a transient Supabase read failure) never stops the rest of the run."""
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/ncert_sections", headers=ADMIN_HEADERS,
+            params={"select": "class,subject,chapter,keywords", "order": "class,subject,chapter"},
+        )
+        if resp.status_code >= 400:
+            return {"error": "Could not load NCERT chapters."}
+        rows = resp.json()
+    except Exception as e:
+        print(f"ADMIN NCERT CONTENT ALL-PENDING KEYWORDS ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+    pending_keys = []
+    seen_keys = set()
+    chapters_with_pending = set()
+    for r in rows:
+        key = (r["class"], r["subject"], r["chapter"])
+        if not r.get("keywords"):
+            chapters_with_pending.add(key)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            pending_keys.append(key)
+    pending_keys = [k for k in pending_keys if k in chapters_with_pending]
+
+    if not pending_keys:
+        return {"chapters_processed": 0, "chapters_skipped": 0, "cost": 0.0, "sections": 0, "results": []}
+
+    is_peak = _is_deepseek_peak_hour()
+    results = []
+    total_cost = 0.0
+    total_sections = 0
+
+    for cls, subject, chapter in pending_keys:
+        if total_cost >= NCERT_CONTENT_ALL_PENDING_COST_CAP or total_sections >= NCERT_CONTENT_ALL_PENDING_SECTION_CAP:
+            results.append({"class": cls, "subject": subject, "chapter": chapter, "skipped": True})
+            continue
+
+        try:
+            sec_resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/ncert_sections", headers=ADMIN_HEADERS,
+                params={
+                    "select": "id,ordinal,heading,text,keywords", "class": f"eq.{cls}", "subject": f"eq.{subject}",
+                    "chapter": f"eq.{chapter}", "order": "ordinal",
+                },
+            )
+            if sec_resp.status_code >= 400:
+                results.append({"class": cls, "subject": subject, "chapter": chapter, "error": "Could not load this chapter."})
+                continue
+            sections = sec_resp.json()
+        except Exception as e:
+            print(f"ADMIN NCERT CONTENT ALL-PENDING KEYWORDS ERROR: {e}", flush=True)
+            results.append({"class": cls, "subject": subject, "chapter": chapter, "error": "Something went wrong"})
+            continue
+
+        candidates = [s for s in sections if not s.get("keywords")]
+        remaining_sections = NCERT_CONTENT_ALL_PENDING_SECTION_CAP - total_sections
+        remaining_cost = NCERT_CONTENT_ALL_PENDING_COST_CAP - total_cost
+        targets = candidates[:min(NCERT_CONTENT_KEYWORDS_SECTION_CAP, remaining_sections)]
+        if not targets:
+            continue
+
+        attempted, kw_cost = await _ncert_content_generate_keywords_concurrent(
+            targets, min(NCERT_CONTENT_KEYWORDS_COST_CAP, remaining_cost), is_peak,
+        )
+        sections_by_id = {s["id"]: s for s in targets}
+        kw_results = [(a["id"], a["keywords"]) for a in attempted if a["ok"]]
+        write_ok = await _ncert_content_write_keywords_batch(cls, subject, chapter, sections_by_id, kw_results)
+
+        succeeded = sum(1 for a in attempted if a["ok"] and write_ok)
+        failed = len(attempted) - succeeded
+        total_cost += kw_cost
+        total_sections += len(attempted)
+
+        if succeeded:
+            _invalidate_ncert_content_sections_cache()
+        if kw_cost:
+            try:
+                await log_provider_usage(DEEPSEEK_MODEL, is_peak, 0, 0, kw_cost, "/admin/ncert-content/keywords/all-pending", "")
+            except Exception:
+                pass
+        await _log_ncert_chapter_event(
+            cls, subject, chapter, source="manual", cost=kw_cost,
+            model_calls=succeeded, model=(DEEPSEEK_MODEL if succeeded else None), sections=succeeded,
+        )
+        results.append({
+            "class": cls, "subject": subject, "chapter": chapter,
+            "succeeded": succeeded, "failed": failed, "calls": len(attempted), "cost": round(kw_cost, 6),
+        })
+
+    return {
+        "chapters_processed": sum(1 for r in results if "calls" in r),
+        "chapters_skipped": sum(1 for r in results if r.get("skipped")),
+        "cost": round(total_cost, 6), "sections": total_sections, "results": results,
     }
 
 NCERT_EDIT_ACTIONS = (

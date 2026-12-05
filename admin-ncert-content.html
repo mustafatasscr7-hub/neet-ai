@@ -77,6 +77,7 @@
   .preview-section-row .wc { color: #666; white-space: nowrap; }
   .preview-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .overwrite-check { font-size: 12px; color: #f5c518; display: flex; align-items: center; gap: 6px; }
+  .autogen-check { font-size: 12px; color: #4f8ef7; display: flex; align-items: center; gap: 6px; }
 
   .totals-row { display: flex; gap: 18px; font-size: 12px; color: #888; margin-bottom: 12px; flex-wrap: wrap; }
   .totals-row b { color: #ececec; }
@@ -101,6 +102,8 @@
   .kw-mode-label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
   .kw-mode-label input[type="radio"] { accent-color: #4f8ef7; }
   .kw-progress-line { font-size: 12px; min-height: 14px; }
+  .kw-failed-list { margin: 4px 0 0 18px; font-size: 11px; color: #f5c518; }
+  .kw-results-list { margin: 6px 0 0 18px; font-size: 11px; color: #ccc; }
   .action-btn { background: #1a1a1a; border: 1px solid #2a2a2a; color: #ececec; padding: 5px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; font-family: 'Inter', sans-serif; }
   .action-btn:hover { border-color: #4f8ef7; color: #4f8ef7; }
   .action-btn.danger:hover { border-color: #ef4444; color: #ef4444; }
@@ -240,6 +243,9 @@
       <label class="overwrite-check">
         <input type="checkbox" id="manualOverwriteCheckbox"/> Overwrite the existing chapter
       </label>
+      <label class="autogen-check">
+        <input type="checkbox" id="manualAutoGenKeywordsCheckbox" onchange="saveAutoGenKeywordsPref('manualAutoGenKeywordsCheckbox')"/> Generate keywords after saving
+      </label>
       <button type="button" class="secondary-btn" onclick="discardManualDraft()">Discard draft</button>
     </div>
     <div class="flags-box" id="manualFlagsBox" style="display:none"></div>
@@ -274,6 +280,7 @@
     </div>
     <button type="button" class="primary-btn" id="previewBtn" onclick="previewChapter()" disabled>Preview</button>
     <div id="uploadStatus"></div>
+    <div id="uploadKwGen"></div>
 
     <div class="preview-box" id="previewBox">
       <h3 id="previewTitle">—</h3>
@@ -285,6 +292,9 @@
         <label class="overwrite-check" id="overwriteRow" style="display:none">
           <input type="checkbox" id="overwriteCheckbox"/> Overwrite the existing chapter
         </label>
+        <label class="autogen-check">
+          <input type="checkbox" id="uploadAutoGenKeywordsCheckbox" onchange="saveAutoGenKeywordsPref('uploadAutoGenKeywordsCheckbox')"/> Generate keywords after saving
+        </label>
         <button type="button" class="primary-btn" id="applyBtn" onclick="applyChapter()">Apply</button>
         <button type="button" class="secondary-btn" onclick="cancelPreview(); setUploadStatus('', '')">Cancel</button>
       </div>
@@ -294,6 +304,11 @@
   <div class="panel">
     <h2>Loaded chapters</h2>
     <div class="totals-row" id="totalsRow">Loading…</div>
+    <div class="kw-generate-row" id="allPendingKeywordsRow">
+      <button type="button" class="secondary-btn" id="generateAllPendingBtn" onclick="generateKeywordsForAllPendingChapters()" disabled>Generate keywords for all pending chapters</button>
+      <span id="allPendingKeywordsSummary"></span>
+    </div>
+    <div id="allPendingKeywordsResults"></div>
     <div class="table-wrap">
       <table>
         <thead>
@@ -736,7 +751,7 @@
   // (re)writes every section it currently holds, so this bar has no dirty count, just a plain
   // always-enabled button (disabled only while a save is in flight, see saveManualChapter).
   function renderManualSaveBar(containerId, pos) {
-    const statusDiv = pos === 'top' ? `<div class="edit-section-status" id="${containerId}-saveall-status"></div>` : '';
+    const statusDiv = pos === 'top' ? `<div class="edit-section-status" id="${containerId}-saveall-status"></div><div id="${containerId}-kwgen"></div>` : '';
     return `
       <div class="save-all-bar save-all-bar-${pos}">
         <button type="button" class="primary-btn" id="${containerId}-saveall-${pos}" onclick="saveManualChapter()">Save all</button>
@@ -1409,8 +1424,10 @@
   // which reuses _sanitize_client_sections (the same structural checks the stateless /apply
   // fallback already runs: required heading, duplicate ordinals, size limit) and
   // _write_chapter_sections_safely (the same safe-replace write /chapter/save-all uses) on the
-  // server. No keyword generation happens here -- that only runs when the admin later clicks
-  // "Generate keywords" on the saved chapter, same as any other loaded chapter.
+  // server. No keyword generation happens in this request itself -- it only runs afterwards, either
+  // when the admin clicks the inline "Generate keywords" prompt this renders on success, or
+  // immediately and automatically if "Generate keywords after saving" is checked (see
+  // renderInlineKeywordsPrompt/runInlineKeywordsGenerate below).
   async function saveManualChapter() {
     const state = window._editState['manualSections'];
     if (!state) return;
@@ -1467,6 +1484,10 @@
     const resetStatusEl = document.getElementById('manualSections-saveall-status');
     if (resetStatusEl) { resetStatusEl.textContent = successMsg; resetStatusEl.className = 'edit-section-status success'; }
     await loadChapters();
+    renderInlineKeywordsPrompt('manualSections-kwgen', cls, subject, data.chapter, data.section_count);
+    if (loadAutoGenKeywordsPref() && data.section_count > 0) {
+      runInlineKeywordsGenerate('manualSections-kwgen', encodeURIComponent(cls), encodeURIComponent(subject), encodeURIComponent(data.chapter));
+    }
   }
 
   // ---------------- Upload / preview / apply ----------------
@@ -1610,10 +1631,15 @@
       const data = await res.json();
       if (data.error) { setUploadStatus(data.error, 'error'); updateApplyButtonState(); return; }
 
-      const pendingNote = data.keywords_pending ? ' Some sections are still missing keywords (DeepSeek cost cap reached this request) -- re-open the chapter and use "Generate keywords" per section to finish.' : '';
-      setUploadStatus(`Wrote ${data.sections_written} section(s) for "${data.chapter}". Keywords cost: ${formatCost(data.cost)}.${pendingNote}`, data.keywords_pending ? 'info' : 'success');
+      const pendingCount = Math.max((data.sections_written || 0) - (data.keywords_generated || 0), 0);
+      const pendingNote = pendingCount ? ` ${pendingCount} section(s) still missing keywords (DeepSeek cost cap reached this request) -- use "Generate keywords" below to finish.` : '';
+      setUploadStatus(`Wrote ${data.sections_written} section(s) for "${data.chapter}". Keywords cost: ${formatCost(data.cost)}.${pendingNote}`, pendingCount ? 'info' : 'success');
+      await loadChapters();
+      renderInlineKeywordsPrompt('uploadKwGen', data.class, data.subject, data.chapter, pendingCount);
+      if (loadAutoGenKeywordsPref() && pendingCount > 0) {
+        runInlineKeywordsGenerate('uploadKwGen', encodeURIComponent(data.class), encodeURIComponent(data.subject), encodeURIComponent(data.chapter));
+      }
       cancelPreview();
-      loadChapters();
     } catch (e) {
       setUploadStatus('Could not reach server.', 'error');
       applyBtn.disabled = false;
@@ -1639,6 +1665,7 @@
       _lastTotals = data.totals || {};
       renderTotals(_lastTotals);
       renderChapters(_lastChaptersList);
+      renderAllPendingKeywordsSummary();
     } catch (e) {
       tbody.innerHTML = '<tr class="empty-row"><td colspan="10">Could not reach server.</td></tr>';
     }
@@ -1755,6 +1782,193 @@
     const pendingInput = document.querySelector('input[name="kwMode"][value="pending"]');
     if (pendingInput) { pendingInput.checked = true; updateKeywordsEstimate(); }
     await generateChapterKeywords();
+  }
+
+  // ---------------- "Generate keywords after saving" preference ----------------
+  // One shared on/off preference, remembered in localStorage, with a checkbox in both the manual
+  // chapter editor and the PDF-upload panel (kept in sync with each other) -- checking either one
+  // means a successful Save all / Apply immediately runs the same pending-only generation below,
+  // with no extra click needed.
+  const NCERT_AUTOGEN_KEYWORDS_KEY = 'ncert_content_autogen_keywords';
+  const NCERT_AUTOGEN_KEYWORDS_CHECKBOX_IDS = ['manualAutoGenKeywordsCheckbox', 'uploadAutoGenKeywordsCheckbox'];
+
+  function loadAutoGenKeywordsPref() {
+    try { return localStorage.getItem(NCERT_AUTOGEN_KEYWORDS_KEY) === '1'; } catch (e) { return false; }
+  }
+
+  function saveAutoGenKeywordsPref(sourceId) {
+    const sourceEl = document.getElementById(sourceId);
+    const checked = !!(sourceEl && sourceEl.checked);
+    try { localStorage.setItem(NCERT_AUTOGEN_KEYWORDS_KEY, checked ? '1' : '0'); } catch (e) { /* localStorage unavailable -- pref just won't persist across reloads */ }
+    NCERT_AUTOGEN_KEYWORDS_CHECKBOX_IDS.forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.checked = checked;
+    });
+  }
+
+  function initAutoGenKeywordsCheckboxes() {
+    const checked = loadAutoGenKeywordsPref();
+    NCERT_AUTOGEN_KEYWORDS_CHECKBOX_IDS.forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.checked = checked;
+    });
+  }
+
+  // ---------------- Inline "Generate keywords" prompt after Save all / Apply ----------------
+  // Shown right where the Save all / Apply success message appears, so the admin can generate
+  // keywords for the chapter they just wrote without having to find it in the chapters table
+  // below. Reuses the exact same chapter-level pending-only generation as generateChapterKeywords
+  // above (POST /admin/ncert-content/keywords, mode "pending") -- same caps, same per-section
+  // failure handling, same cost logging -- just rendered inline instead of in the chapter detail
+  // panel. Shared by saveManualChapter() and applyChapter(), and by the auto-generate preference.
+
+  function renderInlineKeywordsPrompt(containerId, cls, subject, chapter, pendingCount) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    if (!pendingCount) { el.innerHTML = ''; return; }
+    const avg = _lastTotals.avg_section_cost_usd;
+    const estimate = avg != null ? formatCost(pendingCount * avg) : '-';
+    el.innerHTML = `
+      <div class="kw-generate-row">
+        <span><b>${pendingCount}</b> section(s) pending keywords, est. cost <b>${estimate}</b></span>
+        <button type="button" class="secondary-btn" onclick="runInlineKeywordsGenerate('${containerId}', '${encodeURIComponent(cls)}', '${encodeURIComponent(subject)}', '${encodeURIComponent(chapter)}')">Generate keywords</button>
+      </div>
+      <div class="kw-progress-line" id="${containerId}-progress"></div>`;
+  }
+
+  async function runInlineKeywordsGenerate(containerId, clsEnc, subjectEnc, chapterEnc) {
+    const cls = decodeURIComponent(clsEnc), subject = decodeURIComponent(subjectEnc), chapter = decodeURIComponent(chapterEnc);
+    const el = document.getElementById(containerId);
+    const btn = el ? el.querySelector('button') : null;
+    const progressEl = document.getElementById(`${containerId}-progress`);
+    if (btn) btn.disabled = true;
+    if (progressEl) { progressEl.textContent = 'Generating keywords...'; progressEl.style.color = '#4f8ef7'; }
+    try {
+      const res = await fetch(`${API_BASE}/admin/ncert-content/keywords`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ class: cls, subject, chapter, mode: 'pending' }),
+      });
+      if (res.status === 401) { logout(); return; }
+      if (!res.ok) {
+        const msg = await describeHttpError(res);
+        if (progressEl) { progressEl.textContent = msg; progressEl.style.color = '#ef4444'; }
+        return;
+      }
+      const data = await res.json();
+      if (data.error) {
+        if (progressEl) { progressEl.textContent = data.error; progressEl.style.color = '#ef4444'; }
+        return;
+      }
+      await loadChapters();
+      renderInlineKeywordsResult(containerId, cls, subject, chapter, data);
+    } catch (e) {
+      if (progressEl) { progressEl.textContent = 'Could not reach server.'; progressEl.style.color = '#ef4444'; }
+    } finally {
+      const freshEl = document.getElementById(containerId);
+      const freshBtn = freshEl ? freshEl.querySelector('button') : null;
+      if (freshBtn) freshBtn.disabled = false;
+    }
+  }
+
+  function renderInlineKeywordsResult(containerId, cls, subject, chapter, data) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    if (data.calls === 0) {
+      el.innerHTML = '<div class="kw-progress-line" style="color:#4ade80">Nothing to do -- no sections pending.</div>';
+      return;
+    }
+    const failed = (data.results || []).filter(r => !r.ok);
+    const color = (failed.length || data.remaining) ? '#f5c518' : '#4ade80';
+    let msg = `Generated keywords for ${data.succeeded} of ${data.calls} section(s). Cost: ${formatCost(data.cost)}.`;
+    if (data.remaining) msg += ` ${data.remaining} more section(s) still pending (cap reached) -- run again to continue.`;
+    const failedList = failed.length
+      ? `<ul class="kw-failed-list">${failed.map(r => `<li>${escapeHtml(r.heading)}</li>`).join('')}</ul>`
+      : '';
+    const retryBtn = failed.length
+      ? `<button type="button" class="secondary-btn" onclick="runInlineKeywordsGenerate('${containerId}', '${encodeURIComponent(cls)}', '${encodeURIComponent(subject)}', '${encodeURIComponent(chapter)}')">Retry</button>`
+      : '';
+    el.innerHTML = `
+      <div class="kw-progress-line" style="color:${color}">${msg}</div>
+      ${failedList}
+      ${retryBtn}`;
+  }
+
+  // ---------------- "Generate keywords for all pending chapters" (bulk, above the chapters table) ----------------
+  // One request to the server (POST /admin/ncert-content/keywords/all-pending), which itself loops
+  // chapter by chapter -- see that endpoint for the run-wide $0.10/300-section cap. The frontend
+  // here only has to show the pre-run estimate, confirm, fire the one request, and render its
+  // per-chapter results.
+
+  function renderAllPendingKeywordsSummary() {
+    const el = document.getElementById('allPendingKeywordsSummary');
+    const btn = document.getElementById('generateAllPendingBtn');
+    if (!el || !btn) return;
+    const pending = _lastChaptersList.filter(c => c.keywords_done < c.section_count);
+    if (!pending.length) {
+      el.textContent = 'No chapters have pending keywords.';
+      btn.disabled = true;
+      return;
+    }
+    const totalSections = pending.reduce((sum, c) => sum + (c.section_count - c.keywords_done), 0);
+    const avg = _lastTotals.avg_section_cost_usd;
+    const estimate = avg != null ? formatCost(totalSections * avg) : '-';
+    el.innerHTML = `<b>${pending.length}</b> chapter(s), <b>${totalSections}</b> section(s) pending, est. cost <b>${estimate}</b>`;
+    btn.disabled = false;
+  }
+
+  async function generateKeywordsForAllPendingChapters() {
+    const pending = _lastChaptersList.filter(c => c.keywords_done < c.section_count);
+    if (!pending.length) return;
+    const totalSections = pending.reduce((sum, c) => sum + (c.section_count - c.keywords_done), 0);
+    const avg = _lastTotals.avg_section_cost_usd;
+    const estimate = avg != null ? formatCost(totalSections * avg) : 'an unknown amount';
+    if (!(await showConfirmModal(
+      `Generate keywords for ${pending.length} pending chapter(s), ${totalSections} section(s) (est. ${estimate})? This run is capped at $0.10 and 300 sections total, so some chapters may be left for a follow-up run.`,
+      { confirmLabel: 'Generate' },
+    ))) return;
+
+    const btn = document.getElementById('generateAllPendingBtn');
+    const resultsEl = document.getElementById('allPendingKeywordsResults');
+    if (btn) btn.disabled = true;
+    if (resultsEl) resultsEl.innerHTML = '<div class="kw-progress-line" style="color:#4f8ef7">Generating keywords across pending chapters...</div>';
+
+    try {
+      const res = await fetch(`${API_BASE}/admin/ncert-content/keywords/all-pending`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+      });
+      if (res.status === 401) { logout(); return; }
+      if (!res.ok) {
+        const msg = await describeHttpError(res);
+        if (resultsEl) resultsEl.innerHTML = `<div class="kw-progress-line" style="color:#ef4444">${escapeHtml(msg)}</div>`;
+        return;
+      }
+      const data = await res.json();
+      if (data.error) {
+        if (resultsEl) resultsEl.innerHTML = `<div class="kw-progress-line" style="color:#ef4444">${escapeHtml(data.error)}</div>`;
+        return;
+      }
+      await loadChapters();
+      if (resultsEl) resultsEl.innerHTML = renderAllPendingResultsList(data);
+    } catch (e) {
+      if (resultsEl) resultsEl.innerHTML = '<div class="kw-progress-line" style="color:#ef4444">Could not reach server.</div>';
+    } finally {
+      const freshBtn = document.getElementById('generateAllPendingBtn');
+      if (freshBtn) freshBtn.disabled = false;
+    }
+  }
+
+  function renderAllPendingResultsList(data) {
+    const rows = (data.results || []).map(r => {
+      if (r.skipped) return `<li>${escapeHtml(r.chapter)} (${escapeHtml(r.class)} ${escapeHtml(r.subject)}): skipped, run cap reached</li>`;
+      if (r.error) return `<li>${escapeHtml(r.chapter)} (${escapeHtml(r.class)} ${escapeHtml(r.subject)}): ${escapeHtml(r.error)}</li>`;
+      const failedNote = r.failed ? `, ${r.failed} failed` : '';
+      return `<li>${escapeHtml(r.chapter)} (${escapeHtml(r.class)} ${escapeHtml(r.subject)}): ${r.succeeded} succeeded${failedNote}, cost ${formatCost(r.cost)}</li>`;
+    }).join('');
+    return `
+      <div class="kw-progress-line" style="color:#4ade80">Processed ${data.chapters_processed} chapter(s)${data.chapters_skipped ? `, skipped ${data.chapters_skipped}` : ''}. Total cost ${formatCost(data.cost)}, ${data.sections} section(s) attempted.</div>
+      <ul class="kw-results-list">${rows}</ul>`;
   }
 
   function renderTotals(totals) {
@@ -1911,6 +2125,7 @@
   // declared further down the script than this used to sit; calling it any earlier risked a
   // temporal-dead-zone ReferenceError on an auto-relogin reload, silently swallowed by
   // loadManualDraft's own try/catch, which made a real draft look like none existed.
+  initAutoGenKeywordsCheckboxes();
   if (adminKey) {
     enterDashboard();
   }
