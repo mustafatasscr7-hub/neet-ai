@@ -2650,7 +2650,7 @@
           ${b.parse_confidence === 'fallback' ? `<span class="q-confidence-badge fallback" title="${escapeHtml(describeDetectedPattern(b.detected_pattern, true))}">Needs review</span>` : ''}
           ${b.parse_confidence === 'delimiter' ? `<span class="q-confidence-badge delimiter" title="${escapeHtml(describeDetectedPattern(b.detected_pattern, false))}">${b.detected_pattern === 'table' ? 'Table row' : 'Pipe-delimited'}</span>` : ''}
         </span>
-        <span class="q-saved-badge" id="saved-badge-${b.id}" style="display:${b.saved ? 'inline-flex' : 'none'}">Saved</span>
+        <span class="q-saved-badge" id="saved-badge-${b.id}" style="display:${b.saved ? 'inline-flex' : 'none'}">Saved${b.savedAt ? ' at ' + formatSavedTime(b.savedAt) : ''}</span>
         <div class="q-block-actions">
           ${mockMode ? `
           <button type="button" onclick="openMockAddAboveForBlock('${b.id}')" title="Add a question directly before this position, saved straight to the database">+ Add above</button>
@@ -2770,6 +2770,19 @@
 
   function renderAllBlocks() {
     const container = document.getElementById('blocksContainer');
+    // Text/select/checkbox fields live only in the DOM, not in blocks[] (see readBlockFromDom's
+    // own comment) -- pull whatever's currently on screen back into blocks[] before tearing that
+    // DOM down and rebuilding it from blocks[] below. Without this, any action that calls
+    // renderAllBlocks() while another card has an edit that was typed (or even already saved)
+    // but never round-tripped back into blocks[] -- switching a mock subject tab, removing a
+    // different block, adding a manual question -- silently reverts that card's on-screen text to
+    // whatever blocks[] last held (the original scanned text), with no error and no save
+    // involved. This was the actual cause of edited mock questions appearing to "revert after
+    // save": the save itself wrote the edited text to the database correctly, but the next
+    // re-render redrew the card from the stale blocks[] entry, which was never updated.
+    blocks.forEach(b => {
+      if (document.getElementById('q-text-' + b.id)) Object.assign(b, readBlockFromDom(b.id));
+    });
     blocks.forEach(b => {
       // TF-IDF chapter suggestion is PYQ-mode only -- mock mode spans 3 subjects per upload and
       // skips it entirely (see mockExistingRowsBySubject's own comment); the reviewer picks each
@@ -2946,6 +2959,10 @@
       hintEl.textContent = 'Not enough tagged data yet for a confident suggestion — pick manually.';
       hintEl.classList.remove('confident');
     }
+  }
+
+  function formatSavedTime(ts) {
+    return ts ? new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
   }
 
   function readBlockFromDom(id) {
@@ -3526,9 +3543,12 @@
         return;
       }
       block.saved = true;
+      block.savedAt = Date.now();
       existingRowsFor(block).push({ question: fields.question, chapter: fields.chapter, class: fields.class_ });
       btn.textContent = 'Saved';
-      document.getElementById('saved-badge-' + id).style.display = 'inline-flex';
+      const badgeEl = document.getElementById('saved-badge-' + id);
+      badgeEl.textContent = 'Saved at ' + formatSavedTime(block.savedAt);
+      badgeEl.style.display = 'inline-flex';
       document.getElementById('block-' + id).classList.add('is-saved');
       const confBadge = document.getElementById('confidence-badge-' + id);
       if (confBadge) confBadge.style.display = 'none'; // review flag is moot once it's been reviewed and saved
@@ -3538,6 +3558,9 @@
     } catch (e) {
       btn.disabled = false;
       btn.textContent = 'Save';
+      const warnEl = document.getElementById('dup-warning-' + id);
+      warnEl.textContent = 'Save failed: check connection, then try again.';
+      warnEl.className = 'q-dup-warning block';
     }
   }
 
@@ -3614,11 +3637,12 @@
           const block = blocks[findBlockIndex(t.id)];
           if (!block) return;
           block.saved = true;
+          block.savedAt = Date.now();
           existingRowsFor(block).push({ question: t.payload.question, chapter: t.payload.chapter, class: t.payload.class_ });
           const btn = document.getElementById('save-btn-' + t.id);
           if (btn) { btn.textContent = 'Saved'; btn.disabled = true; }
           const badge = document.getElementById('saved-badge-' + t.id);
-          if (badge) badge.style.display = 'inline-flex';
+          if (badge) { badge.textContent = 'Saved at ' + formatSavedTime(block.savedAt); badge.style.display = 'inline-flex'; }
           const el = document.getElementById('block-' + t.id);
           if (el) el.classList.add('is-saved');
           const confBadge = document.getElementById('confidence-badge-' + t.id);
@@ -3655,6 +3679,23 @@
   document.getElementById('blocksContainer').addEventListener('input', scheduleAutoSave);
   document.getElementById('blocksContainer').addEventListener('change', scheduleAutoSave);
 
+  // True when some block has real typed question text that hasn't been saved yet -- a blank
+  // not-yet-saved block (a fresh "Add missed question" slot nobody touched) doesn't count, same
+  // threshold saveAllReviewed already uses to decide what's worth saving.
+  function hasUnsavedEdits() {
+    return blocks.some(b => {
+      if (b.saved) return false;
+      const el = document.getElementById('q-text-' + b.id);
+      return !!(el && el.value.trim());
+    });
+  }
+
+  window.addEventListener('beforeunload', (e) => {
+    if (!hasUnsavedEdits()) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+
   // Read-only state accessors for automated testing only - nothing in the real UI uses this.
   window.__test = {
     get blocks() { return blocks; },
@@ -3664,7 +3705,7 @@
     get currentSubject() { return currentSubject; },
     get pendingDraft() { return pendingDraft; },
     saveDraftNow, clearDraft, checkForDraftAndShowBanner, resumeDraft, discardDraft,
-    DRAFT_STORAGE_KEY
+    DRAFT_STORAGE_KEY, hasUnsavedEdits
   };
 </script>
 </body>
