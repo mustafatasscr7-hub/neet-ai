@@ -822,13 +822,35 @@
       return Object.assign({ 'X-Admin-Key': adminKey }, extra || {});
     }
 
+    // ---------------- HTTP error formatting ----------------
     // A 404 (e.g. an endpoint that hasn't been deployed yet) comes back as FastAPI's own
     // {"detail": "Not Found"} shape, not this app's usual {"error": ...} -- without checking
     // res.ok first, that silently fell through as "no rows" instead of a visible error.
+    // FastAPI's own validation error (a request this code never sends on purpose, only ever hit
+    // by accident) answers with {"detail": [{"msg": ..., ...}, ...]} -- an array of objects, not
+    // the plain {"error": "..."} string every real rejection in this page's own endpoints uses.
+    // Passing that straight to alert()/textContent renders "[object Object]", which looks exactly
+    // like nothing happened. This covers both shapes, never the raw object -- same fix already
+    // applied to admin-pdf-review.html and contractor-pdf-review.html.
+    function formatErrorDetail(detail) {
+      if (detail === null || detail === undefined || detail === '') return '';
+      if (typeof detail === 'string') return detail;
+      if (Array.isArray(detail)) return detail.map(formatErrorDetail).filter(Boolean).join('; ');
+      if (typeof detail === 'object') {
+        if (typeof detail.msg === 'string') {
+          const loc = Array.isArray(detail.loc) ? detail.loc.filter(p => p !== 'body').join('.') : '';
+          return loc ? `${loc}: ${detail.msg}` : detail.msg;
+        }
+        if (!Object.keys(detail).length) return '';
+        try { return JSON.stringify(detail); } catch (e) { return String(detail); }
+      }
+      return String(detail);
+    }
+
     async function describeHttpError(res) {
       try {
         const body = await res.json();
-        return body.error || body.detail || `HTTP ${res.status}`;
+        return formatErrorDetail(body.error) || formatErrorDetail(body.detail) || `HTTP ${res.status}`;
       } catch (e) {
         return `HTTP ${res.status}`;
       }

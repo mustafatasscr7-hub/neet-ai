@@ -13290,7 +13290,16 @@ def admin_scan_pdf(req: ScanPdfRequest, _: None = Depends(verify_admin_or_contra
     t0 = time.time()
     try:
         if req.layout == "mock_exam":
-            result = scan_mock_exam_pdf(pdf_bytes, req.mock_name.strip())
+            try:
+                result = scan_mock_exam_pdf(pdf_bytes, req.mock_name.strip())
+            except ValueError as e:
+                # scan_mock_exam_pdf deliberately raises this for a real, actionable rejection
+                # (e.g. REJECT_NO_TEXT_LAYER -- a scanned/image-only PDF, which this zero-model
+                # layout can never read). The generic `except Exception` below used to swallow it
+                # into "Something went wrong", hiding the one piece of information that would have
+                # told the uploader what to actually do differently.
+                _update_processed_pdf_row(processed_pdf_id, "failed", error_message=str(e))
+                return {"error": str(e)}
             if MOCK_VISION_FLAGGED_ENABLED:
                 result = apply_vision_to_flagged_questions(result)
         elif req.layout == "scanned":

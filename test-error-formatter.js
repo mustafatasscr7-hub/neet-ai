@@ -1,11 +1,13 @@
-// Unit tests for the "Scan failed: [object Object]" fix in admin-pdf-review.html and
-// contractor-pdf-review.html: the HTTP error formatter (formatErrorDetail/describeHttpError)
-// and the mock-exam mock-name length validation (mockNameValidationError).
+// Unit tests for the "Scan failed: [object Object]" fix in admin-pdf-review.html,
+// contractor-pdf-review.html and admin-pyq-preview.html: the HTTP error formatter
+// (formatErrorDetail/describeHttpError) and the mock-exam mock-name length validation
+// (mockNameValidationError, only on the two scan-upload pages -- admin-pyq-preview.html has no
+// mock-name-entry UI, it only ever reads existing mock names).
 //
 // Same no-framework convention as test-paste-parser.js: loads the real functions straight out of
-// both HTML files via Node's `vm` module (extracted by the marker comments around their
-// definitions) and runs identical assertions against both copies, so the two duplicated pages
-// can't silently drift apart. Run with: node test-error-formatter.js
+// each HTML file via Node's `vm` module (extracted by the marker comments around their
+// definitions) and runs identical assertions against every copy, so the duplicated pages can't
+// silently drift apart. Run with: node test-error-formatter.js
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -20,7 +22,7 @@ function extractBlock(html, startMarker, endMarker, file) {
   return html.slice(startIdx, endIdx);
 }
 
-function loadPage(file) {
+function loadPage(file, { hasMockName = true } = {}) {
   const html = fs.readFileSync(path.join(__dirname, file), 'utf8');
   const errorSource = extractBlock(
     html,
@@ -28,21 +30,28 @@ function loadPage(file) {
     'async function verifyPassword()',
     file
   );
-  const mockNameSource = extractBlock(
-    html,
-    '// ---------------- Mock name validation ----------------',
-    'function onMockNameInput()',
-    file
-  );
+  let mockNameSource = '';
+  if (hasMockName) {
+    mockNameSource = extractBlock(
+      html,
+      '// ---------------- Mock name validation ----------------',
+      'function onMockNameInput()',
+      file
+    );
+  }
   const sandbox = {};
   vm.createContext(sandbox);
-  const wrapped = `(function() { ${errorSource}\n${mockNameSource}\nreturn { formatErrorDetail, describeHttpError, mockNameValidationError }; })()`;
+  const exported = hasMockName
+    ? '{ formatErrorDetail, describeHttpError, mockNameValidationError }'
+    : '{ formatErrorDetail, describeHttpError, mockNameValidationError: null }';
+  const wrapped = `(function() { ${errorSource}\n${mockNameSource}\nreturn ${exported}; })()`;
   return vm.runInContext(wrapped, sandbox, { filename: `${file} (extracted error/mock-name block)` });
 }
 
 const pages = {
   'admin-pdf-review.html': loadPage('admin-pdf-review.html'),
   'contractor-pdf-review.html': loadPage('contractor-pdf-review.html'),
+  'admin-pyq-preview.html': loadPage('admin-pyq-preview.html', { hasMockName: false }),
 };
 
 let passed = 0, failed = 0;
@@ -128,23 +137,27 @@ function fakeRes(status, body, { jsonThrows = false } = {}) {
       assert.strictEqual(await mod.describeHttpError(fakeRes(500, null, { jsonThrows: true })), 'HTTP 500');
     });
 
-    console.log('mockNameValidationError');
-    await test('empty or whitespace-only name has no error (covered by the separate "pick a name" hint)', () => {
-      assert.strictEqual(mod.mockNameValidationError(''), null);
-      assert.strictEqual(mod.mockNameValidationError('   '), null);
-    });
-    await test('a one-character name is rejected with a clear message', () => {
-      assert.strictEqual(mod.mockNameValidationError('M'), 'Mock name must be at least 3 characters.');
-    });
-    await test('a two-character name is rejected', () => {
-      assert(mod.mockNameValidationError('Mo'));
-    });
-    await test('a three-character name is accepted', () => {
-      assert.strictEqual(mod.mockNameValidationError('Moc'), null);
-    });
-    await test('a real mock name is accepted', () => {
-      assert.strictEqual(mod.mockNameValidationError('Mock Test 1'), null);
-    });
+    if (mod.mockNameValidationError) {
+      console.log('mockNameValidationError');
+      await test('empty or whitespace-only name has no error (covered by the separate "pick a name" hint)', () => {
+        assert.strictEqual(mod.mockNameValidationError(''), null);
+        assert.strictEqual(mod.mockNameValidationError('   '), null);
+      });
+      await test('a one-character name is rejected with a clear message', () => {
+        assert.strictEqual(mod.mockNameValidationError('M'), 'Mock name must be at least 3 characters.');
+      });
+      await test('a two-character name is rejected', () => {
+        assert(mod.mockNameValidationError('Mo'));
+      });
+      await test('a three-character name is accepted', () => {
+        assert.strictEqual(mod.mockNameValidationError('Moc'), null);
+      });
+      await test('a real mock name is accepted', () => {
+        assert.strictEqual(mod.mockNameValidationError('Mock Test 1'), null);
+      });
+    } else {
+      console.log('mockNameValidationError: n/a on this page (no mock-name-entry UI)');
+    }
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

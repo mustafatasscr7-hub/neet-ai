@@ -236,6 +236,24 @@ async def main():
     r = await server.admin_mock_question_add(add_request(mock_position=1, question="  "), _=None)
     check("blank question text is rejected", "error" in r, r)
 
+    # ---- true concurrency: two requests racing for the SAME free position (a double-click on
+    # "Add question above/below") must never both succeed or create two rows at that position --
+    # _get_mock_add_lock serializes the whole read-check-insert per mock_name, confirmed here by
+    # actually running both coroutines concurrently via asyncio.gather, not just sequentially.
+    fake.tables["pyq"] = []
+    r1, r2 = await asyncio.gather(
+        server.admin_mock_question_add(add_request(mock_position=77, question="race A"), _=None),
+        server.admin_mock_question_add(add_request(mock_position=77, question="race B"), _=None),
+    )
+    outcomes = [r1, r2]
+    oks = [o for o in outcomes if "created" in o]
+    errs = [o for o in outcomes if "error" in o]
+    check("concurrent add at the same position: exactly one succeeds", len(oks) == 1, outcomes)
+    check("concurrent add at the same position: the other gets a plain-string error, not a crash",
+          len(errs) == 1 and isinstance(errs[0]["error"], str) and errs[0]["error"], outcomes)
+    rows_at_77 = [r for r in fake.tables["pyq"] if r.get("mock_position") == 77]
+    check("no duplicate row was created at that position", len(rows_at_77) == 1, rows_at_77)
+
     # ---- GET /admin/mock-question-positions: used/free, rejected rows excluded ----
     fake.tables["pyq"] = [pyq_row(mock_position=p) for p in (1, 2, 3)] + [pyq_row(mock_position=4, status="rejected")]
     pos = await server.admin_mock_question_positions(mock_name="Mock Test 1", _=None)
