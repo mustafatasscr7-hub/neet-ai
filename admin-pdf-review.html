@@ -409,6 +409,7 @@
     <div class="stat"><b id="statQuestionCount">0</b> questions detected from <b id="statPageCount">0</b> pages</div>
     <div class="stat"><b id="statDiagramCount">0</b> flagged with a diagram</div>
     <div class="stat"><b id="statSavedCount">0</b> saved</div>
+    <div class="stat"><b id="statUnsavedCount">0</b> unsaved</div>
     <div class="spacer"></div>
     <button type="button" class="action-btn danger" onclick="clearAllBlocks()">Clear All</button>
     <button type="button" class="action-btn" onclick="addMissedQuestion()">+ Add Missed Question</button>
@@ -861,14 +862,14 @@
   }
 
   // Blocks actually meant to be in the DOM right now, sorted by mock_position -- renderAllBlocks()
-  // builds the whole container from exactly this list, and insertSavedMockRowAsBlock (Add question
-  // above/below's onSaved) uses the same list/order to find where a single new card belongs without
+  // builds the whole container from exactly this list, and insertUnsavedMockBlock (Add question
+  // above/below) uses the same list/order to find where a single new card belongs without
   // re-rendering everything else. PYQ mode (not mockMode) never filters or reorders -- blocks stays
   // in scan/insert order exactly as before this feature existed.
   function visibleMockBlocks() {
     if (!mockMode) return blocks;
     // "All Questions" keeps the natural scan/insert order (unchanged from before this feature
-    // existed -- insertSavedMockRowAsBlock's own position-ordered splice only holds in array
+    // existed -- insertUnsavedMockBlock's own position-ordered splice only holds in array
     // order, a sort would always push a still-unpositioned new block to the very end instead).
     // A specific subject tab sorts by mock_position, per that tab's own requirement.
     if (!mockReviewSubjectFilter) return blocks;
@@ -2589,6 +2590,7 @@
     document.getElementById('statQuestionCount').textContent = blocks.length;
     document.getElementById('statDiagramCount').textContent = blocks.filter(b => b.has_diagram).length;
     document.getElementById('statSavedCount').textContent = blocks.filter(b => b.saved).length;
+    document.getElementById('statUnsavedCount').textContent = blocks.filter(b => !b.saved).length;
   }
 
   function renderFlaggedPagesBanner(flaggedPages) {
@@ -2638,6 +2640,7 @@
   }
 
   function blockTemplate(block, displayIndex) {
+    if (block.addedViaPicker && !block.saved) return unsavedMockBlockHtml(block, displayIndex);
     const b = block;
     return `
     <div class="q-block${b.saved ? ' is-saved' : ''}${b.needs_review ? ' is-flagged' : ''}" id="block-${b.id}" data-id="${b.id}">
@@ -2653,8 +2656,8 @@
         <span class="q-saved-badge" id="saved-badge-${b.id}" style="display:${b.saved ? 'inline-flex' : 'none'}">Saved${b.savedAt ? ' at ' + formatSavedTime(b.savedAt) : ''}</span>
         <div class="q-block-actions">
           ${mockMode ? `
-          <button type="button" onclick="openMockAddAboveForBlock('${b.id}')" title="Add a question directly before this position, saved straight to the database">+ Add above</button>
-          <button type="button" onclick="openMockAddBelowForBlock('${b.id}')" title="Add a question directly after this position, saved straight to the database">+ Add below</button>
+          <button type="button" onclick="openMockAddAboveForBlock('${b.id}')" title="Insert a new unsaved question card directly before this position">+ Add above</button>
+          <button type="button" onclick="openMockAddBelowForBlock('${b.id}')" title="Insert a new unsaved question card directly after this position">+ Add below</button>
           ` : ''}
           <button type="button" class="danger-link" onclick="clearAllOptions('${b.id}')" title="Empty all 4 option fields for this question -- question text, answer, and other fields are untouched">Clear All Options</button>
           <button type="button" class="danger-link" onclick="removeBlock('${b.id}')">Remove</button>
@@ -2768,6 +2771,97 @@
     </div>`;
   }
 
+  // Card for a block inserted by "Add above/below" (openMockAddForBlock/insertUnsavedMockBlock)
+  // that hasn't been saved yet -- deliberately trimmed to just the fields the dedicated
+  // /admin/mock-question-add endpoint actually accepts (question, 4 options, answer, chapter, one
+  // diagram) rather than the full scanned-block template, so nothing the admin fills in here can
+  // silently fail to persist. Subject/position are read-only (position was fixed by the picker,
+  // subject is always server-derived from it) -- never editable selects/inputs here.
+  //
+  // Hidden year-/source-tag-/class-/subject-/position- inputs below exist only so renderAllBlocks()
+  // (which runs readBlockFromDom on every block before any re-render, including a plain subject-tab
+  // switch) never crashes on a missing element and never clobbers this block's subject/mock_position
+  // back to null -- see readBlockFromDom's own unconditional .value reads.
+  function unsavedMockBlockHtml(b, displayIndex) {
+    return `
+    <div class="q-block" id="block-${b.id}" data-id="${b.id}">
+      <div class="q-block-header">
+        <span class="q-number">Q${displayIndex}</span>
+        <span class="mqa-unsaved-badge">Unsaved</span>
+        <span style="font-size:11px;color:#888;margin-left:6px;">${escapeHtml(b.subject || '')} &middot; position ${b.mock_position}</span>
+        <div class="q-block-actions">
+          <button type="button" class="danger-link" onclick="removeBlock('${b.id}')">Remove</button>
+        </div>
+      </div>
+
+      <input type="hidden" id="year-${b.id}">
+      <input type="hidden" id="source-tag-${b.id}" value="">
+      <input type="hidden" id="class-${b.id}" value="">
+      <input type="hidden" id="subject-${b.id}" value="${escapeHtml(b.subject)}">
+      <input type="hidden" id="position-${b.id}" value="${b.mock_position}">
+
+      <div class="q-field">
+        <div class="q-field-label-row"><label>Question</label><button type="button" class="formula-btn" onclick="openFormulaEditor('q-text-${b.id}')">∑ Formula</button></div>
+        <textarea id="q-text-${b.id}" rows="3" oninput="autoResizeTextarea(this); updateMathPreview('q-text-${b.id}')">${escapeHtml(b.question)}</textarea>
+        <div class="math-preview" id="q-text-${b.id}-preview"></div>
+      </div>
+
+      <div class="q-options-grid">
+        <div class="q-field">
+          <div class="q-field-label-row"><label>Option A</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-a-${b.id}')">∑ Formula</button></div>
+          <textarea id="opt-a-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-a-${b.id}')">${escapeHtml(b.option_a)}</textarea>
+          <div class="math-preview" id="opt-a-${b.id}-preview"></div>
+        </div>
+        <div class="q-field">
+          <div class="q-field-label-row"><label>Option B</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-b-${b.id}')">∑ Formula</button></div>
+          <textarea id="opt-b-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-b-${b.id}')">${escapeHtml(b.option_b)}</textarea>
+          <div class="math-preview" id="opt-b-${b.id}-preview"></div>
+        </div>
+        <div class="q-field">
+          <div class="q-field-label-row"><label>Option C</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-c-${b.id}')">∑ Formula</button></div>
+          <textarea id="opt-c-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-c-${b.id}')">${escapeHtml(b.option_c)}</textarea>
+          <div class="math-preview" id="opt-c-${b.id}-preview"></div>
+        </div>
+        <div class="q-field q-field-last-option">
+          <div class="q-field-label-row"><label>Option D</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-d-${b.id}')">∑ Formula</button></div>
+          <textarea id="opt-d-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-d-${b.id}')">${escapeHtml(b.option_d)}</textarea>
+          <div class="math-preview" id="opt-d-${b.id}-preview"></div>
+        </div>
+      </div>
+
+      <div class="q-meta-grid">
+        <div class="q-field"><label>Answer</label><input type="text" maxlength="1" id="ans-${b.id}" value="${escapeHtml(b.correct_answer)}" placeholder="a/b/c/d"/></div>
+        <div class="q-field">
+          <label>Chapter</label>
+          <select id="chapter-${b.id}" onchange="onChapterChange('${b.id}')">${buildChapterOptionsHtml(b)}</select>
+          <div class="q-suggestion-hint" id="chapter-hint-${b.id}"></div>
+        </div>
+        <div class="q-field checkbox-field">
+          <input type="checkbox" id="hasdiagram-${b.id}" onchange="toggleDiagramSlot('${b.id}')" ${b.has_diagram ? 'checked' : ''}/>
+          <label for="hasdiagram-${b.id}">Question has diagram</label>
+        </div>
+      </div>
+
+      <div class="q-diagram-slot" id="diagram-slot-${b.id}" style="display:${b.has_diagram ? 'block' : 'none'}">
+        <label style="font-size:10px;color:#666;text-transform:uppercase;letter-spacing:0.04em;display:block;margin-bottom:5px;">Question diagram</label>
+        <div class="diag-paste-zone" tabindex="0" onpaste="handleDiagramPaste(event, '${b.id}')" ondragenter="handleDiagZoneDragOver(event)" ondragover="handleDiagZoneDragOver(event)" ondragleave="handleDiagZoneDragLeave(event)" ondrop="handleDiagramDrop(event, '${b.id}')">
+          <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" id="diagram-file-${b.id}" onchange="uploadDiagram('${b.id}')"/>
+          <div class="diag-paste-hint">or click here and paste (Ctrl+V), or drag an image in</div>
+        </div>
+        <div class="diag-status" id="diagram-status-${b.id}"></div>
+        <div id="diagram-preview-${b.id}">${b.diagram_url ? diagramPreviewHtml(b.diagram_url, `removeDiagram('${b.id}')`) : ''}</div>
+      </div>
+
+      <div class="q-dup-warning" id="dup-warning-${b.id}"></div>
+
+      <div style="clear:both;"></div>
+      <div class="q-block-footer">
+        <button type="button" class="save-btn" id="save-btn-${b.id}" onclick="saveAddedMockBlock('${b.id}')">Save</button>
+        <span class="q-source-page">manually added</span>
+      </div>
+    </div>`;
+  }
+
   function renderAllBlocks() {
     const container = document.getElementById('blocksContainer');
     // Text/select/checkbox fields live only in the DOM, not in blocks[] (see readBlockFromDom's
@@ -2800,7 +2894,7 @@
     }
     // Filtered to the active subject tab and sorted by mock_position in mock mode (PYQ mode:
     // visibleMockBlocks() just returns blocks unchanged, so nothing here differs from before this
-    // feature existed) -- insertSavedMockRowAsBlock relies on this exact same list/order to splice
+    // feature existed) -- insertUnsavedMockBlock relies on this exact same list/order to splice
     // a single new card into the right spot without a full re-render.
     const list = visibleMockBlocks();
     if (list.length === 0) {
@@ -3320,49 +3414,39 @@
     }
     MockQuestionAdd.open({
       mockName: currentMockName, neighborPosition: posVal, direction: direction,
-      addEndpoint: '/admin/mock-question-add',
-      onSaved: (row) => insertSavedMockRowAsBlock(row)
+      onInsert: (position, subject) => insertUnsavedMockBlock(position, subject)
     });
   }
 
-  // Mirrors admin-pyq-preview.html's insertAddedMockQuestion -- deliberately never a full
-  // renderAllBlocks(). That would rebuild the whole container from blocks[] and, without first
-  // syncing every other currently-open card's unsaved DOM edits back into blocks[], would revert
-  // them to whatever was last synced -- the exact "review queue wiped down to one card" bug
-  // 3ea68ec fixed on the other page. Instead this splices the row mock-question-add.js already
-  // re-fetched by id (never the raw POST response -- see that file's own comment) into blocks[] in
-  // mock_position order, then renders and inserts just that one card's HTML into the DOM at the
-  // matching spot. No other card's markup is read or touched.
-  function insertSavedMockRowAsBlock(row) {
+  // Inserts a new, unsaved, client-only block at the chosen position -- no network call, no DB
+  // row. Deliberately never a full renderAllBlocks(). That would rebuild the whole container from
+  // blocks[] and, without first syncing every other currently-open card's unsaved DOM edits back
+  // into blocks[], would revert them to whatever was last synced -- the exact "review queue wiped
+  // down to one card" bug 3ea68ec fixed on the other page. Instead this splices the new block into
+  // blocks[] in mock_position order, then renders and inserts just that one card's HTML into the
+  // DOM at the matching spot. No other card's markup is read or touched.
+  function insertUnsavedMockBlock(position, subject) {
     const newBlock = {
-      id: 'db' + row.id,
-      question: row.question || '', option_a: row.option_a || '', option_b: row.option_b || '',
-      option_c: row.option_c || '', option_d: row.option_d || '',
-      correct_answer: (row.correct_answer || '').toLowerCase(),
-      question_type: row.question_type || 'mcq',
-      has_diagram: !!row.has_diagram, diagram_url: row.diagram_url || null,
-      option_a_diagram_url: row.option_a_diagram_url || null, option_b_diagram_url: row.option_b_diagram_url || null,
-      option_c_diagram_url: row.option_c_diagram_url || null, option_d_diagram_url: row.option_d_diagram_url || null,
-      year: row.year != null ? row.year : null, class_: row.class != null ? row.class : null,
-      chapter: row.chapter || null, source_tag: row.source_tag || null,
-      source_page: null, display_number: null,
-      subject: row.subject || null, mock_position: row.mock_position != null ? row.mock_position : null,
-      saved: true, savePending: false, needs_review: false, model_read: false, parse_confidence: null,
-      review_reason: null, crop_image_b64: null
+      id: 'b' + (blockIdSeq++),
+      question: '', option_a: '', option_b: '', option_c: '', option_d: '', correct_answer: '',
+      question_type: 'mcq', has_diagram: false, diagram_url: null,
+      option_a_diagram_url: null, option_b_diagram_url: null, option_c_diagram_url: null, option_d_diagram_url: null,
+      year: null, class_: null, chapter: null, source_tag: null, source_page: null, display_number: null,
+      subject, mock_position: position, addedViaPicker: true,
+      saved: false, savePending: false
     };
 
-    let insertAt = blocks.findIndex(b => b.mock_position != null && newBlock.mock_position != null && b.mock_position > newBlock.mock_position);
+    let insertAt = blocks.findIndex(b => b.mock_position != null && b.mock_position > newBlock.mock_position);
     if (insertAt === -1) insertAt = blocks.length;
     blocks.splice(insertAt, 0, newBlock);
 
     document.getElementById('summaryBar').style.display = 'flex';
     updateSummaryBar();
 
-    // Only touch the DOM if this row actually belongs in the tab currently on screen -- the
-    // modal's own free-position picker lets the admin type any free slot, which can land in a
+    // Only touch the DOM if this block actually belongs in the tab currently on screen -- the
+    // picker's own free-position field lets the admin type any free slot, which can land in a
     // different subject than the card the button was clicked from (e.g. "below" position 45 is
-    // Chemistry's 46, not Physics). The saved-row toast (mock-question-add.js) already confirms
-    // the save either way; refreshMockReviewStatus() below keeps the other tab's own count correct.
+    // Chemistry's 46, not Physics).
     const visibleNow = !mockReviewSubjectFilter || newBlock.subject === mockReviewSubjectFilter;
     if (visibleNow) {
       const list = visibleMockBlocks();
@@ -3371,7 +3455,7 @@
       const container = document.getElementById('blocksContainer');
       const emptyHint = container.querySelector('.empty-hint');
       if (emptyHint) emptyHint.remove();
-      const laterBlock = list.find(b => b.id !== newBlock.id && b.mock_position != null && newBlock.mock_position != null && b.mock_position > newBlock.mock_position);
+      const laterBlock = list.find(b => b.id !== newBlock.id && b.mock_position != null && b.mock_position > newBlock.mock_position);
       const anchorEl = laterBlock ? document.getElementById('block-' + laterBlock.id) : null;
       const bottomBar = container.querySelector('.bottom-save-bar');
       if (anchorEl) anchorEl.insertAdjacentHTML('beforebegin', html);
@@ -3380,11 +3464,7 @@
 
       const newEl = document.getElementById('block-' + newBlock.id);
       if (newEl) {
-        const classSel = document.getElementById('class-' + newBlock.id);
-        if (classSel && newBlock.class_ != null) classSel.value = String(newBlock.class_);
-        applyChapterHint(newBlock);
         newEl.querySelectorAll('.q-field textarea').forEach(autoResizeTextarea);
-        newEl.querySelectorAll('.q-field textarea').forEach(t => updateMathPreview(t.id));
         newEl.classList.add('q-just-added-flash');
         newEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
         setTimeout(() => newEl.classList.remove('q-just-added-flash'), 2000);
@@ -3393,11 +3473,61 @@
       }
     }
 
-    // The row is already in the database -- an in-memory duplicate-check entry keeps a second,
-    // immediate add from reading as "not a duplicate" against its own just-added sibling, same
-    // reasoning as saveBlock's own existingRowsFor(...).push() right after a successful save.
-    existingRowsFor(newBlock).push({ question: newBlock.question, chapter: newBlock.chapter, class: newBlock.class_ });
+    saveDraftNow();
+  }
 
+  // Saves a block created by insertUnsavedMockBlock through the dedicated add endpoint (never
+  // /admin/pyq-bulk-create -- that endpoint has no occupied-mock-position lock, see
+  // saveAllReviewed's own comment). subject/mock_position always come from the block object
+  // itself, never from the DOM, since this card renders them as read-only text, not inputs.
+  async function saveAddedMockBlock(id) {
+    const idx = findBlockIndex(id);
+    if (idx === -1) return;
+    const block = blocks[idx];
+    const fields = readBlockFromDom(id);
+    const btn = document.getElementById('save-btn-' + id);
+    const warnEl = document.getElementById('dup-warning-' + id);
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+    warnEl.textContent = '';
+    warnEl.className = 'q-dup-warning';
+
+    const result = await MockQuestionAdd.saveNewRow({
+      mockName: currentMockName, position: block.mock_position,
+      question: fields.question, option_a: fields.option_a, option_b: fields.option_b,
+      option_c: fields.option_c, option_d: fields.option_d, correct_answer: fields.correct_answer,
+      diagram_url: block.diagram_url, chapter: fields.chapter,
+      addEndpoint: '/admin/mock-question-add'
+    });
+    if (result.unauthorized) return logout();
+    if (!result.ok) {
+      btn.disabled = false;
+      btn.textContent = 'Save';
+      warnEl.textContent = 'Save failed: ' + result.error;
+      warnEl.className = 'q-dup-warning block';
+      return;
+    }
+
+    const row = result.row;
+    Object.assign(block, {
+      question: row.question || '', option_a: row.option_a || '', option_b: row.option_b || '',
+      option_c: row.option_c || '', option_d: row.option_d || '',
+      correct_answer: (row.correct_answer || '').toLowerCase(),
+      diagram_url: row.diagram_url || null, has_diagram: !!row.diagram_url, chapter: row.chapter || null,
+      subject: row.subject || block.subject, mock_position: row.mock_position != null ? row.mock_position : block.mock_position,
+      saved: true, savedAt: Date.now(), savePending: false
+    });
+
+    const list = visibleMockBlocks();
+    const displayIndex = list.findIndex(b => b.id === id) + 1;
+    const el = document.getElementById('block-' + id);
+    if (el) el.outerHTML = blockTemplate(block, displayIndex || list.length);
+    const newEl = document.getElementById('block-' + id);
+    if (newEl) {
+      newEl.querySelectorAll('.q-field textarea').forEach(autoResizeTextarea);
+      newEl.querySelectorAll('.q-field textarea').forEach(t => updateMathPreview(t.id));
+    }
+    updateSummaryBar();
     refreshMockReviewStatus();
     saveDraftNow();
   }
@@ -3591,7 +3721,10 @@
     const originalLabel = saveAllBtns.length ? saveAllBtns[0].textContent : 'Save All Reviewed';
     saveAllBtns.forEach(b => { b.disabled = true; b.textContent = 'Saving...'; });
     try {
-      const unsaved = blocks.filter(b => !b.saved);
+      // addedViaPicker blocks are excluded here on purpose -- /admin/pyq-bulk-create has no
+      // occupied-mock-position lock the way /admin/mock-question-add does, so these must only
+      // ever save through their own per-card Save button (saveAddedMockBlock).
+      const unsaved = blocks.filter(b => !b.saved && !b.addedViaPicker);
       if (unsaved.length === 0) return;
       const toSave = [];
       const skipped = [];
