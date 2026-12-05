@@ -308,8 +308,11 @@
       '" data-subject="">All Questions</button>';
     Object.keys(targets).forEach(function (s) {
       var isActive = activeSubject === s;
+      // "added" makes clear totals[s] counts rows present in the table (any review_status, not
+      // yet deleted), not rows a student can actually see -- that's approved[s] alone, right
+      // after it. Without the word, "3/45" used to read as "3 approved out of 45", which it never was.
       html += '<button type="button" class="mock-subject-tab' + (isActive ? ' active' : '') + '" data-subject="' + escapeHtml(s) + '">' +
-        escapeHtml(s) + ' ' + (totals[s] || 0) + '/' + targets[s] +
+        escapeHtml(s) + ' ' + (totals[s] || 0) + ' / ' + targets[s] + ' added' +
         ' <span class="mock-subject-tab-approved">- ' + (approved[s] || 0) + ' approved</span></button>';
     });
     container.innerHTML = html;

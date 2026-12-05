@@ -12487,6 +12487,51 @@ async def admin_pyq_delete(pyq_id: str, _: None = Depends(verify_admin)):
         print(f"ADMIN PYQ DELETE ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
 
+# Contractor-facing hard delete, scoped to the contractor's own blocks[]/fixRows "Remove" button
+# on admin-pdf-review.html/contractor-pdf-review.html -- restricted to rows this same role added
+# and that are still pending/needs_fix, so a contractor can clean up their own mistake but can
+# never touch another uploader's row or one an admin already approved (and may have already paid
+# for). The pre-checks read the row first (one extra round trip) rather than letting the DELETE
+# itself fail on a Supabase RLS/filter mismatch, so the rejection reason is always a clear
+# plain-string message, same convention every other endpoint in this file follows.
+@app.delete("/contractor/pyq-delete/{pyq_id}")
+async def contractor_pyq_delete(pyq_id: str, _: None = Depends(verify_contractor_pdf_review)):
+    try:
+        lookup = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+            params={"id": f"eq.{pyq_id}", "select": "id,uploaded_by,review_status,subject,language,uploader_name"}
+        )
+        if lookup.status_code >= 400:
+            return {"error": lookup.text}
+        rows = lookup.json()
+        if not rows:
+            return {"error": "Row not found"}
+        row = rows[0]
+        if row.get("uploaded_by") != "contractor":
+            return {"error": "You can only remove a question you added yourself."}
+        if row.get("review_status") == "approved":
+            return {"error": "This question has already been approved and can no longer be removed -- contact an admin."}
+        response = await async_client.delete(
+            f"{SUPABASE_URL}/rest/v1/pyq",
+            headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
+            params={"id": f"eq.{pyq_id}"}
+        )
+        if response.status_code >= 400:
+            return {"error": response.text}
+        deleted = response.json()
+        if not deleted:
+            return {"error": "Row not found"}
+        asyncio.create_task(_log_pyq_delete(deleted[0].get("id"), deleted[0].get("uploader_name")))
+        if deleted[0].get("subject"):
+            pair = {(deleted[0].get("subject"), deleted[0].get("language"))}
+            _invalidate_pyq_dup_caches(pair)
+            asyncio.create_task(_recheck_duplicate_flagged_rows(pair))
+        _invalidate_processed_pdfs_cache()
+        return {"success": True, "deleted": deleted[0]}
+    except Exception as e:
+        print(f"CONTRACTOR PYQ DELETE ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
 # ---------- Difficulty classification (Easy/Moderate/Difficult), cached permanently ----------
 # Computed once per question by DeepSeek-V4-Flash, never recomputed once the difficulty column
 # is set -- both the on-display path (/classify-difficulty) and the one-time sweep

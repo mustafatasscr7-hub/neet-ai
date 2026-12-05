@@ -5530,7 +5530,12 @@
     }
 
     async function deleteQuestion(id, btnEl) {
-      if (!(await showConfirmModal('Permanently delete this question from Supabase? (Ctrl+Z to undo right after)', { confirmLabel: 'Delete', danger: true }))) return;
+      // Same row lookup startEdit already uses -- only to word the confirm dialog, never sent anywhere.
+      const rowForConfirm = currentRows.find(r => r.id === id) || duplicateRowsMap[id] || reportedRowsMap[id];
+      const payNote = (rowForConfirm && rowForConfirm.uploader_name === CONTRACTOR_UPLOADER_NAME && rowForConfirm.review_status === 'approved')
+        ? ' This question was contractor-uploaded and already approved -- deleting it will affect their pay count.'
+        : '';
+      if (!(await showConfirmModal('Permanently delete this question from Supabase? (Ctrl+Z to undo right after)' + payNote, { confirmLabel: 'Delete', danger: true }))) return;
       const originalLabel = btnEl ? btnEl.textContent : null;
       if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Deleting...'; }
       const result = await deleteOneQuietly(id);

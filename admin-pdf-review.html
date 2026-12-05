@@ -3515,7 +3515,7 @@
       correct_answer: (row.correct_answer || '').toLowerCase(),
       diagram_url: row.diagram_url || null, has_diagram: !!row.diagram_url, chapter: row.chapter || null,
       subject: row.subject || block.subject, mock_position: row.mock_position != null ? row.mock_position : block.mock_position,
-      saved: true, savedAt: Date.now(), savePending: false
+      saved: true, savedAt: Date.now(), savePending: false, dbId: row.id
     });
 
     const list = visibleMockBlocks();
@@ -3533,14 +3533,44 @@
   }
 
   async function removeBlock(id) {
-    if (!(await showConfirmModal('Remove this question block?', { confirmLabel: 'Remove', danger: true }))) return;
     const idx = findBlockIndex(id);
     if (idx === -1) return;
-    blocks.splice(idx, 1);
+    const block = blocks[idx];
+    // block.dbId only exists once a Save actually wrote this block's row (see saveBlock/
+    // saveAllReviewed/saveAddedMockBlock) -- a block that's still unsaved was never in the
+    // database at all, so removing its card has always been correctly client-only. A saved
+    // block's row was silently left behind by this function before (it only ever spliced
+    // blocks[]), so the tab's live server-side counts kept showing it forever.
+    if (!block.dbId) {
+      if (!(await showConfirmModal('Remove this question block?', { confirmLabel: 'Remove', danger: true }))) return;
+      blocks.splice(idx, 1);
+      renderAllBlocks();
+      updateSummaryBar();
+      document.getElementById('summaryBar').style.display = blocks.length ? 'flex' : 'none';
+      saveDraftNow(); // immediate, not debounced -- blocks.length===0 here means the draft should clear right away, not linger for 2.5s
+      return;
+    }
+    if (!(await showConfirmModal(
+      'Permanently delete this question from the database? This cannot be undone. If it was contractor-uploaded and already approved, this may affect their pay count.',
+      { confirmLabel: 'Delete', danger: true }
+    ))) return;
+    try {
+      const res = await fetch(`${API_BASE}/admin/pyq-delete/${block.dbId}`, { method: 'DELETE', headers: authHeaders() });
+      if (res.status === 401) return logout();
+      const data = await res.json();
+      if (!res.ok || data.error) { alert('Delete failed: ' + (data.error || res.status)); return; }
+    } catch (e) {
+      alert('Delete failed -- check connection, then try again.');
+      return;
+    }
+    const freshIdx = findBlockIndex(id);
+    if (freshIdx === -1) return;
+    blocks.splice(freshIdx, 1);
     renderAllBlocks();
     updateSummaryBar();
     document.getElementById('summaryBar').style.display = blocks.length ? 'flex' : 'none';
-    saveDraftNow(); // immediate, not debounced -- blocks.length===0 here means the draft should clear right away, not linger for 2.5s
+    saveDraftNow();
+    if (mockMode) refreshMockReviewStatus(); // this subject's N/target just shrank by one
   }
 
   // Confirms first, matching removeBlock above -- both already confirm() for a
@@ -3674,6 +3704,7 @@
       }
       block.saved = true;
       block.savedAt = Date.now();
+      block.dbId = data.created[0].id; // real pyq row id -- removeBlock needs this to actually delete on Remove
       existingRowsFor(block).push({ question: fields.question, chapter: fields.chapter, class: fields.class_ });
       btn.textContent = 'Saved';
       const badgeEl = document.getElementById('saved-badge-' + id);
@@ -3766,11 +3797,12 @@
         if (!res.ok) { alert('Bulk save failed: ' + await describeHttpError(res)); return; }
         const data = await res.json();
         if (data.error) { alert('Bulk save failed: ' + data.error); return; }
-        toSave.forEach(t => {
+        toSave.forEach((t, i) => {
           const block = blocks[findBlockIndex(t.id)];
           if (!block) return;
           block.saved = true;
           block.savedAt = Date.now();
+          block.dbId = data.created[i] && data.created[i].id; // removeBlock needs this to actually delete on Remove
           existingRowsFor(block).push({ question: t.payload.question, chapter: t.payload.chapter, class: t.payload.class_ });
           const btn = document.getElementById('save-btn-' + t.id);
           if (btn) { btn.textContent = 'Saved'; btn.disabled = true; }
