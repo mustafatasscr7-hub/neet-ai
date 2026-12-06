@@ -2645,13 +2645,25 @@
     }
   }
 
+  // Mock mode's Q-label is always derived from this card's own mock_position (1-180), never from
+  // a display-order index -- an index drawn from position-in-array/position-in-filtered-list
+  // changes every time another card is added/removed/sorted elsewhere on screen, which is exactly
+  // what made two different mock cards both show "Q1" after Add above/below. PYQ/NCERT mode keeps
+  // its own separate, editable display_number (printed-in-PDF numbering, unrelated to any slot).
+  function mockQNumberLabel(position) {
+    return (position != null && position >= 1 && position <= 180) ? 'Q' + position : 'Q-';
+  }
+
   function blockTemplate(block, displayIndex) {
     if (block.addedViaPicker && !block.saved) return unsavedMockBlockHtml(block, displayIndex);
     const b = block;
     return `
     <div class="q-block${b.saved ? ' is-saved' : ''}${b.needs_review ? ' is-flagged' : ''}" id="block-${b.id}" data-id="${b.id}">
       <div class="q-block-header">
-        <span class="q-number">Q<input type="text" id="qnum-${b.id}" value="${escapeHtml(b.display_number != null ? b.display_number : String(displayIndex))}" onchange="setQNumber('${b.id}')" title="Edit to match the actual question number in the PDF, if it drifted from the auto count" style="width:34px;background:transparent;border:none;border-bottom:1px dashed #4f8ef780;color:#4f8ef7;font-weight:700;font-size:13px;font-family:'Inter',sans-serif;padding:0 0 1px 2px;"/></span>
+        ${mockMode
+          ? `<span class="q-number" id="qnum-${b.id}">${mockQNumberLabel(b.mock_position)}</span>`
+          : `<span class="q-number">Q<input type="text" id="qnum-${b.id}" value="${escapeHtml(b.display_number != null ? b.display_number : String(displayIndex))}" onchange="setQNumber('${b.id}')" title="Edit to match the actual question number in the PDF, if it drifted from the auto count" style="width:34px;background:transparent;border:none;border-bottom:1px dashed #4f8ef780;color:#4f8ef7;font-weight:700;font-size:13px;font-family:'Inter',sans-serif;padding:0 0 1px 2px;"/></span>`
+        }
         ${b.has_diagram ? '<span class="q-diagram-badge">Diagram</span>' : ''}
         ${currentLanguage === 'hi' ? '<span class="q-language-badge">Hindi</span>' : ''}
         ${b.model_read ? '<span class="q-model-read-badge" title="This question was flagged by the deterministic scan, then re-read from its own source image by Gemini Vision">Model-read</span>' : ''}
@@ -2678,7 +2690,7 @@
           </select>
         </div>
         <div class="q-field"><label>Position (1-180)</label>
-          <input type="number" min="1" max="180" id="position-${b.id}" value="${b.mock_position != null ? b.mock_position : ''}"/>
+          <input type="number" min="1" max="180" id="position-${b.id}" value="${b.mock_position != null ? b.mock_position : ''}" oninput="refreshMockQLabel('${b.id}')"/>
         </div>
       </div>
       ${b.review_reason ? `<div class="q-dup-warning warn" style="display:block;">${escapeHtml(b.review_reason)}</div>` : ''}
@@ -2792,7 +2804,7 @@
     return `
     <div class="q-block" id="block-${b.id}" data-id="${b.id}">
       <div class="q-block-header">
-        <span class="q-number">Q${displayIndex}</span>
+        <span class="q-number" id="qnum-${b.id}">${mockQNumberLabel(b.mock_position)}</span>
         <span class="mqa-unsaved-badge">Unsaved</span>
         <span style="font-size:11px;color:#888;margin-left:6px;">${escapeHtml(b.subject || '')} &middot; position ${b.mock_position}</span>
         <div class="q-block-actions">
@@ -3102,6 +3114,17 @@
     if (idx === -1) return;
     const val = document.getElementById('qnum-' + id).value.trim();
     blocks[idx].display_number = val || null;
+  }
+
+  // Live-updates just this one mock card's own Q-number span as the admin types into its
+  // Position field -- touches only this one element, never renderAllBlocks(), so no other card's
+  // in-progress edits/focus/unsaved state is disturbed.
+  function refreshMockQLabel(id) {
+    const span = document.getElementById('qnum-' + id);
+    if (!span) return;
+    const posInput = document.getElementById('position-' + id);
+    const pos = posInput && posInput.value ? parseInt(posInput.value, 10) : NaN;
+    span.textContent = mockQNumberLabel(Number.isFinite(pos) ? pos : null);
   }
 
   function toggleDiagramSlot(id) {

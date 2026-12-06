@@ -186,7 +186,7 @@ _INJECT_BLOCK_JS = """
 """
 
 
-def test_pdf_review_tabs_and_sequential_adds(server, sync_playwright):
+def _admin_pdf_review_routes(server):
     from fastapi.responses import HTMLResponse, Response
 
     def routes(base):
@@ -224,7 +224,11 @@ def test_pdf_review_tabs_and_sequential_adds(server, sync_playwright):
                 return _serve
             server.app.add_api_route("/" + name, _make_binary(), methods=["GET"])
 
-    base, uv_server, thread, run_on_server_loop = _start_server(server, routes)
+    return routes
+
+
+def test_pdf_review_tabs_and_sequential_adds(server, sync_playwright):
+    base, uv_server, thread, run_on_server_loop = _start_server(server, _admin_pdf_review_routes(server))
     try:
         # Defensive: a previous crashed run could have left rows behind under this fixed name
         # (unlike the uuid-suffixed names the other mock tests use, the task asks for this exact
@@ -403,6 +407,119 @@ def test_pdf_review_tabs_and_sequential_adds(server, sync_playwright):
         _stop_server(server, uv_server, thread, run_on_server_loop)
 
 
+# Regression test for the "Q#" header label on each scanned-block card showing the wrong number
+# (e.g. two different cards both showing "Q1") because it used to be computed from the card's
+# position in whichever array/list was being rendered, not from its own mock_position. Positions
+# below are deliberately non-sequential with array/insertion order (16 then 17, matching the
+# original bug report) to prove the label can't be coming from either one.
+def test_qnumber_label_tracks_mock_position(server, sync_playwright):
+    mock_name = "ZZ Test Qnum Labels"
+    base, uv_server, thread, run_on_server_loop = _start_server(server, _admin_pdf_review_routes(server))
+    try:
+        run_on_server_loop(cleanup(server, mock_name))
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(color_scheme="dark")
+            page = context.new_page()
+
+            console_errors = []
+            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            page.on("pageerror", lambda exc: console_errors.append(str(exc)))
+
+            page.add_init_script(f"sessionStorage.setItem('admin_key', {server.ADMIN_PASSWORD!r});")
+            page.goto(f"{base}/admin-pdf-review.html")
+            page.wait_for_selector("#dashboard", state="visible", timeout=15000)
+
+            page.evaluate(
+                "(m) => { mockMode = true; currentMockName = m; document.getElementById('mockNameInput').value = m; "
+                "blocks = []; document.getElementById('summaryBar').style.display = 'flex'; }",
+                mock_name,
+            )
+            page.evaluate(_INJECT_BLOCK_JS, {
+                "id": "p16", "question": "Pos 16", "option_a": "a", "option_b": "b", "option_c": "c", "option_d": "d",
+                "correct_answer": "b", "subject": "Physics", "mock_position": 16, "saved": True,
+            })
+            page.evaluate(_INJECT_BLOCK_JS, {
+                "id": "p17", "question": "Pos 17", "option_a": "a", "option_b": "b", "option_c": "c", "option_d": "d",
+                "correct_answer": "b", "subject": "Physics", "mock_position": 17, "saved": True,
+            })
+            page.evaluate("renderAllBlocks(); refreshMockReviewStatus();")
+            page.wait_for_function("document.querySelectorAll('.q-block').length === 2", timeout=10000)
+
+            def qlabel(block_id):
+                return page.evaluate(f"document.getElementById('qnum-{block_id}').textContent")
+
+            check("card at position 16 is labelled Q16, not Q1 (array index)", qlabel("p16") == "Q16", qlabel("p16"))
+            check("card at position 17 is labelled Q17, not Q2 (array index)", qlabel("p17") == "Q17", qlabel("p17"))
+
+            # ---- Add above on p16 (candidate 15) ----
+            page.evaluate('document.getElementById("block-p16").querySelector(\'button[onclick*="openMockAddAboveForBlock"]\').click()')
+            page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
+            page.wait_for_function("document.getElementById('mqaPosition').value === '15'", timeout=5000)
+            page.click("#mqaInsert")
+            page.wait_for_selector("#mqaOverlay", state="hidden", timeout=5000)
+            page.wait_for_selector(".q-just-added-flash", timeout=10000)
+            above_id = page.evaluate("document.querySelector('.q-just-added-flash').id").removeprefix("block-")
+
+            check("newly inserted card above is labelled Q15 (its own position), not Q1",
+                  qlabel(above_id) == "Q15", qlabel(above_id))
+            check("neighbour p16's label is still correct after Add above", qlabel("p16") == "Q16", qlabel("p16"))
+            check("neighbour p17's label is still correct after Add above", qlabel("p17") == "Q17", qlabel("p17"))
+
+            # Unsaved edit on a different card -- must survive every action below (no full re-render
+            # of the card list is allowed to stomp it).
+            page.fill("#q-text-p17", "Unsaved edit on p17 that must survive")
+
+            # ---- Add below on p17 (candidate 18) ----
+            page.evaluate('document.getElementById("block-p17").querySelector(\'button[onclick*="openMockAddBelowForBlock"]\').click()')
+            page.wait_for_selector("#mqaOverlay", state="visible", timeout=5000)
+            page.wait_for_function("document.getElementById('mqaPosition').value === '18'", timeout=5000)
+            page.click("#mqaInsert")
+            page.wait_for_selector("#mqaOverlay", state="hidden", timeout=5000)
+            page.wait_for_function("document.querySelectorAll('.q-block').length === 4", timeout=10000)
+            below_id = page.evaluate(
+                f"[...document.querySelectorAll('.q-block')].map(e => e.id).find("
+                f"i => i !== 'block-p16' && i !== 'block-p17' && i !== 'block-{above_id}')"
+            ).removeprefix("block-")
+
+            check("newly inserted card below is labelled Q18 (its own position)", qlabel(below_id) == "Q18", qlabel(below_id))
+            check("earlier unsaved edit on p17 survived the second add (no full re-render stomped it)",
+                  page.evaluate("document.getElementById('q-text-p17').value") == "Unsaved edit on p17 that must survive")
+
+            # ---- editing a saved card's Position field live-updates just its own label ----
+            page.fill("#position-p16", "20")
+            check("editing p16's Position field live-updates its own label to Q20", qlabel("p16") == "Q20", qlabel("p16"))
+            check("p17's label is unaffected by editing a different card's position", qlabel("p17") == "Q17", qlabel("p17"))
+            check("p17's unsaved text edit is still untouched after editing p16's position",
+                  page.evaluate("document.getElementById('q-text-p17').value") == "Unsaved edit on p17 that must survive")
+
+            page.fill("#position-p16", "")
+            check("a blank position shows 'Q-', not a wrong number", qlabel("p16") == "Q-", qlabel("p16"))
+            page.fill("#position-p16", "999")
+            check("an out-of-range position shows 'Q-', not a wrong number", qlabel("p16") == "Q-", qlabel("p16"))
+            page.fill("#position-p16", "16")
+            check("restoring a valid position restores the correct label", qlabel("p16") == "Q16", qlabel("p16"))
+
+            # ---- remove relabels correctly (full list re-render from the fixed template) ----
+            page.evaluate(f'document.getElementById("block-{above_id}").querySelector(\'button[onclick*="removeBlock"]\').click()')
+            page.wait_for_selector(".confirm-modal-ok", state="visible", timeout=5000)
+            page.click(".confirm-modal-ok")
+            page.wait_for_function("document.querySelectorAll('.q-block').length === 3", timeout=10000)
+            check("p16 still labelled Q16 after removing its neighbour", qlabel("p16") == "Q16", qlabel("p16"))
+            check("p17 still labelled Q17 after removing a different card", qlabel("p17") == "Q17", qlabel("p17"))
+            check("the remaining added-below card is still labelled Q18 after a remove elsewhere",
+                  qlabel(below_id) == "Q18", qlabel(below_id))
+            check("p17's unsaved text edit survived the remove", page.evaluate("document.getElementById('q-text-p17').value") == "Unsaved edit on p17 that must survive")
+
+            check("no console errors through all actions", console_errors == [], console_errors)
+
+            browser.close()
+    finally:
+        run_on_server_loop(cleanup(server, mock_name))
+        _stop_server(server, uv_server, thread, run_on_server_loop)
+
+
 def main():
     try:
         from playwright.sync_api import sync_playwright
@@ -420,6 +537,9 @@ def main():
 
     print("# Mock review subject tabs + sequential adds (admin-pdf-review.html)")
     test_pdf_review_tabs_and_sequential_adds(server, sync_playwright)
+
+    print("# Mock review Q-number label tracks mock_position, not array index (admin-pdf-review.html)")
+    test_qnumber_label_tracks_mock_position(server, sync_playwright)
 
     print(f"\n{len(_passed)} passed, {len(_failed)} failed")
     if _failed:
