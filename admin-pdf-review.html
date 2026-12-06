@@ -2687,29 +2687,29 @@
       ` : ''}
 
       <div class="q-field">
-        <div class="q-field-label-row"><label>Question</label><button type="button" class="formula-btn" onclick="openFormulaEditor('q-text-${b.id}')">∑ Formula</button></div>
+        <div class="q-field-label-row"><label>Question</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
         <textarea id="q-text-${b.id}" rows="3" oninput="onQuestionTextInput('${b.id}'); autoResizeTextarea(this); updateMathPreview('q-text-${b.id}')">${escapeHtml(b.question)}</textarea>
         <div class="math-preview" id="q-text-${b.id}-preview"></div>
       </div>
 
       <div class="q-options-grid">
         <div class="q-field">
-          <div class="q-field-label-row"><label>Option A</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-a-${b.id}')">∑ Formula</button></div>
+          <div class="q-field-label-row"><label>Option A</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
           <textarea id="opt-a-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-a-${b.id}')">${escapeHtml(b.option_a)}</textarea>
           <div class="math-preview" id="opt-a-${b.id}-preview"></div>
         </div>
         <div class="q-field">
-          <div class="q-field-label-row"><label>Option B</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-b-${b.id}')">∑ Formula</button></div>
+          <div class="q-field-label-row"><label>Option B</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
           <textarea id="opt-b-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-b-${b.id}')">${escapeHtml(b.option_b)}</textarea>
           <div class="math-preview" id="opt-b-${b.id}-preview"></div>
         </div>
         <div class="q-field">
-          <div class="q-field-label-row"><label>Option C</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-c-${b.id}')">∑ Formula</button></div>
+          <div class="q-field-label-row"><label>Option C</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
           <textarea id="opt-c-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-c-${b.id}')">${escapeHtml(b.option_c)}</textarea>
           <div class="math-preview" id="opt-c-${b.id}-preview"></div>
         </div>
         <div class="q-field q-field-last-option">
-          <div class="q-field-label-row"><label>Option D</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-d-${b.id}')">∑ Formula</button></div>
+          <div class="q-field-label-row"><label>Option D</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
           <textarea id="opt-d-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-d-${b.id}')">${escapeHtml(b.option_d)}</textarea>
           <div class="math-preview" id="opt-d-${b.id}-preview"></div>
         </div>
@@ -2807,29 +2807,29 @@
       <input type="hidden" id="position-${b.id}" value="${b.mock_position}">
 
       <div class="q-field">
-        <div class="q-field-label-row"><label>Question</label><button type="button" class="formula-btn" onclick="openFormulaEditor('q-text-${b.id}')">∑ Formula</button></div>
+        <div class="q-field-label-row"><label>Question</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
         <textarea id="q-text-${b.id}" rows="3" oninput="autoResizeTextarea(this); updateMathPreview('q-text-${b.id}')">${escapeHtml(b.question)}</textarea>
         <div class="math-preview" id="q-text-${b.id}-preview"></div>
       </div>
 
       <div class="q-options-grid">
         <div class="q-field">
-          <div class="q-field-label-row"><label>Option A</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-a-${b.id}')">∑ Formula</button></div>
+          <div class="q-field-label-row"><label>Option A</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
           <textarea id="opt-a-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-a-${b.id}')">${escapeHtml(b.option_a)}</textarea>
           <div class="math-preview" id="opt-a-${b.id}-preview"></div>
         </div>
         <div class="q-field">
-          <div class="q-field-label-row"><label>Option B</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-b-${b.id}')">∑ Formula</button></div>
+          <div class="q-field-label-row"><label>Option B</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
           <textarea id="opt-b-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-b-${b.id}')">${escapeHtml(b.option_b)}</textarea>
           <div class="math-preview" id="opt-b-${b.id}-preview"></div>
         </div>
         <div class="q-field">
-          <div class="q-field-label-row"><label>Option C</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-c-${b.id}')">∑ Formula</button></div>
+          <div class="q-field-label-row"><label>Option C</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
           <textarea id="opt-c-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-c-${b.id}')">${escapeHtml(b.option_c)}</textarea>
           <div class="math-preview" id="opt-c-${b.id}-preview"></div>
         </div>
         <div class="q-field q-field-last-option">
-          <div class="q-field-label-row"><label>Option D</label><button type="button" class="formula-btn" onclick="openFormulaEditor('opt-d-${b.id}')">∑ Formula</button></div>
+          <div class="q-field-label-row"><label>Option D</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
           <textarea id="opt-d-${b.id}" rows="1" oninput="autoResizeTextarea(this); updateMathPreview('opt-d-${b.id}')">${escapeHtml(b.option_d)}</textarea>
           <div class="math-preview" id="opt-d-${b.id}-preview"></div>
         </div>
@@ -2935,14 +2935,21 @@
 
   // One shared <math-field> instance for all fields, not one per field -- remembers which
   // textarea + cursor position it was opened for, so "Insert" always lands in the right spot
-  // regardless of which of the 5 "∑ Formula" buttons triggered it.
-  let formulaEditorTarget = null; // { fieldId, selectionStart, selectionEnd }
+  // regardless of which of the 5 "∑ Formula" buttons triggered it. Takes the clicked button
+  // element itself (not an id string) and locates its own field's textarea via
+  // .closest('.q-field'), same defensive pattern admin-pyq-preview.html's own
+  // openFormulaEditor already uses -- this can never resolve to a different card's field even
+  // if a block id were ever duplicated on screen. A plain id string is still accepted for any
+  // caller with no .q-field wrapper to walk up to.
+  let formulaEditorTarget = null; // { textarea, selectionStart, selectionEnd }
 
-  function openFormulaEditor(fieldId) {
-    const textarea = document.getElementById(fieldId);
+  function openFormulaEditor(target) {
+    const textarea = typeof target === 'string'
+      ? document.getElementById(target)
+      : target.closest('.q-field').querySelector('textarea');
     if (!textarea) return;
     formulaEditorTarget = {
-      fieldId,
+      textarea,
       selectionStart: textarea.selectionStart,
       selectionEnd: textarea.selectionEnd
     };
@@ -2959,8 +2966,7 @@
 
   function confirmFormulaInsert() {
     if (!formulaEditorTarget) return;
-    const { fieldId, selectionStart, selectionEnd } = formulaEditorTarget;
-    const textarea = document.getElementById(fieldId);
+    const { textarea, selectionStart, selectionEnd } = formulaEditorTarget;
     const latex = document.getElementById('formulaMathfield').value.trim();
     if (!textarea || !latex) { closeFormulaEditor(); return; }
     const insertText = '$$' + latex + '$$';
@@ -2969,11 +2975,12 @@
     const newCursorPos = selectionStart + insertText.length;
     textarea.focus();
     textarea.setSelectionRange(newCursorPos, newCursorPos);
-    autoResizeTextarea(textarea);
-    updateMathPreview(fieldId);
-    // Keep in-memory duplicate-check state in sync with a manually-inserted formula, same as
-    // any other typed edit to the question textarea (options don't feed the dup checker).
-    if (fieldId.startsWith('q-text-')) onQuestionTextInput(fieldId.replace('q-text-', ''));
+    // Dispatching a real 'input' event (instead of calling autoResizeTextarea/updateMathPreview/
+    // onQuestionTextInput by hand) re-runs this field's own oninput handler exactly as if the
+    // admin had typed the formula -- autosave's delegated listener on #blocksContainer and the
+    // duplicate-checker both depend on seeing that event, same as for any other typed edit, and
+    // setting .value directly fires no native event on its own.
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
     closeFormulaEditor();
   }
 
