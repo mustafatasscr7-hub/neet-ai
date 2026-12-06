@@ -82,6 +82,15 @@
   .totals-row { display: flex; gap: 18px; font-size: 12px; color: #888; margin-bottom: 12px; flex-wrap: wrap; }
   .totals-row b { color: #ececec; }
 
+  .filter-row { display: flex; gap: 14px; margin-bottom: 14px; flex-wrap: wrap; align-items: flex-end; }
+  .filter-row .q-field { min-width: 140px; margin-bottom: 0; }
+
+  tr.chapter-group-header { cursor: default; }
+  tr.chapter-group-header:hover { background: #151515; }
+  tr.chapter-group-header td { background: #151515; padding: 8px 12px; border-bottom: 1px solid #1e1e1e; }
+  .group-title { color: #ececec; font-weight: 700; font-size: 12px; }
+  .group-meta { color: #666; font-size: 11px; margin-left: 10px; }
+
   .table-wrap { background: #0d0d0d; border: 1px solid #1e1e1e; border-radius: 8px; overflow-x: auto; }
   table { width: 100%; min-width: 680px; border-collapse: collapse; font-size: 13px; }
   thead th { text-align: left; padding: 10px 12px; border-bottom: 1px solid #1e1e1e; color: #888; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
@@ -309,6 +318,25 @@
       <span id="allPendingKeywordsSummary"></span>
     </div>
     <div id="allPendingKeywordsResults"></div>
+    <div class="filter-row">
+      <div class="q-field">
+        <label>Subject</label>
+        <select id="chapterFilterSubject" onchange="renderChapters(_lastChaptersList)">
+          <option value="All">All</option>
+          <option value="Physics">Physics</option>
+          <option value="Chemistry">Chemistry</option>
+          <option value="Biology">Biology</option>
+        </select>
+      </div>
+      <div class="q-field">
+        <label>Class</label>
+        <select id="chapterFilterClass" onchange="renderChapters(_lastChaptersList)">
+          <option value="All">All</option>
+          <option value="11">11</option>
+          <option value="12">12</option>
+        </select>
+      </div>
+    </div>
     <div class="table-wrap">
       <table>
         <thead>
@@ -1986,13 +2014,14 @@
     try { return new Date(iso).toLocaleDateString(); } catch (e) { return iso; }
   }
 
-  function renderChapters(chapters) {
-    const tbody = document.getElementById('chaptersTableBody');
-    if (chapters.length === 0) {
-      tbody.innerHTML = '<tr class="empty-row"><td colspan="8">No NCERT chapters loaded yet.</td></tr>';
-      return;
-    }
-    tbody.innerHTML = chapters.map((c, i) => `
+  // Group order for the "Loaded chapters" table: Physics, Chemistry, Biology, then Class 11
+  // before Class 12 inside each subject. Matches NCERT_CONTENT_SUBJECTS/NCERT_CONTENT_CLASSES
+  // in server.py (the only values a chapter can actually be saved with).
+  const CHAPTER_GROUP_SUBJECTS = ['Physics', 'Chemistry', 'Biology'];
+  const CHAPTER_GROUP_CLASSES = ['11', '12'];
+
+  function renderChapterRow(c) {
+    return `
       <tr onclick="openChapterDetail('${encodeURIComponent(c.class)}','${encodeURIComponent(c.subject)}','${encodeURIComponent(c.chapter)}')">
         <td>${escapeHtml(c.class)}</td>
         <td><span class="subject-chip ${escapeHtml(c.subject)}">${escapeHtml(c.subject)}</span></td>
@@ -2002,8 +2031,42 @@
         <td><span class="kw-badge ${c.keywords_done === c.section_count ? 'done' : 'pending'}" onclick="event.stopPropagation(); onKeywordsBadgeClick('${encodeURIComponent(c.class)}','${encodeURIComponent(c.subject)}','${encodeURIComponent(c.chapter)}', ${c.section_count - c.keywords_done})">${c.keywords_done}/${c.section_count}${c.keywords_done < c.section_count ? ' keywords pending' : ' keywords'}</span></td>
         <td>${formatDate(c.created_at)}</td>
         <td><button type="button" class="action-btn danger" onclick="event.stopPropagation(); deleteChapter('${encodeURIComponent(c.class)}','${encodeURIComponent(c.subject)}','${encodeURIComponent(c.chapter)}')">Delete</button></td>
-      </tr>
-    `).join('');
+      </tr>`;
+  }
+
+  function renderChapterGroupHeader(subject, cls, group) {
+    const words = group.reduce((sum, c) => sum + (c.total_words || 0), 0);
+    return `
+      <tr class="chapter-group-header">
+        <td colspan="8">
+          <span class="group-title">${escapeHtml(subject)} - Class ${escapeHtml(cls)}</span>
+          <span class="group-meta">${group.length} chapter${group.length === 1 ? '' : 's'}, ${group.reduce((sum, c) => sum + (c.section_count || 0), 0)} section${group.reduce((sum, c) => sum + (c.section_count || 0), 0) === 1 ? '' : 's'}, ${words} word${words === 1 ? '' : 's'}</span>
+        </td>
+      </tr>`;
+  }
+
+  function renderChapters(chapters) {
+    const tbody = document.getElementById('chaptersTableBody');
+    const subjectFilter = document.getElementById('chapterFilterSubject')?.value || 'All';
+    const classFilter = document.getElementById('chapterFilterClass')?.value || 'All';
+    const filtered = chapters.filter(c =>
+      (subjectFilter === 'All' || c.subject === subjectFilter) &&
+      (classFilter === 'All' || String(c.class) === classFilter)
+    );
+    if (filtered.length === 0) {
+      tbody.innerHTML = `<tr class="empty-row"><td colspan="8">${chapters.length === 0 ? 'No NCERT chapters loaded yet.' : 'No chapters match this filter.'}</td></tr>`;
+      return;
+    }
+    let html = '';
+    for (const subject of CHAPTER_GROUP_SUBJECTS) {
+      for (const cls of CHAPTER_GROUP_CLASSES) {
+        // filter() preserves chapters' existing order (newest-first, from the server) within the group.
+        const group = filtered.filter(c => c.subject === subject && String(c.class) === cls);
+        if (!group.length) continue;
+        html += renderChapterGroupHeader(subject, cls, group) + group.map(renderChapterRow).join('');
+      }
+    }
+    tbody.innerHTML = html;
   }
 
   async function deleteChapter(clsEnc, subjectEnc, chapterEnc) {
