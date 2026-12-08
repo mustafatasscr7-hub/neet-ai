@@ -181,9 +181,9 @@ def test_admin_tabs_and_sequential_adds(server, sync_playwright):
             page.wait_for_function("document.querySelectorAll('.mock-subject-tab').length === 4", timeout=10000)
             tabs = page.evaluate("[...document.querySelectorAll('.mock-subject-tab')].map(b => b.textContent.trim())")
             check("four subject tabs rendered", len(tabs) == 4, tabs)
-            check("Physics tab shows 2/45 with 1 approved", "Physics 2/45" in tabs[1] and "1 approved" in tabs[1], tabs)
-            check("Chemistry tab shows 1/45 with 0 approved", "Chemistry 1/45" in tabs[2] and "0 approved" in tabs[2], tabs)
-            check("Biology tab shows 0/90 with 0 approved", "Biology 0/90" in tabs[3] and "0 approved" in tabs[3], tabs)
+            check("Physics tab shows 2 / 45 added with 1 approved", "Physics 2 / 45 added" in tabs[1] and "1 approved" in tabs[1], tabs)
+            check("Chemistry tab shows 1 / 45 added with 0 approved", "Chemistry 1 / 45 added" in tabs[2] and "0 approved" in tabs[2], tabs)
+            check("Biology tab shows 0 / 90 added with 0 approved", "Biology 0 / 90 added" in tabs[3] and "0 approved" in tabs[3], tabs)
             check("All Questions tab is active by default", page.evaluate("document.querySelectorAll('.mock-subject-tab')[0].classList.contains('active')"))
 
             page.evaluate("[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).click()")
@@ -245,7 +245,7 @@ def test_admin_tabs_and_sequential_adds(server, sync_playwright):
             check("A opens in edit mode right after its own save (q-save-btn present)",
                   page.evaluate(f"!!document.getElementById('q-card-{a_id}').querySelector('.q-save-btn')"))
             page.wait_for_function(
-                "[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent.includes('3/45')",
+                "[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent.includes('3 / 45 added')",
                 timeout=10000,
             )
             check("tab counts updated live after adding A, no reload", True)
@@ -265,7 +265,7 @@ def test_admin_tabs_and_sequential_adds(server, sync_playwright):
             positions = page.evaluate("[...document.querySelectorAll('.question-card .q-admin-id')].map(e => e.textContent)")
             check("A appears before B in the list (position order)", positions.index(a_id) < positions.index(b_id), positions)
             page.wait_for_function(
-                "[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent.includes('4/45')",
+                "[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent.includes('4 / 45 added')",
                 timeout=10000,
             )
             check("tab counts reflect both adds live, no reload", True)

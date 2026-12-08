@@ -287,9 +287,9 @@ def test_pdf_review_tabs_and_sequential_adds(server, sync_playwright):
             page.wait_for_function("document.querySelectorAll('.mock-subject-tab').length === 4", timeout=10000)
             tabs = page.evaluate("[...document.querySelectorAll('.mock-subject-tab')].map(b => b.textContent.trim())")
             check("four subject tabs rendered", len(tabs) == 4, tabs)
-            check("Physics tab shows 2/45 with 1 approved", "Physics 2/45" in tabs[1] and "1 approved" in tabs[1], tabs)
-            check("Chemistry tab shows 1/45 with 0 approved", "Chemistry 1/45" in tabs[2] and "0 approved" in tabs[2], tabs)
-            check("Biology tab shows 0/90 with 0 approved", "Biology 0/90" in tabs[3] and "0 approved" in tabs[3], tabs)
+            check("Physics tab shows 2 / 45 added with 1 approved", "Physics 2 / 45 added" in tabs[1] and "1 approved" in tabs[1], tabs)
+            check("Chemistry tab shows 1 / 45 added with 0 approved", "Chemistry 1 / 45 added" in tabs[2] and "0 approved" in tabs[2], tabs)
+            check("Biology tab shows 0 / 90 added with 0 approved", "Biology 0 / 90 added" in tabs[3] and "0 approved" in tabs[3], tabs)
             check("All Questions tab is active by default", page.evaluate("document.querySelectorAll('.mock-subject-tab')[0].classList.contains('active')"))
             gaps_text = page.evaluate("document.getElementById('mockReviewGapsNote').textContent")
             check("Missing positions note shows", gaps_text.startswith("Missing positions:") and "2" in gaps_text, gaps_text)
@@ -353,7 +353,7 @@ def test_pdf_review_tabs_and_sequential_adds(server, sync_playwright):
             check("A's diagram checkbox is checked (image persisted)", page.evaluate(f"document.getElementById('hasdiagram-{a_id}').checked") is True)
             check("A shows an uploaded diagram preview image", page.evaluate(f"!!document.querySelector('#diagram-preview-{a_id} img')"))
             page.wait_for_function(
-                "[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent.includes('3/45')",
+                "[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent.includes('3 / 45 added')",
                 timeout=10000,
             )
             check("tab counts updated live after add A, no reload", True)
@@ -378,11 +378,11 @@ def test_pdf_review_tabs_and_sequential_adds(server, sync_playwright):
             positions = page.evaluate("[...document.querySelectorAll('.q-block input[id^=\\'position-\\']')].map(i => i.value)")
             check("all 4 Physics cards appear in mock_position order", positions == ["1", "2", "3", "4"], positions)
             page.wait_for_function(
-                "[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent.includes('4/45')",
+                "[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent.includes('4 / 45 added')",
                 timeout=10000,
             )
             approved_text = page.evaluate("[...document.querySelectorAll('.mock-subject-tab')].find(b => b.textContent.includes('Physics')).textContent")
-            check("tab counts reflect both adds live, no reload", "4/45" in approved_text)
+            check("tab counts reflect both adds live, no reload", "4 / 45 added" in approved_text)
             check("approved count unchanged by plain adds (still 1 approved)", "1 approved" in approved_text, approved_text)
 
             # ---- a quick double click on the card's own Save button must not create a duplicate row ----
