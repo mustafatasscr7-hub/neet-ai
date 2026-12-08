@@ -88,6 +88,63 @@ def _normalize_ws(text):
     return re.sub(r"\s+", " ", text or "").strip()
 
 
+# _build_prompt asks the model to write every root as LaTeX ($\sqrt{2}$), but it sometimes writes
+# the bare word "sqrt" as plain text instead (e.g. "sqrt(2)" or "sqrt 2") -- confirmed live in
+# ~7/180 rows on the real sample (MockTest1.pdf). That text has no $...$ delimiter at all, so even
+# a real "\sqrt{2}" would show as literal backslash text; a plain Unicode radical (U+221A) is the
+# only form that renders correctly outside math mode. Negative lookbehind skips a "sqrt" already
+# preceded by a backslash (genuine LaTeX, left to wrap_bare_latex_notation) and an existing "√"
+# glyph is untouched since the word "sqrt" never appears in it. fix_mock_sqrt_leak.py (the DB
+# repair script) imports this same function rather than reimplementing the regex.
+_SQRT_LEAK_RE = re.compile(r"(?<!\\)\bsqrt\b", re.IGNORECASE)
+_SIMPLE_RADICAND_RE = re.compile(r"[A-Za-z0-9]+")
+
+
+def _normalize_sqrt_leak(text):
+    """Rewrites a bare "sqrt(...)" or "sqrt <token>" leak to a Unicode radical, radicand kept in
+    the same order. Parens are kept around the radicand unless it's a single simple alphanumeric
+    token (so "sqrt(2)" -> "√2" but "sqrt(2x+3)" -> "√(2x+3)", since dropping the parens
+    there would read as "√2" followed by stray "x+3"). A "sqrt" with no following radicand at
+    all (end of string, or followed by something that isn't "(" or a token) is left as literal
+    text rather than guessed."""
+    if not text or "sqrt" not in text.lower():
+        return text
+    out = []
+    i, n = 0, len(text)
+    for m in _SQRT_LEAK_RE.finditer(text):
+        if m.start() < i:
+            continue  # already consumed as part of a previous match's radicand scan
+        out.append(text[i:m.start()])
+        j = m.end()
+        while j < n and text[j] == " ":
+            j += 1
+        if j < n and text[j] == "(":
+            depth = 1
+            k = j + 1
+            while k < n and depth > 0:
+                if text[k] == "(":
+                    depth += 1
+                elif text[k] == ")":
+                    depth -= 1
+                k += 1
+            radicand = text[j + 1:k - 1] if depth == 0 else text[j + 1:k]
+            if depth == 0 and _SIMPLE_RADICAND_RE.fullmatch(radicand):
+                out.append("√" + radicand)
+            else:
+                out.append("√(" + radicand + ")")
+            i = k
+        else:
+            tok = _SIMPLE_RADICAND_RE.match(text, j)
+            if tok:
+                out.append("√" + tok.group(0))
+                i = tok.end()
+            else:
+                out.append(text[m.start():j])
+                i = j
+    out.append(text[i:])
+    return "".join(out)
+
+
 def _words(text):
     stripped = _LATEX_STRIP_RE.sub(" ", text or "")
     return [w.lower() for w in _WORD_RE.findall(stripped)]
@@ -280,9 +337,9 @@ def _attempt_question(q, generate_fn):
         stem, options = _parse_model_reply(raw_text)
         reason = _gate(stem, options, text_hint)
         if reason is None:
-            q["question"] = wrap_bare_latex_notation(stem)
+            q["question"] = wrap_bare_latex_notation(_normalize_sqrt_leak(stem))
             for letter, field in (("A", "option_a"), ("B", "option_b"), ("C", "option_c"), ("D", "option_d")):
-                q[field] = wrap_bare_latex_notation(options[letter])
+                q[field] = wrap_bare_latex_notation(_normalize_sqrt_leak(options[letter]))
             assert q.get("printed_number") == before_number, "model-read path must never touch printed_number"
             q["needs_review"] = False
             q["review_reason"] = None

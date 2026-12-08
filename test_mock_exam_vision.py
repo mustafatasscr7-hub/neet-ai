@@ -97,6 +97,24 @@ def test_parse_model_reply_malformed_returns_fewer_options():
     check("only 3 options found, no crash", len(options) == 3, options)
 
 
+# -------------------------------------------------------- _normalize_sqrt_leak
+
+def test_normalize_sqrt_leak():
+    print("\n# _normalize_sqrt_leak: bare 'sqrt' text -> Unicode radical, radicand kept in order")
+    f = pmv._normalize_sqrt_leak
+    check("parenthesized simple radicand", f("sqrt(2)") == "√2", f("sqrt(2)"))
+    check("space-separated simple radicand", f("sqrt 2") == "√2", f("sqrt 2"))
+    check("embedded in a sentence", f("x = sqrt(2) units") == "x = √2 units", f("x = sqrt(2) units"))
+    check("case-insensitive", f("SQRT(5)") == "√5", f("SQRT(5)"))
+    check("complex radicand keeps parens", f("sqrt(2x+3)") == "√(2x+3)", f("sqrt(2x+3)"))
+    check("nested parens handled", f("sqrt((a+b)/c)") == "√((a+b)/c)", f("sqrt((a+b)/c)"))
+    check("multiple occurrences", f("sqrt(2) and sqrt(3)") == "√2 and √3", f("sqrt(2) and sqrt(3)"))
+    check("already-LaTeX \\sqrt left untouched", f("\\sqrt{2}") == "\\sqrt{2}", f("\\sqrt{2}"))
+    check("already a radical glyph left untouched", f("√2") == "√2", f("√2"))
+    check("no radicand at all left as literal text", f("value is sqrt") == "value is sqrt", f("value is sqrt"))
+    check("empty/None text passthrough", f("") == "" and f(None) is None)
+
+
 # ---------------------------------------------------------------- _gate
 
 def test_gate_wrong_option_count():
@@ -453,6 +471,7 @@ def main():
     test_rate_mirrors_server()
     test_parse_model_reply_basic()
     test_parse_model_reply_malformed_returns_fewer_options()
+    test_normalize_sqrt_leak()
     test_gate_wrong_option_count()
     test_gate_empty_option()
     test_gate_duplicate_options()
