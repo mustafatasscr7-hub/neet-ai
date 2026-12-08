@@ -1,8 +1,9 @@
 """One-off repair for mock-exam rows whose question/option text carries a literal "sqrt" leak
-(e.g. "sqrt(2)") instead of a real radical -- process_mock_exam_vision._normalize_sqrt_leak now
-fixes this at the source for every NEW vision-read question (see that function's own docstring);
-this script backfills the rows already written before that fix existed. Fixes only source='mock'
-rows, and reuses _normalize_sqrt_leak itself rather than reimplementing its regex.
+(bare "sqrt(2)" or a malformed "\\sqrt(2)"/"\\sqrt{2}"/"\\sqrt[n]{...}") instead of a real radical --
+process_mock_exam_vision._normalize_sqrt_leak now fixes this at the source for every NEW
+vision-read question (see that function's own docstring); this script backfills the rows already
+written before that fix existed. Fixes only source='mock' rows, and reuses _normalize_sqrt_leak
+itself rather than reimplementing its regex.
 
     python fix_mock_sqrt_leak.py           # dry run: prints row ids/positions/count only, never text
     python fix_mock_sqrt_leak.py --apply   # re-reads each matched row's own text, normalizes, PATCHes it back
@@ -37,21 +38,31 @@ def find_matches(client):
 
 def apply_fix(client, row_id):
     """Fetches this one row's own text fields, normalizes whichever contain the leak, PATCHes
-    only those back. Returns True if anything was changed."""
+    only the fields that actually CHANGED. A field containing the substring "sqrt" that
+    _normalize_sqrt_leak declines to change (a form it doesn't recognize) is never included in
+    the patch and never counted as fixed -- only comparing old vs new text, not just checking
+    "sqrt" is still present, tells the two apart. Returns (changed, still_has_leak): changed is
+    True only if at least one field's text actually differs after normalization; still_has_leak
+    is True if any field (whether patched or not) still contains "sqrt" afterwards."""
     resp = client.get(f"{URL}/rest/v1/pyq", headers=HEADERS,
                        params={"id": f"eq.{row_id}", "select": ",".join(TEXT_FIELDS)})
     resp.raise_for_status()
     row = resp.json()[0]
     patch = {}
+    still_has_leak = False
     for field in TEXT_FIELDS:
         value = row.get(field)
-        if value and "sqrt" in value.lower():
-            patch[field] = _normalize_sqrt_leak(value)
-    if not patch:
-        return False
-    resp = client.patch(f"{URL}/rest/v1/pyq", headers=HEADERS, params={"id": f"eq.{row_id}"}, json=patch)
-    resp.raise_for_status()
-    return True
+        if not value or "sqrt" not in value.lower():
+            continue
+        normalized = _normalize_sqrt_leak(value)
+        if normalized != value:
+            patch[field] = normalized
+        if "sqrt" in normalized.lower():
+            still_has_leak = True
+    if patch:
+        resp = client.patch(f"{URL}/rest/v1/pyq", headers=HEADERS, params={"id": f"eq.{row_id}"}, json=patch)
+        resp.raise_for_status()
+    return bool(patch), still_has_leak
 
 
 def main():
@@ -70,10 +81,18 @@ def main():
             return
 
         fixed = 0
+        unfixed = []
         for r in rows:
-            if apply_fix(client, r["id"]):
+            changed, still_has_leak = apply_fix(client, r["id"])
+            if changed:
                 fixed += 1
+            if still_has_leak:
+                unfixed.append(r)
         print(f"\nFixed {fixed}/{len(rows)} row(s).")
+        if unfixed:
+            print(f"Still unfixed ({len(unfixed)}):")
+            for r in unfixed:
+                print(f"  {r.get('mock_name')} position {r.get('mock_position')}")
 
 
 if __name__ == "__main__":

@@ -100,7 +100,7 @@ def test_parse_model_reply_malformed_returns_fewer_options():
 # -------------------------------------------------------- _normalize_sqrt_leak
 
 def test_normalize_sqrt_leak():
-    print("\n# _normalize_sqrt_leak: bare 'sqrt' text -> Unicode radical, radicand kept in order")
+    print("\n# _normalize_sqrt_leak: bare/backslash 'sqrt' leaks -> Unicode radical, radicand kept in order")
     f = pmv._normalize_sqrt_leak
     check("parenthesized simple radicand", f("sqrt(2)") == "√2", f("sqrt(2)"))
     check("space-separated simple radicand", f("sqrt 2") == "√2", f("sqrt 2"))
@@ -109,10 +109,37 @@ def test_normalize_sqrt_leak():
     check("complex radicand keeps parens", f("sqrt(2x+3)") == "√(2x+3)", f("sqrt(2x+3)"))
     check("nested parens handled", f("sqrt((a+b)/c)") == "√((a+b)/c)", f("sqrt((a+b)/c)"))
     check("multiple occurrences", f("sqrt(2) and sqrt(3)") == "√2 and √3", f("sqrt(2) and sqrt(3)"))
-    check("already-LaTeX \\sqrt left untouched", f("\\sqrt{2}") == "\\sqrt{2}", f("\\sqrt{2}"))
     check("already a radical glyph left untouched", f("√2") == "√2", f("√2"))
     check("no radicand at all left as literal text", f("value is sqrt") == "value is sqrt", f("value is sqrt"))
     check("empty/None text passthrough", f("") == "" and f(None) is None)
+
+    # backslash forms: wrong/missing delimiter, now also normalized (never rendered correctly
+    # either way -- see the module comment on _SQRT_LEAK_RE for why).
+    check("backslash + parens, simple radicand", f("\\sqrt(2)") == "√2", f("\\sqrt(2)"))
+    check("backslash + parens, nested parens kept", f("\\sqrt((a+b)/c)") == "√((a+b)/c)", f("\\sqrt((a+b)/c)"))
+    check("backslash + braces, simple radicand", f("\\sqrt{2}") == "√2", f("\\sqrt{2}"))
+    check("backslash + braces, nested braces kept",
+          f("\\sqrt{{a}+{b}}") == "√({a}+{b})", f("\\sqrt{{a}+{b}}"))
+    check("backslash + braces, complex radicand keeps parens",
+          f("\\sqrt{2x+3}") == "√(2x+3)", f("\\sqrt{2x+3}"))
+    check("backslash + bare token", f("\\sqrt 2") == "√2", f("\\sqrt 2"))
+    check("backslash + bare letter token", f("\\sqrt x") == "√x", f("\\sqrt x"))
+
+    # nth root: \sqrt[n]{...}
+    check("cube root, simple radicand", f("\\sqrt[3]{8}") == "³√8", f("\\sqrt[3]{8}"))
+    check("4th root, complex radicand", f("\\sqrt[4]{2x+1}") == "⁴√(2x+1)", f("\\sqrt[4]{2x+1}"))
+    check("multi-digit index superscripts every digit",
+          f("\\sqrt[15]{x}") == "¹⁵√x", f("\\sqrt[15]{x}"))
+    check("index 2 is just a square root, no visible index",
+          f("\\sqrt[2]{5}") == "√5", f("\\sqrt[2]{5}"))
+    check("non-numeric index falls back to prose",
+          f("\\sqrt[n]{x}") == "n-th root of (x)", f("\\sqrt[n]{x}"))
+    check("'[' with no matching ']{...}' left as literal, not guessed",
+          f("\\sqrt[3] of 8") == "\\sqrt[3] of 8", f("\\sqrt[3] of 8"))
+
+    # no-change control: ordinary prose with no sqrt leak at all must come back byte-identical.
+    control = "The reaction forms H2O and releases energy."
+    check("no-change control passes through untouched", f(control) == control, f(control))
 
 
 # ---------------------------------------------------------------- _gate

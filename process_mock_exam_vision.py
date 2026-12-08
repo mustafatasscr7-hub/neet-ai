@@ -88,25 +88,72 @@ def _normalize_ws(text):
     return re.sub(r"\s+", " ", text or "").strip()
 
 
-# _build_prompt asks the model to write every root as LaTeX ($\sqrt{2}$), but it sometimes writes
-# the bare word "sqrt" as plain text instead (e.g. "sqrt(2)" or "sqrt 2") -- confirmed live in
-# ~7/180 rows on the real sample (MockTest1.pdf). That text has no $...$ delimiter at all, so even
-# a real "\sqrt{2}" would show as literal backslash text; a plain Unicode radical (U+221A) is the
-# only form that renders correctly outside math mode. Negative lookbehind skips a "sqrt" already
-# preceded by a backslash (genuine LaTeX, left to wrap_bare_latex_notation) and an existing "√"
-# glyph is untouched since the word "sqrt" never appears in it. fix_mock_sqrt_leak.py (the DB
-# repair script) imports this same function rather than reimplementing the regex.
-_SQRT_LEAK_RE = re.compile(r"(?<!\\)\bsqrt\b", re.IGNORECASE)
+# _build_prompt asks the model to write every root as LaTeX ($\sqrt{2}$), but it sometimes leaks
+# a root as plain, non-rendering text instead -- either the bare word "sqrt" (e.g. "sqrt(2)" or
+# "sqrt 2", confirmed live in ~7/180 rows on the real sample, MockTest1.pdf) or a backslash "\sqrt"
+# with the wrong delimiter ("\sqrt(2)" -- "(" is never a valid \sqrt argument delimiter, so even
+# inside $...$ KaTeX renders an empty radical followed by stray literal "(2)") or no $...$ wrapper
+# at all. A plain Unicode radical (U+221A) is the only form guaranteed to render correctly in every
+# one of these cases, so this normalizes ALL of them uniformly: bare "sqrt(...)"/"sqrt <token>",
+# "\sqrt(...)", "\sqrt{...}", "\sqrt[n]{...}" (nth root, using the matching superscript digit(s)
+# when the index is numeric, e.g. "\sqrt[3]{8}" -> "³√8"), and "\sqrt <token>" -- this also
+# supersedes wrap_bare_latex_notation for \sqrt specifically (its own token regex can't handle a
+# "[n]" index or nested braces/parens at all). An existing "√" glyph is untouched since the word
+# "sqrt" never appears in it. fix_mock_sqrt_leak.py (the DB repair script) imports this same
+# function rather than reimplementing the regex.
+_SQRT_LEAK_RE = re.compile(r"\\?\bsqrt\b", re.IGNORECASE)
 _SIMPLE_RADICAND_RE = re.compile(r"[A-Za-z0-9]+")
+_SUPERSCRIPT_DIGITS = {"0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+                       "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹"}
+
+
+def _scan_balanced(text, start, open_ch, close_ch):
+    """start points just past an opening open_ch the caller already consumed. Walks nested
+    open_ch/close_ch depth back to 0 and returns (content, index_after_close). If the string ends
+    first (unbalanced), returns (content_to_end, len(text)) anyway -- same "don't leave a
+    half-converted leak behind" choice the original paren scan already made."""
+    depth = 1
+    k = start
+    n = len(text)
+    while k < n and depth > 0:
+        if text[k] == open_ch:
+            depth += 1
+        elif text[k] == close_ch:
+            depth -= 1
+        k += 1
+    content = text[start:k - 1] if depth == 0 else text[start:k]
+    return content, k
+
+
+def _radical(radicand, index_prefix=""):
+    """Parens are dropped only for a single simple alphanumeric token (so "2" -> "√2" but
+    "2x+3" -> "√(2x+3)", since dropping the parens there would read as "√2" followed by stray
+    "x+3"), same rule regardless of which delimiter the radicand came from."""
+    if _SIMPLE_RADICAND_RE.fullmatch(radicand):
+        return index_prefix + "√" + radicand
+    return index_prefix + "√(" + radicand + ")"
+
+
+def _nth_root_prefix(n_text):
+    """"2" (square root) needs no visible index -- same as a bare sqrt. A pure-digit n becomes its
+    superscript form, however many digits (e.g. "15" -> "¹⁵"). Anything else (a variable, empty,
+    non-digit) can't be rendered as a symbol at all -- caller falls back to "<n>-th root of (...)"
+    prose instead of guessing. Returns (prefix_or_None, use_phrase)."""
+    n_clean = n_text.strip()
+    if n_clean == "2":
+        return "", False
+    if n_clean.isdigit():
+        return "".join(_SUPERSCRIPT_DIGITS[d] for d in n_clean), False
+    return n_clean, True
 
 
 def _normalize_sqrt_leak(text):
-    """Rewrites a bare "sqrt(...)" or "sqrt <token>" leak to a Unicode radical, radicand kept in
-    the same order. Parens are kept around the radicand unless it's a single simple alphanumeric
-    token (so "sqrt(2)" -> "√2" but "sqrt(2x+3)" -> "√(2x+3)", since dropping the parens
-    there would read as "√2" followed by stray "x+3"). A "sqrt" with no following radicand at
-    all (end of string, or followed by something that isn't "(" or a token) is left as literal
-    text rather than guessed."""
+    """Rewrites a leaked square/nth root -- bare "sqrt(...)"/"sqrt <token>", or a malformed
+    "\\sqrt(...)"/"\\sqrt{...}"/"\\sqrt[n]{...}"/"\\sqrt <token>" -- to a Unicode radical, radicand
+    kept in the same order (see module comment above for why every one of these forms, not just
+    the bare-word case, needs fixing here). A "sqrt" with no following radicand at all (end of
+    string, or followed by something that isn't "(", "{", "[", or a token) is left as literal text
+    rather than guessed."""
     if not text or "sqrt" not in text.lower():
         return text
     out = []
@@ -118,29 +165,41 @@ def _normalize_sqrt_leak(text):
         j = m.end()
         while j < n and text[j] == " ":
             j += 1
-        if j < n and text[j] == "(":
-            depth = 1
-            k = j + 1
-            while k < n and depth > 0:
-                if text[k] == "(":
-                    depth += 1
-                elif text[k] == ")":
-                    depth -= 1
-                k += 1
-            radicand = text[j + 1:k - 1] if depth == 0 else text[j + 1:k]
-            if depth == 0 and _SIMPLE_RADICAND_RE.fullmatch(radicand):
-                out.append("√" + radicand)
-            else:
-                out.append("√(" + radicand + ")")
+
+        if j < n and text[j] == "[":
+            idx_text, idx_end = _scan_balanced(text, j + 1, "[", "]")
+            b = idx_end
+            while b < n and text[b] == " ":
+                b += 1
+            if b < n and text[b] == "{":
+                radicand, k = _scan_balanced(text, b + 1, "{", "}")
+                prefix, use_phrase = _nth_root_prefix(idx_text)
+                out.append(f"{prefix}-th root of ({radicand})" if use_phrase else _radical(radicand, prefix))
+                i = k
+                continue
+            out.append(text[m.start():j])  # "[" with no matching "]{...}" -- not a real nth root
+            i = j
+            continue
+
+        if j < n and text[j] == "{":
+            radicand, k = _scan_balanced(text, j + 1, "{", "}")
+            out.append(_radical(radicand))
             i = k
+            continue
+
+        if j < n and text[j] == "(":
+            radicand, k = _scan_balanced(text, j + 1, "(", ")")
+            out.append(_radical(radicand))
+            i = k
+            continue
+
+        tok = _SIMPLE_RADICAND_RE.match(text, j)
+        if tok:
+            out.append(_radical(tok.group(0)))
+            i = tok.end()
         else:
-            tok = _SIMPLE_RADICAND_RE.match(text, j)
-            if tok:
-                out.append("√" + tok.group(0))
-                i = tok.end()
-            else:
-                out.append(text[m.start():j])
-                i = j
+            out.append(text[m.start():j])
+            i = j
     out.append(text[i:])
     return "".join(out)
 
