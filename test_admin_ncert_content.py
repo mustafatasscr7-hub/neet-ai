@@ -434,6 +434,33 @@ def test_apply_stateless_fallback_when_preview_missing():
     check("source is 'pdf (edited)' in the stateless fallback", log_rows[0].get("source") == "pdf (edited)", log_rows)
 
 
+FIGURE_LINE_TEXT = (
+    "Hand-added figure line text for a reaction the ingest strips from the PDF. "
+    "(A) X⁰⁺–Y(R) ⇌ (B) X⁰⁻–Z(R) – Fig. 9.1, where δ and σ label the bonds."
+)
+
+
+def test_apply_stateless_preserves_figure_line_symbols_byte_identical():
+    print("\n# Apply (stateless fallback) preserves every figure-line symbol (arrows, en dash, charges, Greek) byte-identical")
+    tc, fake = setup()
+    sections = [
+        {"heading": "9.1 One", "text": FIGURE_LINE_TEXT},
+        {"heading": "9.2 Two", "text": CLEAN_PARA},
+        {"heading": "9.3 Three", "text": CLEAN_PARA},
+    ]
+    apply_res = tc.post("/admin/ncert-content/apply", json={
+        "preview_id": "nonexistent", "class": "11", "subject": "Biology",
+        "chapter_title": "Figure Line Apply Test", "sections": sections,
+    }, headers={"X-Admin-Key": ADMIN_KEY})
+    data = apply_res.json()
+    check("applied without error", data.get("written") is True, data)
+
+    rows = fake.table.get({"class": "eq.11", "subject": "eq.Biology", "chapter": "eq.Figure Line Apply Test", "order": "ordinal"})
+    check("3 rows written", len(rows) == 3, rows)
+    check("figure-line text is byte-identical to what was submitted, every symbol intact",
+          rows[0]["text"] == FIGURE_LINE_TEXT, detail=repr(rows[0]["text"]))
+
+
 def test_apply_stateless_fallback_still_blocks_existing_chapter_without_overwrite():
     print("\n# The stateless fallback still runs the same exists/overwrite check as the live-preview path")
     tc, fake = setup()
@@ -1019,6 +1046,7 @@ def main():
     test_validation_failure_blocks_apply()
     test_apply_writes_and_overwrite_replaces_safely()
     test_apply_stateless_fallback_when_preview_missing()
+    test_apply_stateless_preserves_figure_line_symbols_byte_identical()
     test_apply_stateless_fallback_still_blocks_existing_chapter_without_overwrite()
     test_apply_stateless_validation_rejects_bad_input()
     test_apply_stateless_contractor_key_rejected()

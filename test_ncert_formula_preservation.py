@@ -318,6 +318,35 @@ def test_verifier_matches_ascii_arrow_to_unicode_arrow_source():
         check("no literal '->' leaks into the shown (student-facing) quote", "->" not in shown[0]["quote"])
 
 
+def test_verifier_matches_hyphen_quote_to_unicode_endash_figure_line():
+    print("\n7d. _verify_ncert_quotes: a model's plain hyphen matches a stored en-dash figure line")
+    source_text = (
+        "The following hand-added figure line shows a zwitterion equilibrium step by step. "
+        "(A) X–Y ⇌ (B) X–Z in the amino acid structure shown in the figure."
+    )
+    sections = [{"chapter": "Biomolecules", "heading": "9.1 Overview", "text": source_text}]
+    raw_block = '"(A) X-Y <=> (B) X-Z in the amino acid structure shown in the figure."'
+    shown, dropped = server._verify_ncert_quotes(raw_block, sections)
+    check("the plain-hyphen, ASCII-arrow quote is accepted (not dropped)", len(shown) == 1 and len(dropped) == 0,
+          detail=f"shown={shown} dropped={dropped}")
+    if shown:
+        check("the quote shown keeps the stored text's real en dash, not a plain hyphen",
+              "X–Y" in shown[0]["quote"] and "X–Z" in shown[0]["quote"])
+        check("the quote shown keeps the stored text's real equilibrium arrow", "⇌" in shown[0]["quote"])
+
+
+def test_verifier_matches_ascii_quote_to_unicode_dual_half_arrow_source():
+    print("\n7e. _verify_ncert_quotes: a model's ASCII '<=>' matches a stored dual-half-arrow (⇄) source")
+    source_text = "The reaction X⇄Y is reversible and reaches equilibrium quickly under these conditions."
+    sections = [{"chapter": "Equilibrium", "heading": "7.1 Overview", "text": source_text}]
+    raw_block = '"The reaction X<=>Y is reversible and reaches equilibrium quickly under these conditions."'
+    shown, dropped = server._verify_ncert_quotes(raw_block, sections)
+    check("the ASCII '<=>' quote matches the stored dual-half-arrow source", len(shown) == 1 and len(dropped) == 0,
+          detail=f"shown={shown} dropped={dropped}")
+    if shown:
+        check("the quote shown keeps the stored text's real ⇄, not the model's ASCII", "X⇄Y" in shown[0]["quote"])
+
+
 def test_verifier_still_rejects_a_genuine_near_miss():
     print("\n7c. the new normalization does not loosen the verifier for an actually-wrong quote")
     source_text = "Water is H₂O and nothing else in this sentence at all."
@@ -427,6 +456,8 @@ if __name__ == "__main__":
     test_convert_formula_spans_in_block_no_body_reference_is_a_noop()
     test_verifier_matches_ascii_quote_to_unicode_formula_source()
     test_verifier_matches_ascii_arrow_to_unicode_arrow_source()
+    test_verifier_matches_hyphen_quote_to_unicode_endash_figure_line()
+    test_verifier_matches_ascii_quote_to_unicode_dual_half_arrow_source()
     test_verifier_still_rejects_a_genuine_near_miss()
     test_same_size_lowered_digit_converts_to_subscript()
     test_same_size_raised_sign_converts_to_superscript()

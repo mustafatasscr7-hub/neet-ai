@@ -3974,7 +3974,13 @@ _NCERT_FORMULA_ASCII_MAP = {
     "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
     "⁺": "+", "⁻": "-",
     "→": "->", "⟶": "->", "⇒": "=>",
-    "←": "<-", "⇐": "<=", "⇌": "<=>", "↔": "<->",
+    "←": "<-", "⇐": "<=", "⇌": "<=>", "⇄": "<=>", "↔": "<->",
+    # En dash (U+2013), the bond-line/range dash the NCERT-content Figure-line feature's one-tap
+    # Formula keyboard inserts (e.g. "CH(R)–COOH") -- a model re-typing a quoted line containing it
+    # very plausibly simplifies it to a plain hyphen, same reasoning as the superscript/subscript
+    # minus entries above. Not the same character as "-" itself, which needs no entry (maps to
+    # itself either way).
+    "–": "-",
 }
 
 def _normalize_ncert_quote_text(s: str) -> str:

@@ -87,6 +87,27 @@ def test_three_edits_write_in_one_request():
     check("exactly one rename (patch) call for the whole batch", len(sections_patches) == 1, sections_patches)
 
 
+FIGURE_LINE_TEXT = (
+    base.CLEAN_PARA + " (A) X⁰⁺–Y(R) ⇌ (B) X⁰⁻–Z(R) – Fig. 9.1, where δ and σ label the bonds."
+)
+
+
+def test_figure_line_symbols_survive_save_all_byte_identical():
+    print("\n# Save all preserves every figure-line symbol (arrows, en dash, charges, Greek) byte-identical")
+    tc, fake = setup()
+    seed_chapter(fake, [
+        {"heading": "9.1 One", "text": base.CLEAN_PARA, "keywords": "a, b, c"},
+        {"heading": "9.2 Two", "text": base.CLEAN_PARA, "keywords": "d, e, f"},
+    ])
+    edits = [{"ordinal": 0, "heading": "9.1 One (edited)", "text": FIGURE_LINE_TEXT}]
+    data = save_all(tc, edits).json()
+    check("no error", not data.get("error"), data)
+
+    rows = fake.table.get({"class": "eq.11", "subject": "eq.Biology", "chapter": "eq.Save All Test", "order": "ordinal"})
+    check("edited row's text is byte-identical, every figure-line symbol intact",
+          rows[0]["text"] == FIGURE_LINE_TEXT, detail=repr(rows[0]["text"]))
+
+
 def test_partial_failure_keeps_the_rest():
     print("\n# A bad entry in the batch (unknown ordinal, blank heading) fails only that entry")
     tc, fake = setup()
@@ -195,6 +216,7 @@ def test_one_log_row_for_the_whole_batch():
 
 def main():
     test_three_edits_write_in_one_request()
+    test_figure_line_symbols_survive_save_all_byte_identical()
     test_partial_failure_keeps_the_rest()
     test_keywords_cleared_only_for_sections_that_actually_changed()
     test_structural_flags_computed_once_over_whole_batch()

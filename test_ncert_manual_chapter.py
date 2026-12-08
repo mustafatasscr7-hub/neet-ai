@@ -80,6 +80,29 @@ def test_creates_a_brand_new_chapter_in_one_write():
     check("no section carries keywords yet", all(r.get("keywords") is None for r in rows), rows)
 
 
+FIGURE_LINE_TEXT = (
+    "This section has a hand-added figure line for a reaction the ingest strips from the PDF. "
+    "(A) X⁰⁺–Y(R) ⇌ (B) X⁰⁻–Z(R) – Fig. 9.1 zwitterion equilibrium, where δ and σ label the bonds."
+)
+
+
+def test_figure_line_symbols_survive_manual_create_byte_identical():
+    print("\n# A hand-typed section with figure-line symbols (arrows, en dash, charges, Greek) saves unchanged")
+    tc, fake = setup()
+    sections = [
+        {"heading": "9.1 One", "text": FIGURE_LINE_TEXT},
+        {"heading": "9.2 Two", "text": base.CLEAN_PARA},
+        {"heading": "9.3 Three", "text": base.CLEAN_PARA},
+    ]
+    data = create_chapter(tc, sections).json()
+    check("no error", not data.get("error"), data)
+
+    rows = fake.table.get({"class": "eq.11", "subject": "eq.Biology", "chapter": "eq.Manual Test Chapter", "order": "ordinal"})
+    check("3 rows written", len(rows) == 3, rows)
+    check("figure-line text is byte-identical to what was submitted, every symbol intact",
+          rows[0]["text"] == FIGURE_LINE_TEXT, detail=repr(rows[0]["text"]))
+
+
 def test_existing_chapter_blocked_without_overwrite():
     print("\n# Saving into an existing chapter name is blocked unless overwrite is set")
     tc, fake = setup()
@@ -220,6 +243,7 @@ def test_not_a_list_and_malformed_section_are_plain_string_errors():
 
 def main():
     test_creates_a_brand_new_chapter_in_one_write()
+    test_figure_line_symbols_survive_manual_create_byte_identical()
     test_existing_chapter_blocked_without_overwrite()
     test_overwrite_replaces_safely()
     test_empty_heading_blocked()

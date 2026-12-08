@@ -230,6 +230,26 @@ def test_cost_and_model_calls_logged_to_chapter_log():
     check("model is recorded", row.get("model") == server.DEEPSEEK_MODEL, row)
 
 
+FIGURE_LINE_TEXT = (
+    base.CLEAN_PARA + " (A) X⁰⁺–Y(R) ⇌ (B) X⁰⁻–Z(R) – see the figure above, where δ and σ label the bonds."
+)
+
+
+def test_keyword_generation_never_touches_figure_line_text():
+    print("\n# Generating keywords for a section with a hand-added figure line leaves its text byte-identical")
+    tc, fake = setup()
+    seed_chapter(fake, [{"heading": "7.1 Figure Line Section", "text": FIGURE_LINE_TEXT, "keywords": None}])
+    data = call_keywords(tc, mode="pending").json()
+    check("no error", not data.get("error"), data)
+    check("the section succeeded", data.get("succeeded") == 1, data)
+
+    rows = fake.table.get({"class": "eq.11", "subject": "eq.Biology", "chapter": "eq.Animal Kingdom"})
+    check("exactly one row", len(rows) == 1, rows)
+    check("text is byte-identical to what was seeded, including every figure-line symbol", rows[0]["text"] == FIGURE_LINE_TEXT,
+          detail=repr(rows[0]["text"]))
+    check("keywords were actually written (the only column keyword generation should touch)", rows[0].get("keywords"), rows)
+
+
 def test_concurrent_helper_runs_in_parallel_and_isolates_failures():
     print("\n# _ncert_content_generate_keywords_concurrent: calls actually overlap, one failure doesn't block the rest")
     setup()  # only needed to reset server globals; this test calls the helper directly
@@ -341,6 +361,7 @@ def main():
     test_dollar_cost_cap_enforced()
     test_dollar_cost_cap_enforced_across_concurrent_batches()
     test_cost_and_model_calls_logged_to_chapter_log()
+    test_keyword_generation_never_touches_figure_line_text()
     test_concurrent_helper_runs_in_parallel_and_isolates_failures()
     test_batch_write_matches_row_by_row()
     test_no_such_chapter_and_bad_inputs_are_plain_string_errors()

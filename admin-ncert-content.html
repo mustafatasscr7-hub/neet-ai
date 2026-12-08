@@ -527,12 +527,27 @@
     fkSetDefaultOpen(open);
   }
 
+  // Always opens (never closes) -- used by the Figure-line button, which should never hide the
+  // panel it just gave the admin a reason to use, even if it happened to already be open.
+  function fkOpenPanel(targetId) {
+    const panel = document.getElementById(`fk-panel-${targetId}`);
+    const btn = document.getElementById(`fk-btn-${targetId}`);
+    if (!panel) return;
+    panel.classList.add('fk-open');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+    fkSetDefaultOpen(true);
+  }
+
   const FK_SUB_DIGIT_MAP = { '0': '₀', '1': '₁', '2': '₂', '3': '₃', '4': '₄', '5': '₅', '6': '₆', '7': '₇', '8': '₈', '9': '₉', '+': '₊', '-': '₋' };
   const FK_SUP_DIGIT_MAP = { '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹', '+': '⁺', '-': '⁻' };
   const FK_SUB_REV_MAP = Object.fromEntries(Object.entries(FK_SUB_DIGIT_MAP).map(([a, b]) => [b, a]));
   const FK_SUP_REV_MAP = Object.fromEntries(Object.entries(FK_SUP_DIGIT_MAP).map(([a, b]) => [b, a]));
-  const FK_ARROWS = ['→', '←', '⇌', '↑', '↓'];
-  const FK_SYMBOLS = ['°', '±', '×', '−', '·', 'Δ', 'α', 'β', 'γ', 'μ', 'π', '≥', '≤', '≈'];
+  const FK_ARROWS = ['→', '←', '↔', '⇌', '⇄', '↑', '↓'];
+  // – here is an EN DASH (U+2013, a bond-line/range dash), distinct from the − MINUS SIGN above --
+  // both are kept since they mean different things (CH(R)–COOH's bond line vs. a subtraction/
+  // negative sign). ( ) and R are plain ASCII, included anyway as one-tap chips for the
+  // parenthesised R-group notation organic-chemistry figure lines use constantly (e.g. "CH(R)").
+  const FK_SYMBOLS = ['°', '±', '×', '−', '–', '·', '(', ')', 'R', 'Δ', 'α', 'β', 'γ', 'δ', 'σ', 'μ', 'π', '≥', '≤', '≈'];
   const FK_COMMON_FORMULAS = ['H₂O', 'CO₂', 'O₂', 'N₂', 'NH₃', 'ATP', 'ADP', 'NAD⁺', 'NADH', 'NADP⁺', 'NADPH', 'C₆H₁₂O₆', 'Ca²⁺', 'Mg²⁺', 'Na⁺', 'K⁺', 'Cl⁻', 'PO₄³⁻', 'SO₄²⁻', 'HCO₃⁻', 'NO₃⁻'];
 
   function fkMapChars(text, map) {
@@ -593,6 +608,28 @@
     const el = document.getElementById(targetId);
     if (!el) return;
     fkInsertAtCaret(el, text);
+  }
+
+  const FK_FIGURE_LINE_LABEL = '(A) ';
+
+  // For a yellow figure box the ingest strips on purpose (a reaction/structure diagram, not real
+  // running text) -- the admin re-adds it by hand as a plain-text line. Starts a new line (unless
+  // the caret is already at the very start of the box or right after an existing newline, so this
+  // never inserts a stray blank line) with a "(A) " label to type over, then opens the Formula
+  // keyboard since a figure line almost always needs it next.
+  function fkInsertFigureLine(targetId) {
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    const start = el.selectionStart, end = el.selectionEnd;
+    const before = el.value.slice(0, start);
+    const prefix = (before.length > 0 && !before.endsWith('\n')) ? '\n' : '';
+    const insertText = prefix + FK_FIGURE_LINE_LABEL;
+    el.focus();
+    el.setSelectionRange(start, end);
+    fkInsertAtCaret(el, insertText);
+    const caretPos = start + insertText.length;
+    el.setSelectionRange(caretPos, caretPos);
+    fkOpenPanel(targetId);
   }
 
   function fkShowHint(targetId, msg) {
@@ -706,9 +743,12 @@
   // callers in renderSectionEditorForm/renderInsertForm) -- opening the panel never covers or
   // shifts the box itself. mode 'symbols' (headings) shows only the Greek-letter/operator row;
   // mode 'full' (section/insert body text) shows every row, including the reaction builder.
-  function renderFormulaKeyboardButton(targetId) {
+  function renderFormulaKeyboardButton(targetId, withFigureLine) {
     const open = fkDefaultOpen();
-    return `<div class="fk-bar"><button type="button" class="fk-toggle" id="fk-btn-${targetId}" aria-expanded="${open}" onmousedown="event.preventDefault()" onclick="fkTogglePanel('${targetId}')">Formula keyboard</button></div>`;
+    const figureBtn = withFigureLine
+      ? `<button type="button" class="fk-toggle" title="Insert a new (A) style figure line here and open the Formula keyboard" onmousedown="event.preventDefault()" onclick="fkInsertFigureLine('${targetId}')">Figure line</button>`
+      : '';
+    return `<div class="fk-bar"><button type="button" class="fk-toggle" id="fk-btn-${targetId}" aria-expanded="${open}" onmousedown="event.preventDefault()" onclick="fkTogglePanel('${targetId}')">Formula keyboard</button>${figureBtn}</div>`;
   }
 
   function renderFormulaKeyboardPanel(targetId, mode) {
@@ -848,7 +888,7 @@
       ${renderFormulaKeyboardButton(headingId)}
       <input type="text" id="${headingId}" value="${escapeAttr(s.heading)}"${headingOninput}/>
       ${renderFormulaKeyboardPanel(headingId, 'symbols')}
-      ${renderFormulaKeyboardButton(textId)}
+      ${renderFormulaKeyboardButton(textId, true)}
       <textarea id="${textId}" oninput="${textOninput}" onkeydown="fkKeydown('${textId}', event)">${escapeHtml(s.text)}</textarea>
       ${renderFormulaKeyboardPanel(textId, 'full')}
       <div class="edit-wc-live" id="${containerId}-wc-${i}">${wordCount(s.text)} words</div>
@@ -1021,7 +1061,7 @@
           ${renderFormulaKeyboardButton(headingId)}
           <input type="text" id="${headingId}" placeholder="Heading, e.g. 6.1.4 New Topic"/>
           ${renderFormulaKeyboardPanel(headingId, 'symbols')}
-          ${renderFormulaKeyboardButton(textId)}
+          ${renderFormulaKeyboardButton(textId, true)}
           <textarea id="${textId}" placeholder="Section text" oninput="updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)"></textarea>
           ${renderFormulaKeyboardPanel(textId, 'full')}
           <div class="edit-wc-live" id="${containerId}-insert-wc">0 words</div>
