@@ -176,6 +176,10 @@ class FakeSupabase:
                     # mock_exam_columns.sql: `source text not null default 'pyq'` -- every row has
                     # one, never null, same as the real table.
                     row.setdefault("source", "pyq")
+                    # pyq_language.sql: `language text not null default 'en'` -- same reasoning,
+                    # PYQ_STUDENT_VISIBLE filters on language=eq.en so a freshly-inserted row
+                    # missing this key would never match it, unlike the real table's default.
+                    row.setdefault("language", "en")
                 if table == "mock_test_attempts":
                     for col in ("submitted_at", "answers", "is_late", "result_id", "mock_test_id"):
                         row.setdefault(col, None)
@@ -436,8 +440,9 @@ def test_review_flow(client, fake):
     check("contractor can't edit an approved row", "error" in r and approved["question"] != "vandalised", r)
     admin_row = find_row(fake, "triggers ovulation")
     client.post("/admin/pyq-review", json={"ids": [admin_row["id"]], "status": "needs_fix", "note": "check"}, headers=ADMIN)
-    r = client.patch(f"/contractor/pyq-fix/{admin_row['id']}", json={"question": "vandalised"}, headers=CONTRACTOR).json()
-    check("contractor can't edit an admin upload, even one marked needs fix", "error" in r and admin_row["question"] != "vandalised", r)
+    r = client.patch(f"/contractor/pyq-fix/{admin_row['id']}", json={"question": "Contractor-fixed admin upload: which hormone triggers ovulation?"}, headers=CONTRACTOR).json()
+    check("contractor can fix an admin upload once it's marked needs fix (any uploader can be sent back, by design)",
+          "updated" in r and admin_row["question"].startswith("Contractor-fixed") and admin_row["review_status"] == "pending", r)
     reset_limits()
     browse = client.get("/pyq-browse", params={"subject": "Biology", "chapter": CHAPTER}).json()["questions"]
     check("admin sending an approved row to needs fix hides it from students", admin_row["id"] not in ids_of(browse))
