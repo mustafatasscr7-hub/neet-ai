@@ -104,6 +104,16 @@
   .mock-scope-gaps { font-size: 11px; color: #888; }
   .mock-scope-gaps.has-error { color: #ef4444; }
 
+  /* Needs fix queue (admin-key cross-mock view) -- blue accent throughout, matching this page's
+     own accent color rather than the orange contractor-pdf-review.html uses for the same badge. */
+  #needsFixBtn.has-items { border-color: #4f8ef780; color: #4f8ef7; }
+  .nf-badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #4f8ef720; color: #4f8ef7; }
+  .nf-note { font-size: 12px; line-height: 1.5; padding: 10px 12px; border-radius: 8px; background: #4f8ef714; border: 1px solid #4f8ef750; color: #ececec; margin: 10px 0 12px; white-space: pre-wrap; }
+  .nf-note b { color: #4f8ef7; }
+  .nf-mock-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: #111; border: 1px solid #1e1e1e; border-radius: 8px; padding: 10px 14px; margin-bottom: 8px; cursor: pointer; font-size: 13px; }
+  .nf-mock-row:hover { border-color: #4f8ef750; }
+  .nf-mock-row-counts { font-size: 11px; color: #888; }
+
   /* Brief outline flash on a card just inserted via Add question above/below -- same reasoning
      and timing as admin-pyq-preview.html's own q-just-added-flash. */
   @keyframes qJustAddedFlash { 0%, 45% { box-shadow: 0 0 0 2px #4f8ef7; } 100% { box-shadow: 0 0 0 2px transparent; } }
@@ -228,6 +238,7 @@
   <div class="db-header">
     <h1>NEET<span>-AI</span> PDF Review</h1>
     <div style="display:flex;gap:8px;">
+      <button class="logout-btn" id="needsFixBtn" onclick="openNeedsFixQueue()" style="display:none;">Needs fix</button>
       <button class="logout-btn" onclick="openPdfHistory()">Processed PDFs</button>
       <button class="logout-btn" onclick="logout()">Log out</button>
     </div>
@@ -325,6 +336,31 @@
   <div id="diagramLightboxOverlay" onclick="handleLightboxBackdropClick(event)">
     <img id="diagramLightboxImg" src="" onclick="toggleLightboxZoom(event)">
     <button type="button" id="diagramLightboxClose" onclick="closeDiagramLightbox()">✕</button>
+  </div>
+
+  <!-- Needs fix queue: cross-mock view of every source=mock review_status=needs_fix row,
+       admin-key gated (GET/PATCH /admin/mock-needs-fix). Picker screen first (mock name +
+       per-subject counts), then subject-tabbed cards for the chosen mock -- same two-step shape
+       as contractor-pdf-review.html's own fixListOverlay, rebuilt here against the admin-only
+       endpoints since this page has no contractor-key mode to reuse that one from. -->
+  <div id="needsFixOverlay" style="display:none;position:fixed;inset:0;background:#000000a0;z-index:900;align-items:flex-start;justify-content:center;overflow-y:auto;padding:24px 16px;">
+    <div style="background:#0d0d0d;border:1px solid #2a2a2a;border-radius:14px;padding:20px;width:100%;max-width:820px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:6px;">
+        <h2 style="font-size:15px;">Mock questions needing a fix</h2>
+        <button type="button" class="action-btn" onclick="closeNeedsFixQueue()">Close</button>
+      </div>
+      <div id="needsFixPickerView">
+        <div id="needsFixPickerSummary" style="font-size:12px;color:#888;margin:6px 0 14px;"></div>
+        <div id="needsFixMocksList">Loading...</div>
+      </div>
+      <div id="needsFixCardsView" style="display:none;">
+        <button type="button" class="action-btn" style="margin-bottom:10px;" onclick="needsFixBackToPicker()">&larr; All mocks</button>
+        <div class="mock-subject-tabs" id="needsFixSubjectTabs" style="margin-bottom:10px;"></div>
+        <div id="needsFixCardsSummary" style="font-size:12px;color:#888;margin-bottom:10px;"></div>
+        <button type="button" class="action-btn primary" id="needsFixSaveAllBtn" style="margin-bottom:12px;" onclick="saveAllNeedsFix()">Save all</button>
+        <div id="needsFixList"></div>
+      </div>
+    </div>
   </div>
 
   <div class="panel">
@@ -455,6 +491,15 @@
   let mockReviewStatusError = null;
   let mockReviewSubjectFilter = ''; // '' (All Questions) | 'Physics' | 'Chemistry' | 'Biology'
   let mockReviewStatusTimer = null;
+  // Needs fix queue (GET/PATCH /admin/mock-needs-fix) -- a cross-mock view of every source=mock
+  // review_status=needs_fix row, separate from mockReviewStatus above (which only ever covers
+  // currentMockName, the mock actively being scanned/typed into right now).
+  let nfRows = [];              // every needs_fix mock row currently loaded
+  let nfMocks = [];             // [{mock_name, total, Physics, Chemistry, Biology}] for the picker screen
+  let nfImages = {};            // row id -> {diagram_url, option_a_diagram_url, ...}, kept in sync with uploads
+  let nfSelectedMock = null;    // null = picker view, else the mock_name drilled into
+  let nfSubjectFilter = '';     // '' (All) | 'Physics' | 'Chemistry' | 'Biology', scoped to nfSelectedMock
+  const NF_IMAGE_FIELDS = ['diagram_url', 'option_a_diagram_url', 'option_b_diagram_url', 'option_c_diagram_url', 'option_d_diagram_url'];
   let currentLanguage = 'en'; // 'en' or 'hi' -- picked once per PDF, saved on every question from it (pyq_language.sql)
   let currentPdfFilename = null; // filename of the last-scanned PDF, attached to saves so it shows up in Processed PDFs
   let currentBatchId = null; // one upload batch per scanned PDF / parsed paste -- saved as pyq.batch_id for the review filters
@@ -686,6 +731,7 @@
     mockMode = type === 'mock_exam';
     document.querySelectorAll('.subject-btn[data-content-type]').forEach(btn => btn.classList.toggle('active', btn.dataset.contentType === type));
     document.getElementById('mockExamNote').style.display = mockMode ? 'block' : 'none';
+    document.getElementById('needsFixBtn').style.display = mockMode ? '' : 'none';
     document.getElementById('subjectStepHeading').textContent = mockMode ? '1. Mock exam details' : '1. Choose subject';
     document.getElementById('subjectPicker').style.display = mockMode ? 'none' : 'flex';
     document.getElementById('mockNameSection').style.display = mockMode ? 'block' : 'none';
@@ -711,6 +757,7 @@
     if (mockMode) {
       await loadMockSubjectData();
       refreshMockReviewStatus();
+      loadNeedsFixQueue(); // preloads the count onto the button itself; the overlay stays closed
     }
     updateScanButton();
   }
@@ -3871,6 +3918,411 @@
     } finally {
       saveAllBtns.forEach(b => { b.disabled = false; b.textContent = originalLabel; });
     }
+  }
+
+  // ================ Needs fix queue (mock exam mode only) ================
+  // Cross-mock view of every source=mock review_status=needs_fix row, admin-key gated
+  // (GET/PATCH /admin/mock-needs-fix -- see server.py). This page authenticates with
+  // X-Admin-Key only and has no contractor-key mode at all (unlike contractor-pdf-review.html),
+  // so this talks to the admin-only mirror of that page's fixListOverlay/saveFix flow instead of
+  // /contractor/pyq-needs-fix /contractor/pyq-fix, which are gated on a different dependency the
+  // admin key never satisfies by design. Reuses openFormulaEditor/updateMathPreview/
+  // autoResizeTextarea/uploadImageFile/diagramPreviewHtml/extractImageFromClipboard/
+  // handleDiagZoneDragOver/handleDiagZoneDragLeave/allChaptersForSubject/mockQNumberLabel as-is
+  // (all already generic, not tied to the blocks[] array) rather than duplicating them.
+
+  function updateNeedsFixButton() {
+    const btn = document.getElementById('needsFixBtn');
+    if (!btn) return;
+    const total = nfRows.length;
+    btn.textContent = total ? `Needs fix (${total})` : 'Needs fix';
+    btn.classList.toggle('has-items', total > 0);
+  }
+
+  async function loadNeedsFixQueue() {
+    try {
+      const res = await fetch(`${API_BASE}/admin/mock-needs-fix`, { headers: authHeaders() });
+      if (res.status === 401) return logout();
+      if (!res.ok) { document.getElementById('needsFixMocksList').textContent = 'Could not load: ' + await describeHttpError(res); return; }
+      const data = await res.json();
+      if (data.error) { document.getElementById('needsFixMocksList').textContent = 'Could not load: ' + data.error; return; }
+      nfRows = data.rows || [];
+      nfMocks = data.mocks || [];
+      nfImages = {};
+      nfRows.forEach(r => { nfImages[r.id] = Object.fromEntries(NF_IMAGE_FIELDS.map(f => [f, r[f] || null])); });
+      updateNeedsFixButton();
+      // The mock this view was drilled into may have no needs_fix rows left (the last one was
+      // just saved elsewhere, or deleted) -- fall back to the picker rather than an empty card
+      // list with no obvious way back other than Close.
+      if (nfSelectedMock && !nfMocks.some(m => m.mock_name === nfSelectedMock)) nfSelectedMock = null;
+      renderNeedsFixView();
+    } catch (e) {
+      document.getElementById('needsFixMocksList').textContent = 'Could not reach server.';
+    }
+  }
+
+  function openNeedsFixQueue() {
+    document.getElementById('needsFixOverlay').style.display = 'flex';
+    document.getElementById('needsFixMocksList').textContent = 'Loading...';
+    nfSelectedMock = null;
+    loadNeedsFixQueue();
+  }
+
+  function closeNeedsFixQueue() {
+    document.getElementById('needsFixOverlay').style.display = 'none';
+  }
+
+  function renderNeedsFixView() {
+    const isPicker = !nfSelectedMock;
+    document.getElementById('needsFixPickerView').style.display = isPicker ? 'block' : 'none';
+    document.getElementById('needsFixCardsView').style.display = isPicker ? 'none' : 'block';
+    if (isPicker) renderNeedsFixPicker(); else renderNeedsFixCardsView();
+  }
+
+  function renderNeedsFixPicker() {
+    const total = nfRows.length;
+    document.getElementById('needsFixPickerSummary').textContent =
+      total ? `${total} question(s) across ${nfMocks.length} mock(s) waiting for a fix.` : 'Nothing to fix right now.';
+    const listEl = document.getElementById('needsFixMocksList');
+    if (!nfMocks.length) { listEl.innerHTML = '<div class="empty-hint">Nothing to fix right now.</div>'; return; }
+    listEl.innerHTML = nfMocks.map(m => `
+      <div class="nf-mock-row" onclick="selectNeedsFixMock('${encodeURIComponent(m.mock_name)}')">
+        <div>${escapeHtml(m.mock_name)}</div>
+        <div class="nf-mock-row-counts">${m.total} total &middot; Physics ${m.Physics} &middot; Chemistry ${m.Chemistry} &middot; Biology ${m.Biology}</div>
+      </div>`).join('');
+  }
+
+  function selectNeedsFixMock(encodedName) {
+    nfSelectedMock = decodeURIComponent(encodedName);
+    nfSubjectFilter = '';
+    renderNeedsFixView();
+  }
+
+  function needsFixBackToPicker() {
+    nfSelectedMock = null;
+    renderNeedsFixView();
+  }
+
+  function needsFixRowsForSelectedMock() {
+    return nfRows.filter(r => r.mock_name === nfSelectedMock);
+  }
+
+  function renderNeedsFixSubjectTabs() {
+    const rows = needsFixRowsForSelectedMock();
+    const counts = { Physics: 0, Chemistry: 0, Biology: 0 };
+    rows.forEach(r => { if (counts[r.subject] != null) counts[r.subject]++; });
+    const tabs = [['', 'All', rows.length], ['Physics', 'Physics', counts.Physics],
+                  ['Chemistry', 'Chemistry', counts.Chemistry], ['Biology', 'Biology', counts.Biology]];
+    document.getElementById('needsFixSubjectTabs').innerHTML = tabs.map(([value, label, count]) =>
+      `<button type="button" class="mock-subject-tab${nfSubjectFilter === value ? ' active' : ''}" onclick="selectNeedsFixSubjectTab('${value}')">${label} <span class="mock-subject-tab-approved">${count}</span></button>`
+    ).join('');
+  }
+
+  function selectNeedsFixSubjectTab(subject) {
+    nfSubjectFilter = subject;
+    renderNeedsFixCardsView();
+  }
+
+  function renderNeedsFixCardsView() {
+    renderNeedsFixSubjectTabs();
+    const rows = needsFixRowsForSelectedMock()
+      .filter(r => !nfSubjectFilter || r.subject === nfSubjectFilter)
+      .sort((a, b) => (a.mock_position ?? 9999) - (b.mock_position ?? 9999));
+    document.getElementById('needsFixCardsSummary').textContent =
+      `${rows.length} question(s) in ${nfSelectedMock}${nfSubjectFilter ? ' - ' + nfSubjectFilter : ''}.`;
+    const listEl = document.getElementById('needsFixList');
+    if (!rows.length) { listEl.innerHTML = '<div class="empty-hint">Nothing to fix here.</div>'; return; }
+    listEl.innerHTML = rows.map(nfCardHtml).join('');
+    listEl.querySelectorAll('textarea').forEach(autoResizeTextarea);
+    listEl.querySelectorAll('.q-field textarea').forEach(t => updateMathPreview(t.id));
+  }
+
+  function nfChapterOptionsHtml(subject, selected) {
+    const names = allChaptersForSubject(subject);
+    if (selected && !names.includes(selected)) names.unshift(selected);
+    return '<option value="">— choose chapter —</option>' +
+      names.map(n => `<option value="${escapeHtml(n)}" ${n === selected ? 'selected' : ''}>${escapeHtml(n)}</option>`).join('');
+  }
+
+  function onNfSubjectChange(id) {
+    const subject = document.getElementById(`nf-subject-${id}`).value;
+    document.getElementById(`nf-chapter-${id}`).innerHTML = nfChapterOptionsHtml(subject, '');
+  }
+
+  function nfHasAnyOptionDiagram(id) {
+    const img = nfImages[id] || {};
+    return !!(img.option_a_diagram_url || img.option_b_diagram_url || img.option_c_diagram_url || img.option_d_diagram_url);
+  }
+
+  function nfCardHtml(r) {
+    const img = nfImages[r.id] || {};
+    const textField = (field, label, rows) => `
+      <div class="q-field">
+        <div class="q-field-label-row"><label>${label}</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
+        <textarea id="nf-${field}-${r.id}" rows="${rows}" oninput="autoResizeTextarea(this); updateMathPreview('nf-${field}-${r.id}')">${escapeHtml(r[field] || '')}</textarea>
+        <div class="math-preview" id="nf-${field}-${r.id}-preview"></div>
+      </div>`;
+    const answer = String(r.correct_answer || '').trim().toUpperCase();
+    return `
+      <div class="q-block" id="nf-card-${r.id}">
+        <div class="q-block-header">
+          <span class="q-number">${mockQNumberLabel(r.mock_position)}</span>
+          <span class="nf-badge">Needs fix</span>
+        </div>
+        <div class="nf-note"><b>Reviewer's note:</b> ${escapeHtml(r.review_note || '(no note)')}</div>
+        <div class="q-meta-grid" style="margin-bottom:10px;">
+          <div class="q-field"><label>Subject</label>
+            <select id="nf-subject-${r.id}" onchange="onNfSubjectChange('${r.id}')">
+              ${['Biology', 'Physics', 'Chemistry'].map(s => `<option ${s === r.subject ? 'selected' : ''}>${s}</option>`).join('')}
+            </select></div>
+          <div class="q-field"><label>Chapter</label><select id="nf-chapter-${r.id}">${nfChapterOptionsHtml(r.subject, r.chapter)}</select></div>
+          <div class="q-field"><label>Class</label>
+            <select id="nf-class-${r.id}"><option value="">—</option>${[11, 12].map(c => `<option ${c === r.class ? 'selected' : ''}>${c}</option>`).join('')}</select></div>
+          <div class="q-field"><label>Year</label><input type="number" id="nf-year-${r.id}" value="${r.year || ''}"/></div>
+        </div>
+        ${textField('question', 'Question', 3)}
+        <div class="q-options-grid">
+          ${textField('option_a', 'Option A', 1)}${textField('option_b', 'Option B', 1)}
+          ${textField('option_c', 'Option C', 1)}${textField('option_d', 'Option D', 1)}
+        </div>
+        <div class="q-field" style="max-width:160px;"><label>Correct answer</label>
+          <select id="nf-correct_answer-${r.id}"><option value="">—</option>${['A', 'B', 'C', 'D'].map(l => `<option ${l === answer ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+
+        <div class="q-field checkbox-field">
+          <input type="checkbox" id="nf-hasdiagram-${r.id}" onchange="document.getElementById('nf-diagram-slot-${r.id}').style.display = this.checked ? 'block' : 'none'" ${img.diagram_url ? 'checked' : ''}/>
+          <label for="nf-hasdiagram-${r.id}">Question has diagram</label>
+        </div>
+        <div class="q-field checkbox-field">
+          <input type="checkbox" id="nf-optiondiagram-${r.id}" onchange="document.getElementById('nf-option-diagram-slot-${r.id}').style.display = this.checked ? 'block' : 'none'" ${nfHasAnyOptionDiagram(r.id) ? 'checked' : ''}/>
+          <label for="nf-optiondiagram-${r.id}">Options have diagram</label>
+        </div>
+
+        <div class="q-diagram-slot" id="nf-diagram-slot-${r.id}" style="display:${img.diagram_url ? 'block' : 'none'}">
+          <label style="font-size:10px;color:#666;text-transform:uppercase;letter-spacing:0.04em;display:block;margin-bottom:5px;">Question diagram</label>
+          <div class="diag-paste-zone" tabindex="0" onpaste="handleNfDiagramPaste(event, '${r.id}')" ondragenter="handleDiagZoneDragOver(event)" ondragover="handleDiagZoneDragOver(event)" ondragleave="handleDiagZoneDragLeave(event)" ondrop="handleNfDiagramDrop(event, '${r.id}')">
+            <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" id="nf-diagram-file-${r.id}" onchange="uploadNfDiagram('${r.id}')"/>
+            <div class="diag-paste-hint">or click here and paste (Ctrl+V), or drag an image in</div>
+          </div>
+          <div class="diag-status" id="nf-diagram-status-${r.id}"></div>
+          <div id="nf-diagram-preview-${r.id}">${img.diagram_url ? diagramPreviewHtml(img.diagram_url, `removeNfDiagram('${r.id}')`) : ''}</div>
+        </div>
+
+        <div class="q-diagram-slot" id="nf-option-diagram-slot-${r.id}" style="display:${nfHasAnyOptionDiagram(r.id) ? 'block' : 'none'}">
+          <label style="font-size:10px;color:#666;text-transform:uppercase;letter-spacing:0.04em;display:block;margin-bottom:8px;">Option diagrams (one image per option, upload only the ones that need it)</label>
+          <div class="q-options-grid">
+            ${['a', 'b', 'c', 'd'].map(opt => `
+            <div>
+              <label style="font-size:10px;color:#888;">Option ${opt.toUpperCase()}</label>
+              <div class="diag-paste-zone" tabindex="0" onpaste="handleNfOptionDiagramPaste(event, '${r.id}', '${opt}')" ondragenter="handleDiagZoneDragOver(event)" ondragover="handleDiagZoneDragOver(event)" ondragleave="handleDiagZoneDragLeave(event)" ondrop="handleNfOptionDiagramDrop(event, '${r.id}', '${opt}')">
+                <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" id="nf-opt-diagram-file-${opt}-${r.id}" onchange="uploadNfOptionDiagram('${r.id}', '${opt}')"/>
+                <div class="diag-paste-hint">or click + paste (Ctrl+V) or drag in</div>
+              </div>
+              <div class="diag-status" id="nf-opt-diagram-status-${opt}-${r.id}"></div>
+              <div id="nf-opt-diagram-preview-${opt}-${r.id}">${img['option_' + opt + '_diagram_url'] ? diagramPreviewHtml(img['option_' + opt + '_diagram_url'], `removeNfOptionDiagram('${r.id}','${opt}')`) : ''}</div>
+            </div>`).join('')}
+          </div>
+        </div>
+
+        <div class="q-block-footer">
+          <button type="button" class="save-btn" id="nf-save-btn-${r.id}" onclick="saveNfCard('${r.id}')">Save</button>
+          <div class="q-dup-warning" id="nf-msg-${r.id}"></div>
+        </div>
+      </div>`;
+  }
+
+  async function uploadNfDiagram(id) {
+    const fileInput = document.getElementById('nf-diagram-file-' + id);
+    const file = fileInput.files[0];
+    if (!file) return;
+    await uploadImageFile(file, 'nf-diagram-status-' + id, (url) => {
+      nfImages[id].diagram_url = url;
+      document.getElementById('nf-diagram-preview-' + id).innerHTML = diagramPreviewHtml(url, `removeNfDiagram('${id}')`);
+    });
+  }
+
+  async function handleNfDiagramPaste(event, id) {
+    const file = await extractImageFromClipboard(event);
+    if (!file) return;
+    event.preventDefault();
+    await uploadImageFile(file, 'nf-diagram-status-' + id, (url) => {
+      nfImages[id].diagram_url = url;
+      document.getElementById('nf-diagram-preview-' + id).innerHTML = diagramPreviewHtml(url, `removeNfDiagram('${id}')`);
+    });
+  }
+
+  function handleNfDiagramDrop(event, id) {
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.classList.remove('drag-over');
+    const file = event.dataTransfer.files && event.dataTransfer.files[0];
+    if (!file) return;
+    const fileInput = document.getElementById('nf-diagram-file-' + id);
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    fileInput.files = dt.files;
+    uploadNfDiagram(id);
+  }
+
+  function removeNfDiagram(id) {
+    nfImages[id].diagram_url = null;
+    document.getElementById('nf-diagram-preview-' + id).innerHTML = '';
+    document.getElementById('nf-diagram-status-' + id).textContent = '';
+    const fileInput = document.getElementById('nf-diagram-file-' + id);
+    if (fileInput) fileInput.value = '';
+  }
+
+  async function uploadNfOptionDiagram(id, opt) {
+    const fileInput = document.getElementById(`nf-opt-diagram-file-${opt}-${id}`);
+    const file = fileInput.files[0];
+    if (!file) return;
+    await uploadImageFile(file, `nf-opt-diagram-status-${opt}-${id}`, (url) => {
+      nfImages[id]['option_' + opt + '_diagram_url'] = url;
+      document.getElementById(`nf-opt-diagram-preview-${opt}-${id}`).innerHTML = diagramPreviewHtml(url, `removeNfOptionDiagram('${id}','${opt}')`);
+    });
+  }
+
+  async function handleNfOptionDiagramPaste(event, id, opt) {
+    const file = await extractImageFromClipboard(event);
+    if (!file) return;
+    event.preventDefault();
+    await uploadImageFile(file, `nf-opt-diagram-status-${opt}-${id}`, (url) => {
+      nfImages[id]['option_' + opt + '_diagram_url'] = url;
+      document.getElementById(`nf-opt-diagram-preview-${opt}-${id}`).innerHTML = diagramPreviewHtml(url, `removeNfOptionDiagram('${id}','${opt}')`);
+    });
+  }
+
+  function handleNfOptionDiagramDrop(event, id, opt) {
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.classList.remove('drag-over');
+    const file = event.dataTransfer.files && event.dataTransfer.files[0];
+    if (!file) return;
+    const fileInput = document.getElementById(`nf-opt-diagram-file-${opt}-${id}`);
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    fileInput.files = dt.files;
+    uploadNfOptionDiagram(id, opt);
+  }
+
+  function removeNfOptionDiagram(id, opt) {
+    nfImages[id]['option_' + opt + '_diagram_url'] = null;
+    document.getElementById(`nf-opt-diagram-preview-${opt}-${id}`).innerHTML = '';
+    document.getElementById(`nf-opt-diagram-status-${opt}-${id}`).textContent = '';
+    const fileInput = document.getElementById(`nf-opt-diagram-file-${opt}-${id}`);
+    if (fileInput) fileInput.value = '';
+  }
+
+  function readNfFields(id) {
+    const val = name => document.getElementById(`nf-${name}-${id}`).value;
+    const fields = {
+      subject: val('subject'),
+      chapter: val('chapter') || null,
+      class: val('class') ? parseInt(val('class'), 10) : null,
+      year: val('year') ? parseInt(val('year'), 10) : null,
+      question: val('question').trim(),
+      option_a: val('option_a').trim(),
+      option_b: val('option_b').trim(),
+      option_c: val('option_c').trim(),
+      option_d: val('option_d').trim(),
+      correct_answer: val('correct_answer'),
+    };
+    Object.assign(fields, nfImages[id]);
+    fields.has_diagram = !!nfImages[id].diagram_url;
+    return fields;
+  }
+
+  // Rebuilds nfMocks' per-mock/per-subject counts from the current nfRows -- called after a
+  // successful save instead of re-fetching the whole queue, so the picker's counts and the
+  // header button's total update live with no extra network round trip.
+  function recomputeNfMocksFromRows() {
+    const mocks = {};
+    nfRows.forEach(r => {
+      const name = r.mock_name || '(no mock name)';
+      const entry = mocks[name] || (mocks[name] = { mock_name: name, total: 0, Physics: 0, Chemistry: 0, Biology: 0 });
+      entry.total++;
+      if (entry[r.subject] != null) entry[r.subject]++;
+    });
+    nfMocks = Object.values(mocks).sort((a, b) => a.mock_name.localeCompare(b.mock_name));
+  }
+
+  // Saves one card's current field values and resubmits it to pending. Returns true/false so
+  // saveAllNeedsFix can count failures without re-deriving success from DOM state. On success
+  // the card is removed from the DOM directly (not a full list re-render), so any not-yet-saved
+  // edits sitting in sibling cards -- including mid Save all -- are never clobbered. On failure
+  // the card stays exactly where it is, re-enabled, with the error shown -- never silently
+  // dropped.
+  async function saveNfCard(id, btnEl) {
+    const cardEl = document.getElementById('nf-card-' + id);
+    if (!cardEl) return false;
+    btnEl = btnEl || document.getElementById('nf-save-btn-' + id);
+    const msgEl = document.getElementById('nf-msg-' + id);
+    const fields = readNfFields(id);
+    if (!fields.question) {
+      msgEl.textContent = "The question can't be empty.";
+      msgEl.className = 'q-dup-warning block';
+      return false;
+    }
+    btnEl.disabled = true;
+    btnEl.textContent = 'Saving...';
+    msgEl.textContent = '';
+    msgEl.className = 'q-dup-warning';
+    try {
+      const res = await fetch(`${API_BASE}/admin/mock-needs-fix/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(fields)
+      });
+      if (res.status === 401) { logout(); return false; }
+      const data = res.ok ? await res.json() : { error: await describeHttpError(res) };
+      if (data.error) {
+        msgEl.textContent = 'Save failed - ' + data.error;
+        msgEl.className = 'q-dup-warning block';
+        btnEl.disabled = false;
+        btnEl.textContent = 'Save';
+        return false;
+      }
+      btnEl.textContent = 'Saved';
+      nfRows = nfRows.filter(r => r.id !== id);
+      delete nfImages[id];
+      recomputeNfMocksFromRows();
+      updateNeedsFixButton();
+      const remaining = needsFixRowsForSelectedMock().filter(r => !nfSubjectFilter || r.subject === nfSubjectFilter);
+      document.getElementById('needsFixCardsSummary').textContent =
+        `${remaining.length} question(s) in ${nfSelectedMock}${nfSubjectFilter ? ' - ' + nfSubjectFilter : ''}.`;
+      renderNeedsFixSubjectTabs();
+      setTimeout(() => {
+        cardEl.remove();
+        if (!remaining.length) document.getElementById('needsFixList').innerHTML = '<div class="empty-hint">Nothing to fix here.</div>';
+      }, 500);
+      return true;
+    } catch (e) {
+      msgEl.textContent = 'Save failed - check connection.';
+      msgEl.className = 'q-dup-warning block';
+      btnEl.disabled = false;
+      btnEl.textContent = 'Save';
+      return false;
+    }
+  }
+
+  async function saveAllNeedsFix() {
+    const btn = document.getElementById('needsFixSaveAllBtn');
+    const ids = needsFixRowsForSelectedMock().filter(r => !nfSubjectFilter || r.subject === nfSubjectFilter).map(r => r.id);
+    if (!ids.length) return;
+    const originalLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Saving all...';
+    let failed = 0;
+    for (const id of ids) {
+      // Sequential, not parallel -- a failed save for one card must never be masked by a success
+      // racing past it, same reasoning as this page's own saveAllReviewed.
+      if (document.getElementById('nf-card-' + id)) {
+        const ok = await saveNfCard(id);
+        if (!ok) failed++;
+      }
+    }
+    btn.disabled = false;
+    btn.textContent = originalLabel;
+    if (failed) alert(`${failed} of ${ids.length} question(s) could not be saved - check the error shown on each card.`);
   }
 
   // Catches every question/option/answer/year/source-tag/class/chapter/checkbox edit inside

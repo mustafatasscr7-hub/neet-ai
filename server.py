@@ -12333,6 +12333,94 @@ async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, source: str = 
         print(f"CONTRACTOR PYQ FIX ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
 
+# ---------- Admin: mock-exam needs-fix queue (admin-pdf-review.html) ----------
+# admin-pdf-review.html authenticates with X-Admin-Key only (verify_admin) -- it has no
+# contractor-key mode at all, so its Needs fix queue can't reuse /contractor/pyq-needs-fix or
+# /contractor/pyq-fix directly (those are gated on verify_contractor_pdf_review, a different
+# dependency the admin key never satisfies, by design -- see that section's own comment). These
+# two routes are the admin-key equivalents, sharing the exact same columns/fixable-fields
+# allowlist and body shape as the contractor ones so the two stay byte-for-byte consistent.
+#
+# Deliberately NO uploaded_by filter on the rows returned below: an admin-set needs_fix row
+# (admin-pyq-preview.html's "Needs fix" button, POST /admin/pyq-review) and a contractor's own
+# needs_fix row both belong in this list. Before this endpoint existed, the only way to see a
+# needs_fix mock row at all was to already know which mock_name to open in
+# admin-pyq-preview.html and set its status filter to Needs fix one mock at a time -- there was
+# no cross-mock view, which is the real reason admin-set rows could look "missing": they were
+# never hidden by a bad filter, just never surfaced anywhere as one combined list.
+@app.get("/admin/mock-needs-fix")
+async def admin_mock_needs_fix(_: None = Depends(verify_admin)):
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+            params={"review_status": "eq.needs_fix", "source": "eq.mock",
+                    "select": CONTRACTOR_FIX_COLUMNS, "order": "mock_name,mock_position", "limit": 1000}
+        )
+        if resp.status_code >= 400:
+            return {"error": resp.text}
+        rows = resp.json()
+        # Per-mock, per-subject counts for the mock-picker screen the queue shows before any
+        # cards -- "mock name + per-subject counts" per the task spec.
+        mocks = {}
+        for r in rows:
+            name = r.get("mock_name") or "(no mock name)"
+            entry = mocks.setdefault(name, {"mock_name": name, "total": 0, "Physics": 0, "Chemistry": 0, "Biology": 0})
+            entry["total"] += 1
+            subj = r.get("subject")
+            if subj in ("Physics", "Chemistry", "Biology"):
+                entry[subj] += 1
+        return {"rows": rows, "total": len(rows), "mocks": sorted(mocks.values(), key=lambda m: m["mock_name"])}
+    except Exception as e:
+        print(f"ADMIN MOCK NEEDS FIX ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+@app.patch("/admin/mock-needs-fix/{pyq_id}")
+async def admin_mock_needs_fix_update(pyq_id: str, body: ContractorPyqFix, _: None = Depends(verify_admin)):
+    """Edits + resubmits one mock needs_fix row back to pending -- the X-Admin-Key equivalent of
+    PATCH /contractor/pyq-fix?source=mock, for admin-pdf-review.html's Needs fix queue. The
+    id + review_status=eq.needs_fix + source=eq.mock filter below (not just the path id) is what
+    keeps an already-approved row or a pyq row fully unreachable from here, server-side, not just
+    hidden client-side -- matching zero rows comes back as a plain error, never a silent no-op.
+    review_note is deliberately left untouched so it stays visible after Save, same as the
+    contractor flow."""
+    if not _UUID_RE.match(pyq_id):
+        return {"error": "Invalid question id"}
+    sent = body.model_fields_set
+    fields = {}
+    for name in CONTRACTOR_FIXABLE_FIELDS:
+        attr = "class_" if name == "class" else name
+        if attr in sent:
+            fields[name] = getattr(body, attr)
+    if "subject" in fields and fields["subject"] not in ("Biology", "Physics", "Chemistry"):
+        return {"error": "Invalid subject"}
+    if "question" in fields and not (fields["question"] or "").strip():
+        return {"error": "Question can't be empty"}
+    fields["review_status"] = "pending"
+    try:
+        resp = await async_client.patch(
+            f"{SUPABASE_URL}/rest/v1/pyq",
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+            params={"id": f"eq.{pyq_id}", "review_status": "eq.needs_fix", "source": "eq.mock",
+                    "select": "id,question,chapter,option_a,option_b,option_c,option_d,review_status"},
+            json=fields
+        )
+        if resp.status_code >= 400:
+            return {"error": resp.text}
+        updated = resp.json()
+        if not updated:
+            return {"error": "This question is no longer waiting for a fix"}
+        row = updated[0]
+        _invalidate_processed_pdfs_cache()  # review_status -> pending, plus the fields just edited
+        if sent & {"question", "chapter", "option_a", "option_b", "option_c", "option_d"}:
+            asyncio.create_task(_embed_pyq_row_background(
+                row["id"], row.get("question"), row.get("chapter"),
+                row.get("option_a"), row.get("option_b"), row.get("option_c"), row.get("option_d")
+            ))
+        return {"updated": row}
+    except Exception as e:
+        print(f"ADMIN MOCK NEEDS FIX UPDATE ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
 @app.patch("/admin/pyq-update/{pyq_id}")
 async def admin_pyq_update(pyq_id: str, body: AdminPyqUpdate, _: None = Depends(verify_admin)):
     if body.subject is not None and body.subject not in ("Biology", "Physics", "Chemistry"):
