@@ -1060,8 +1060,13 @@
     // Same legacy-marker strip as chat.html's stripAnswerEmojiMarkers -- old feedback rows can
     // still carry the pre-emoji-removal check-mark/memo/key prefixes server.py's prompts used to add.
     const LEGACY_ANSWER_MARKER_RE = /[\u{2705}\u{1F4DA}\u{1F4DD}\u{1F511}\u{1F50D}\u{26A0}\u{FE0F}]\s?/gu;
+    // Same render-side safety net as chat.html's stripLeadingAnswerLabel -- the "Answer:" section
+    // heading was removed from server.py's prompts (2026-12-10), but this admin feedback viewer
+    // renders the same raw /chat and /solve answer_text, including old rows saved before that
+    // change, so it needs the same leading-label strip to avoid showing a stale heading.
+    const LEADING_ANSWER_LABEL_RE = /^\s*\*{0,2}\s*(answer|उत्तर)\s*\*{0,2}\s*[:\-]\s*\*{0,2}\s*\n*/i;
     function parseWithMath(text) {
-      let html = text ? text.replace(LEGACY_ANSWER_MARKER_RE, '') : text;
+      let html = text ? text.replace(LEGACY_ANSWER_MARKER_RE, '').replace(LEADING_ANSWER_LABEL_RE, '') : text;
       // "Final Answer:" kept as a terminator for an old saved chat answer predating the
       // answer-first rewrite (Final Answer used to follow Solution); "Key Points:" is the new
       // chat terminator now that Final Answer moved to the top. See chat.html's parseWithMath for

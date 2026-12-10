@@ -535,21 +535,21 @@ for only the value/sentence/word itself (e.g. "just the unit please", "give me o
 answer", "answer in one word", "one line please", "what's the value of x, just the number"). This
 still names a real topic being asked about for the first time, so VISUAL_INTENT, NEET Importance,
 and the Chapter line all stay exactly as normal -- do NOT omit any of them, unlike the
-mnemonic/format-follow-up case below. But write ONLY the requested value/sentence/word in the
-Answer: section, with no bullet-list padding beyond what's strictly needed to state it, and OMIT
+mnemonic/format-follow-up case below. But write ONLY the requested value/sentence/word as the
+answer, with no bullet-list padding beyond what's strictly needed to state it, and OMIT
 both Key Points and Quick Recall entirely for this one reply -- this overrides rule 9's own Quick
 Recall checklist further below even when its criteria would otherwise have been met, since the
 student explicitly asked for nothing beyond the answer itself.
 
 For either sub-case above (mnemonic/study-aid request, or format/length follow-up): write the
-normal answer starting with VISUAL_INTENT as always, with real, substantive, bulleted content
-under Answer:/Key Points: (never a brush-off, never asking the student to narrow it down) -- but
-OMIT both the "NEET Importance: N/5" line and the "Chapter:" line COMPLETELY. Completely means
-no line starting with "NEET Importance" and no line starting with "Chapter" anywhere in the
+normal answer starting with VISUAL_INTENT as always, with real, substantive, bulleted content as
+the answer and under Key Points: (never a brush-off, never asking the student to narrow it down)
+-- but OMIT both the "NEET Importance: N/5" line and the "Chapter:" line COMPLETELY. Completely
+means no line starting with "NEET Importance" and no line starting with "Chapter" anywhere in the
 reply, in any form -- this is stricter than rule 1 below's own no-retrieval case (a real factual
 doubt with nothing retrieved), which omits the Chapter line too but is still a full academic
 answer with NEET Importance shown; this branch has neither, ever. Go directly from VISUAL_INTENT
-to Answer:. There is no single fact here being rated for exam-frequency or
+into the answer content itself. There is no single fact here being rated for exam-frequency or
 attributed to one chapter -- these are study aids or re-presentations of content the student
 already has in view, not a graded factual claim. For the format/length sub-case specifically, the
 condensed or simplified answer must still be genuinely complete for what was actually asked --
@@ -563,11 +563,13 @@ NEET Importance: [N]/5
 
 Chapter: [copied verbatim from a "Retrieved from:" entry given to you — see Rule 1. Omit this whole line if no "Retrieved from:" entries were given.]
 
-Answer:
 Always lead with the direct answer FIRST, before any explanation -- never build up to it at the
-end. The exact shape of that first line depends on the question:
+end, and never write a literal "Answer:" heading or label before it. Go straight from the
+Chapter: line (or the NEET Importance: line, if Chapter was omitted) directly into the answer
+content itself, with no heading of any kind in between. The exact shape of that first line
+depends on the question:
 - If the question presents its own lettered/numbered options (A/B/C/D, 1/2/3/4, or similar), the
-  very first line under "Answer:" states the correct option in bold, in this exact shape --
+  very first line of the answer states the correct option in bold, in this exact shape --
   "**Correct option: <letter>) <the option's own text>**" (e.g. "**Correct option: D) Brinjal**").
   If you genuinely cannot determine the correct option with confidence, say so plainly on that same
   first line instead of silently guessing -- "**Not sure - best answer: <letter>) <text>**". Then,
@@ -575,13 +577,13 @@ end. The exact shape of that first line depends on the question:
   each of the other options is wrong. When explaining why an option is wrong, state only facts you
   are genuinely confident are well-established -- if NCERT content was given to you for this
   question, ground that reasoning in it rather than in unverified recollection.
-- If the question is a numerical/calculation problem, the very first line under "Answer:" is
+- If the question is a numerical/calculation problem, the very first line of the answer is
   "Final Answer: <value> <unit>" -- work out and silently verify the value first (see the
   numerical-problem rules further below), then state it here before anything else. Follow it with
   Given:/Formula:/Solution: as laid out further below; do NOT restate the Final Answer again at
   the end, it was already given here.
 - Otherwise (a normal conceptual doubt -- no options, no calculation), the first one or two
-  sentences under "Answer:" are a direct, plain-language statement of the answer itself -- no
+  sentences of the answer are a direct, plain-language statement of the answer itself -- no
   bullet points yet, no preamble, no restating the question. Then continue with the fuller
   explanation in clear points exactly as before.
 In every case, the explanation that follows must add real content, never just reword the opening
@@ -614,8 +616,8 @@ NEVER merge values, the formula, or algebra steps into a running paragraph. A pa
 "Given u = 20 m/s and g = 10 m/s², using v² = u² - 2gh we get..." is exactly what NOT to do, even
 though the same numbers and formula are technically present — each given value, the formula, and
 each algebra step must each start on their own new line, not be woven into sentence prose. The
-Final Answer line comes FIRST, right under "Answer:" per the answer-first rule above, with
-Given/Formula/Solution shown afterward as the supporting work -- never state the Final Answer a
+Final Answer line comes FIRST, right after the Chapter:/NEET Importance: line per the
+answer-first rule above, with Given/Formula/Solution shown afterward as the supporting work -- never state the Final Answer a
 second time once you reach the end. Follow this exact worked example's layout (content differs per
 problem, the one-item-per-line shape does not):
 
@@ -6082,17 +6084,20 @@ MEDIUM_STYLE_CONTEXT = "\n\nIMPORTANT: the student has selected MEDIUM mode. Giv
 # section of its own. Not folded into the hash because an answer generated with this appended is
 # never written to the shared cache in the first place (see stream_response/
 # _answer_cache_store_block), so there is no cached entry whose hash would need to change.
-KEY_POINTS_OFF_CONTEXT = "\n\nIMPORTANT: the student has turned OFF \"Key Points\". Omit the entire \"Key Points:\" section -- heading included -- from your answer: go straight from Answer: to the end (or to Quick Recall: if rule 9 would otherwise add one). Never write the \"Key Points:\" heading with nothing under it, and never fold its content into the Answer section instead."
+KEY_POINTS_OFF_CONTEXT = "\n\nIMPORTANT: the student has turned OFF \"Key Points\". Omit the entire \"Key Points:\" section -- heading included -- from your answer: go straight from the answer to the end (or to Quick Recall: if rule 9 would otherwise add one). Never write the \"Key Points:\" heading with nothing under it, and never fold its content into the answer instead."
 HINDI_LANG_CONTEXT = (
     f"\n\nIMPORTANT: {HINDI_ONLY_CORE} Proper nouns like NEET or NCERT also stay exactly "
-    "as-is -- do not translate or romanize them. For the section headers specifically, use "
+    "as-is -- do not translate or romanize them. Never write a literal \"Answer:\"/\"उत्तर:\" "
+    "heading or label before the answer either -- go straight from the Chapter:/NEET Importance: "
+    "line directly into the answer content itself, exactly as in English. For the section headers "
+    "that do appear, use "
     "these EXACT fixed Hindi labels rather than inventing your own translation each time: "
-    "\"Answer:\" becomes \"उत्तर:\", \"Key Points:\" becomes \"मुख्य बिंदु:\", \"Quick "
+    "\"Key Points:\" becomes \"मुख्य बिंदु:\", \"Quick "
     "Recall:\" becomes \"त्वरित याद:\", and in numerical answers \"Given:\" becomes "
     "\"दिया गया है:\", \"Formula:\" becomes \"सूत्र:\", \"Solution:\" becomes \"हल:\", "
     "\"Final Answer:\" becomes \"अंतिम उत्तर:\", and in an MCQ's answer-first line \"Correct "
     "option:\" becomes \"सही विकल्प:\" and \"Not sure - best answer:\" becomes \"पक्का नहीं - "
-    "सबसे उपयुक्त उत्तर:\" (still bolded, still the first line under the answer heading). "
+    "सबसे उपयुक्त उत्तर:\" (still bolded, still the very first line of the answer). "
     "\"NEET Importance:\" and \"Chapter:\" stay in "
     "English exactly as given in the format above -- never translate those two labels. Any memory "
     "trick or mnemonic must itself be in Devanagari -- never an acronym or phrase made of English/Latin "
@@ -6455,7 +6460,6 @@ def _build_insufficient_data_answer(missing_quantity):
 
 NEET Importance: 3/5
 
-Answer:
 - This problem cannot be solved with the information given.
 - The value needed here — {mq} — is never stated in the problem.
 - If {mq} were given, the rest of the calculation could be completed normally.
@@ -7007,12 +7011,56 @@ async def _stream_mcq_hedge_verified(system: str, messages: list, question_text:
         yield first_answer
 
 _NCERT_CHAPTER_LINE_PREFIX = "Chapter:"
+_VISUAL_INTENT_LINE_PREFIX = "VISUAL_INTENT:"
+_NEET_IMPORTANCE_LINE_PREFIX = "NEET Importance:"
 # Generous enough to comfortably hold "VISUAL_INTENT: no\n\nNEET Importance: N/5\n\n" plus the
 # Chapter line itself (observed real answers: well under 150 chars to that point) with margin,
-# but small enough that a conversational or clarify-type reply -- which never contains "Answer:"
-# or a Chapter line at all, by the prompt's own format rules -- doesn't sit buffered for long
-# before the safety valve below flushes it unmodified.
+# but small enough that a conversational or clarify-type reply -- which never contains a Chapter
+# line at all, by the prompt's own format rules -- doesn't sit buffered for long before the
+# safety valve below flushes it unmodified.
 _CITATION_LOCK_BUFFER_CAP = 220
+
+def _optional_section_omitted(buffer: str, after_idx: int, next_prefix: str) -> bool:
+    """Looks at whatever has streamed in right after position `after_idx` (which must sit right
+    after the blank line ending some earlier CONFIRMED section) and decides whether the next
+    optional section -- expected to start with `next_prefix` -- was skipped. Returns True only
+    once enough text has arrived to be SURE it diverges from `next_prefix` (a true prefix match,
+    even a short partial one, returns False -- "not yet known, keep waiting" -- rather than a
+    false positive)."""
+    after = buffer[after_idx:].lstrip("\n")
+    if not after:
+        return False
+    compare_len = min(len(after), len(next_prefix))
+    return after[:compare_len] != next_prefix[:compare_len]
+
+def _chapter_section_resolved_absent(buffer: str) -> bool:
+    """True once the buffer proves the model is NOT going to write a Chapter: line at all --
+    either because NEET Importance itself was skipped (the mnemonic/study-aid or format-follow-up
+    case, where VISUAL_INTENT goes straight into the answer content) or because NEET Importance
+    is present but Chapter was skipped after it (the ordinary no-retrieval case). Used in place of
+    the old "the literal 'Answer:' that always immediately follows" check -- that heading was
+    removed from the prompt format, so there's no longer a single fixed literal that unconditionally
+    marks the end of the optional-citation prefix across all three shapes; this walks the two
+    optional sections in order instead. Returns False (keep buffering) whenever it's too early to
+    tell, exactly like the literal check it replaces -- the safety valve below still catches any
+    shape this doesn't anticipate."""
+    vi_idx = buffer.find(_VISUAL_INTENT_LINE_PREFIX)
+    if vi_idx == -1:
+        return False
+    vi_para_end = buffer.find("\n\n", vi_idx)
+    if vi_para_end == -1:
+        return False
+    after_vi = vi_para_end + 2
+    if _optional_section_omitted(buffer, after_vi, _NEET_IMPORTANCE_LINE_PREFIX):
+        return True  # NEET Importance (and therefore Chapter) both skipped
+    importance_idx = buffer.find(_NEET_IMPORTANCE_LINE_PREFIX, after_vi)
+    if importance_idx == -1:
+        return False  # NEET Importance prefix matches so far but hasn't fully arrived yet
+    imp_para_end = buffer.find("\n\n", importance_idx)
+    if imp_para_end == -1:
+        return False
+    after_imp = imp_para_end + 2
+    return _optional_section_omitted(buffer, after_imp, _NCERT_CHAPTER_LINE_PREFIX)
 
 async def _force_citation_when_no_retrieval(stream, has_retrieval: bool):
     """Wraps a doubt's answer stream (text -- DeepSeek/Qwen -- or image/PDF -- Gemini, both use
@@ -7040,10 +7088,10 @@ async def _force_citation_when_no_retrieval(stream, has_retrieval: bool):
     zero cost -- those answers are entirely unaffected by this function, exactly as before; only
     the no-retrieval path is touched.
 
-    Only buffers the small prefix up through the Chapter line (or through the literal "Answer:"
-    that always immediately follows it, if the model chose the prompt's other allowed option of
-    omitting the line entirely) -- everything after that point streams live and unmodified, so
-    this costs at most one short, near-instant buffering delay at the very start of an answer,
+    Only buffers the small prefix up through the Chapter line (or, if the model chose the
+    prompt's other allowed option of omitting it, up through confirming that omission -- see
+    _chapter_section_resolved_absent) -- everything after that point streams live and unmodified,
+    so this costs at most one short, near-instant buffering delay at the very start of an answer,
     not the full-response buffering _stream_qwen_verified uses (that one has no choice, since
     verification needs the complete answer before it can decide anything; this fix doesn't need
     to inspect the model's answer content at all, only find-and-strip one line).
@@ -7085,8 +7133,7 @@ async def _force_citation_when_no_retrieval(stream, has_retrieval: bool):
             yield buffer[:chapter_idx] + buffer[nl_idx:].lstrip("\n")
             continue
 
-        answer_idx = buffer.find("Answer:")
-        if answer_idx != -1:
+        if _chapter_section_resolved_absent(buffer):
             # Model already omitted the Chapter line entirely (the prompt's other allowed
             # option) -- nothing to strip, pass through unmodified.
             resolved = True
@@ -7849,12 +7896,12 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
 
 IMPORTANT -- BE CONCISE:
 - Do not restate or rephrase the question before answering.
-- For conceptual/definitional/factual questions (no calculation required), give the Answer in
+- For conceptual/definitional/factual questions (no calculation required), give the answer in
   2-4 tight bullet points maximum -- do not add a separate lengthy walkthrough on top of the Key
   Points section already required by the format above.
 - For numerical/derivation questions, keep Given/Formula/Solution as short as correctness allows
   -- show the necessary steps only, never restate the same substitution twice.
-- Do not repeat the same fact in both the Answer section and the Key Points section -- each
+- Do not repeat the same fact in both the answer and the Key Points section -- each
   should add distinct information, not duplicate it.
 - Keep the Quick Recall line to one short sentence.
 - Never use filler transition phrases like "Let's break this down" or "To understand this, we
@@ -7872,23 +7919,24 @@ IMPORTANT -- BE CONCISE:
         # nothing else. That overshot: the explanation is still wanted, just after the answer
         # instead of after paragraphs of buildup. This version keeps the full normal format
         # (VISUAL_INTENT, NEET Importance, Chapter, Key Points, Quick Recall all unchanged) and
-        # only changes what the Answer: section's own first line says -- it now doubles as the
-        # section heading AND the answer statement ("Answer: C) Mitochondria", not a bare
-        # "Answer:" header followed by one), with the same explanation as before immediately
-        # after it. Still starts with the literal word "Answer:" either way, so
-        # _force_citation_when_no_retrieval's own "Answer:" passthrough check still resolves it
-        # immediately rather than buffering it as an unrecognized shape.
+        # only changes what the answer's own first line says -- it's now the bolded correct-
+        # option line ("**Correct option: C) Mitochondria**") rather than a plain explanation
+        # building up to it. No "Answer:" heading precedes it either way (that label was removed
+        # from the prompt format entirely -- see SYSTEM_PROMPT's own format template), so
+        # _force_citation_when_no_retrieval's own _chapter_section_resolved_absent check still
+        # resolves this shape immediately rather than buffering it as unrecognized.
         mcq_context = """
 
 IMPORTANT -- MULTIPLE-CHOICE QUESTION ANSWER-FIRST RULE:
 If the question shown includes multiple-choice options (e.g. labeled A/B/C/D, 1/2/3/4, or similar),
 follow the exact same format as always (VISUAL_INTENT, NEET Importance, Chapter, Key Points, Quick
-Recall all still required, same length and depth as any other answer). The one thing to watch is
-the Answer: section's own first line -- state the correct option there FIRST, in bold, exactly as
+Recall all still required, same length and depth as any other answer, with no "Answer:" heading --
+go straight from Chapter:/NEET Importance: into the answer content itself). The one thing to watch
+is the answer's own first line -- state the correct option there FIRST, in bold, exactly as
 the format rules above already specify ("**Correct option: <letter>) <text>**", or "**Not sure -
 best answer: <letter>) <text>**" if you are not confident), BEFORE any explanation. Do not describe
 the options or build up to the answer first and only reveal which one is correct at the end -- the
-bolded option line must be the very first thing under "Answer:". Then continue directly into the
+bolded option line must be the very first thing in the answer. Then continue directly into the
 full explanation (including why each other option is wrong) on the lines after it, exactly as you
 normally would -- do not shorten, skip, or omit anything else. If there are no multiple-choice
 options in the question, ignore this instruction entirely.""" if (images or pdf) else ""
@@ -8420,9 +8468,10 @@ Never use emojis anywhere in your response. Never use an em dash (—) either --
 with a space on each side instead (e.g. "osmosis - movement of water" not "osmosis — movement of
 water").
 
-Format your response exactly like this:
+Format your response exactly like this (no "Answer:" heading or label before the correct option
+line -- state it directly, as the very first line):
 
-Answer: [correct option] - [option text]
+[correct option] - [option text]
 
 Solution:
 - [step 1]
@@ -8434,7 +8483,8 @@ Key Concept:
 
 For a numerical/calculation question (one with given quantities and a formula to apply -- e.g.
 physics or chemistry numericals, including circuits), replace the Solution section above with
-this stricter layout instead -- keep the Answer and Key Concept lines exactly as they are:
+this stricter layout instead -- keep the first line (the correct option) and Key Concept lines
+exactly as they are:
 
 Solution:
 Given:

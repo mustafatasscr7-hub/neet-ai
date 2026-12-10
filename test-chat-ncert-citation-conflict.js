@@ -39,7 +39,7 @@ const escapeHtmlBlock = extractBlock(
   '    // ---------------- Match List-I / List-II formatting ----------------'
 );
 
-const exportNames = ['extractAnswerMeta', 'renderNcertSectionsCardHtml', 'getActiveNcertQuotes', 'escapeHtml'];
+const exportNames = ['extractAnswerMeta', 'renderNcertSectionsCardHtml', 'getActiveNcertQuotes', 'escapeHtml', 'stripLeadingAnswerLabel', 'buildPyqSearchQuery'];
 const sandbox = {
   // Minimal createElement('div') stub for escapeHtml's textContent->innerHTML round trip --
   // mirrors real browser/DOM behavior for the three entities a text node's innerHTML actually
@@ -174,6 +174,74 @@ test('reload render built from getActiveNcertQuotes matches a fresh live render 
   assert.strictEqual(reloadCard, liveCard, 'a reload must show the identical card the live render showed');
   assert(!reloadMeta.metaHtml.includes('answer-chapter-pill') && reloadCard.includes('ncert-sections-card'),
     'the reloaded message must show the card, not a conflicting chapter pill');
+});
+
+console.log('\nstripLeadingAnswerLabel / extractAnswerMeta: the removed "Answer:" heading (2026-12-10)');
+
+test('bare "Answer:" label stripped from the very start', () => {
+  assert.strictEqual(mod.stripLeadingAnswerLabel('Answer:\nThe cell is the basic unit of life.'), 'The cell is the basic unit of life.');
+});
+
+test('bolded "**Answer:**" label stripped (bold wraps the whole label)', () => {
+  assert.strictEqual(mod.stripLeadingAnswerLabel('**Answer:**\nThe cell is the basic unit of life.'), 'The cell is the basic unit of life.');
+});
+
+test('"**Answer**:" label stripped (bold wraps only the word)', () => {
+  assert.strictEqual(mod.stripLeadingAnswerLabel('**Answer**:\nThe cell is the basic unit of life.'), 'The cell is the basic unit of life.');
+});
+
+test('"Answer -" (hyphen separator) label stripped, same line content follows directly', () => {
+  assert.strictEqual(mod.stripLeadingAnswerLabel('Answer - C) Mitochondria is the powerhouse.'), 'C) Mitochondria is the powerhouse.');
+});
+
+test('case-insensitive match', () => {
+  assert.strictEqual(mod.stripLeadingAnswerLabel('ANSWER:\nOhm\'s law states V = IR.'), 'Ohm\'s law states V = IR.');
+});
+
+test('old Hindi "उत्तर:" counterpart also stripped (its own prompt mapping was removed too)', () => {
+  assert.strictEqual(mod.stripLeadingAnswerLabel('उत्तर:\nकोशिका जीवन की मूल इकाई है।'), 'कोशिका जीवन की मूल इकाई है।');
+});
+
+test('mid-sentence "Answer" is left completely untouched', () => {
+  const text = 'Answer Key: the correct option is B. See the Answer section below for the full working.';
+  assert.strictEqual(mod.stripLeadingAnswerLabel(text), text, 'must not touch "Answer Key:" or a later "Answer section" mention');
+});
+
+test('text with no label at all passes through unchanged', () => {
+  const text = '**Correct option: D) Brinjal**\nBrinjal is a modified stem.';
+  assert.strictEqual(mod.stripLeadingAnswerLabel(text), text);
+});
+
+test('extractAnswerMeta strips a leading "Answer:" left over from an old saved chat (Chapter present)', () => {
+  const oldStyleText = 'VISUAL_INTENT: no\n\nNEET Importance: 4/5\n\nChapter: NCERT Class 11, Chapter 8 — Cell: The Unit of Life\n\n' +
+    'Answer:\nThe cell is the basic structural and functional unit of life.\n\nKey Points:\n- Point 1';
+  const { cleanText, metaHtml, chapterText } = mod.extractAnswerMeta(oldStyleText, false);
+  assert(!cleanText.startsWith('Answer:'), 'leading "Answer:" must not survive into cleanText: ' + cleanText);
+  assert(cleanText.startsWith('The cell is'), 'content should start immediately, no heading in front: ' + cleanText);
+  // The chapter pill/stars/PYQ-query sharpening (existing parsers) must still work exactly as
+  // before -- unaffected by the new strip, which only ever touches text AFTER these are already
+  // extracted from the raw text.
+  assert(metaHtml.includes('answer-chapter-pill') && metaHtml.includes('answer-stars'), 'chapter pill and stars must still render: ' + metaHtml);
+  assert.strictEqual(chapterText, 'Cell: The Unit of Life');
+  // PYQ button: its search query is sharpened with this same chapterText -- unaffected by the
+  // "Answer:" strip, since chapterText comes from the Chapter: line, never from cleanText.
+  assert.strictEqual(mod.buildPyqSearchQuery('what is a cell', chapterText), 'what is a cell — Cell: The Unit of Life');
+});
+
+test('extractAnswerMeta strips a leading "Answer:" for the mnemonic/study-aid shape (no NEET Importance/Chapter at all)', () => {
+  const mnemonicText = 'VISUAL_INTENT: no\n\nAnswer:\n- OIL RIG: Oxidation Is Loss, Reduction Is Gain.\n\nKey Points:\n- works for redox mnemonics.';
+  const { cleanText, metaHtml } = mod.extractAnswerMeta(mnemonicText, false);
+  assert(!cleanText.startsWith('Answer:'), 'leading "Answer:" must be stripped even with no NEET Importance/Chapter to anchor on: ' + cleanText);
+  assert(cleanText.startsWith('- OIL RIG'), cleanText);
+  assert.strictEqual(metaHtml, '', 'no chapter pill/stars for this shape, exactly as before (unaffected by the strip)');
+});
+
+test('a fresh answer with no "Answer:" label at all (new prompt format) renders identically either way', () => {
+  const newStyleText = 'VISUAL_INTENT: no\n\nNEET Importance: 4/5\n\nChapter: NCERT Class 11, Chapter 8 — Cell: The Unit of Life\n\n' +
+    'The cell is the basic structural and functional unit of life.\n\nKey Points:\n- Point 1';
+  const { cleanText, metaHtml } = mod.extractAnswerMeta(newStyleText, false);
+  assert.strictEqual(cleanText, 'The cell is the basic structural and functional unit of life.\n\nKey Points:\n- Point 1');
+  assert(metaHtml.includes('answer-chapter-pill') && metaHtml.includes('answer-stars'), 'chapter pill and stars unaffected by there being no label to strip: ' + metaHtml);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

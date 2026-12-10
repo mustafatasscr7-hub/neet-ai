@@ -301,12 +301,84 @@ def test_answer_first_order():
 
     solve_prompt = server._solve_system_prompt("en", False)
     check("solve prompt bans em dash too", "Never use an em dash" in solve_prompt)
-    check("solve prompt's Answer line uses a hyphen, not an em dash", "Answer: [correct option] - [option text]" in solve_prompt)
+    check("solve prompt's correct-option line uses a hyphen, not an em dash", "[correct option] - [option text]" in solve_prompt)
 
     with Harness([GOOD_CHAT]) as h:
         asyncio.run(drain(server.stream_response("What is the SI unit of force? A) Newton B) Joule C) Watt D) Pascal", personalize=False, skip_cache=True)))
         check("MCQ-shaped text doubt still gets MCQ_AMBIGUOUS_GUARD appended", server.MCQ_AMBIGUOUS_GUARD in h.systems[0])
         check("MCQ-shaped text doubt prompt still carries the bolded answer-first rule", "**Correct option:" in h.systems[0])
+
+
+# ---------- 5. "Answer:" section heading removed (2026-12-10) ----------
+# The model used to lead every answer with a literal "Answer:" heading right after Chapter:/NEET
+# Importance: (or right after VISUAL_INTENT, for the mnemonic/study-aid/format-follow-up shape
+# that skips both). That heading is now gone from every prompt that used to carry it -- the
+# answer's own first line (the bolded MCQ line, "Final Answer:", or a plain sentence) comes
+# directly, with nothing in front of it. See chat.html's stripLeadingAnswerLabel for the render-
+# side safety net covering old saved chats/cached PYQ solutions still carrying the old heading.
+
+async def _chunks_from(*parts):
+    for p in parts:
+        yield p
+
+
+def test_answer_label_removed_from_prompts():
+    print("\n[5a] \"Answer:\" heading removed from every prompt that used to carry it")
+    check("SYSTEM_PROMPT's format template has no literal \"Answer:\" heading line",
+          "\nAnswer:\n" not in server.SYSTEM_PROMPT)
+    check("SYSTEM_PROMPT explicitly tells the model never to write one",
+          'never write a literal "Answer:" heading' in server.SYSTEM_PROMPT)
+    check("...while the bolded MCQ answer-first rule still survives without it",
+          "**Correct option:" in server.SYSTEM_PROMPT and "**Not sure - best answer:" in server.SYSTEM_PROMPT)
+
+    insufficient = server._build_insufficient_data_answer("the second tower's height")
+    check("the deterministic insufficient-data template has no \"Answer:\" heading either",
+          "Answer:\n" not in insufficient, insufficient)
+    check("...but still states its Final Answer line, unchanged", "Final Answer: Cannot be determined" in insufficient)
+
+    solve_prompt = server._solve_system_prompt("en", False)
+    check("solve prompt's format template has no \"Answer:\" heading either",
+          "Answer: [correct option]" not in solve_prompt)
+    check("solve prompt explicitly says not to add one", 'no "Answer:" heading' in solve_prompt)
+
+    check("HINDI_LANG_CONTEXT no longer maps \"Answer:\" to \"उत्तर:\"",
+          '"Answer:" becomes "उत्तर:"' not in server.HINDI_LANG_CONTEXT)
+    check("...but still carries the other fixed Hindi labels (Key Points, Quick Recall)",
+          '"Key Points:" becomes "मुख्य बिंदु:"' in server.HINDI_LANG_CONTEXT)
+
+
+def test_force_citation_chapter_omitted_without_answer_marker():
+    print("\n[5b] _force_citation_when_no_retrieval: Chapter omitted, no \"Answer:\" marker to rely on")
+    # Regression guard for _chapter_section_resolved_absent, the replacement for the old "look for
+    # the literal Answer: that always immediately follows" check -- that marker no longer exists,
+    # so this walks VISUAL_INTENT -> [NEET Importance] -> [Chapter] instead. Covers all three
+    # shapes the real prompt can produce.
+
+    # (a) NEET Importance present, Chapter omitted (the ordinary no-retrieval case) -- content
+    # goes straight from NEET Importance into the bolded MCQ answer-first line.
+    no_chapter_mcq = "VISUAL_INTENT: no\n\nNEET Importance: 3/5\n\n**Correct option: B) Mitosis**\nExplanation..."
+    out = asyncio.run(drain(server._force_citation_when_no_retrieval(_chunks_from(no_chapter_mcq), False)))
+    check("(a) passed through unmodified, no Chapter line to strip", out == no_chapter_mcq, repr(out))
+
+    # (b) Both NEET Importance and Chapter omitted (mnemonic/study-aid/format-follow-up shape) --
+    # content follows VISUAL_INTENT directly.
+    mnemonic_shape = "VISUAL_INTENT: no\n\n- A handy mnemonic: OIL RIG for redox.\n\nKey Points:\n- reduction is gain."
+    out = asyncio.run(drain(server._force_citation_when_no_retrieval(_chunks_from(mnemonic_shape), False)))
+    check("(b) passed through unmodified, neither NEET Importance nor Chapter to strip", out == mnemonic_shape, repr(out))
+
+    # (c) Chapter genuinely present -- still stripped correctly against this new no-heading shape
+    # specifically (test_ncert_old_chapter_confidence.py already covers the baseline fixture).
+    with_chapter = "VISUAL_INTENT: no\n\nNEET Importance: 3/5\n\nChapter: NCERT Class 11, Chapter 10 — Cell Cycle\n\n**Correct option: B) Mitosis**"
+    expected = "VISUAL_INTENT: no\n\nNEET Importance: 3/5\n\n**Correct option: B) Mitosis**"
+    out = asyncio.run(drain(server._force_citation_when_no_retrieval(_chunks_from(with_chapter), False)))
+    check("(c) Chapter line still stripped when present", out == expected, repr(out))
+
+    # Split across chunk boundaries that land mid-way through "NEET Importance:" itself (that
+    # literal spans indices 19-35 of no_chapter_mcq) to exercise the buffering path for real, not
+    # just a single-chunk shortcut.
+    parts = [no_chapter_mcq[:19], no_chapter_mcq[19:27], no_chapter_mcq[27:]]
+    out = asyncio.run(drain(server._force_citation_when_no_retrieval(_chunks_from(*parts), False)))
+    check("(a) still correct split across chunk boundaries", out == no_chapter_mcq, repr(out))
 
 
 if __name__ == "__main__":
@@ -316,5 +388,7 @@ if __name__ == "__main__":
     test_inert_pair_scoping()
     test_personalisation()
     test_answer_first_order()
+    test_answer_label_removed_from_prompts()
+    test_force_citation_chapter_omitted_without_answer_marker()
     print(f"\n{len(_passed)} passed, {len(_failed)} failed")
     sys.exit(1 if _failed else 0)

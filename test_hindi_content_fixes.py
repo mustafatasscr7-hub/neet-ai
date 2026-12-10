@@ -97,7 +97,10 @@ def test_hindi_numerical_labels():
     ctx = server.HINDI_LANG_CONTEXT
     for en, hi in [("Given:", "दिया गया है:"), ("Formula:", "सूत्र:"), ("Solution:", "हल:"), ("Final Answer:", "अंतिम उत्तर:")]:
         check(f'"{en}" -> "{hi}"', f'"{en}" becomes "{hi}"' in ctx)
-    check("earlier label mappings kept", '"Answer:" becomes "उत्तर:"' in ctx and '"Key Points:" becomes "मुख्य बिंदु:"' in ctx)
+    check("earlier label mapping kept", '"Key Points:" becomes "मुख्य बिंदु:"' in ctx)
+    check("the removed \"Answer:\" heading has no Hindi mapping either (2026-12-10)",
+          '"Answer:" becomes "उत्तर:"' not in ctx)
+    check("Hindi context explicitly bans a literal Answer:/उत्तर: heading too", "उत्तर:" in ctx and "heading" in ctx.lower())
     check("English template itself unchanged", "Given:\n" in server.SYSTEM_PROMPT and "Final Answer: Maximum height" in server.SYSTEM_PROMPT)
 
 

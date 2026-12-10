@@ -3597,6 +3597,22 @@ let selectedImages = [];
       return text ? text.replace(LEGACY_ANSWER_MARKER_RE, '') : text;
     }
 
+    // Render-side safety net for the "Answer:" section heading removed from server.py's SYSTEM_PROMPT/
+    // _solve_system_prompt (2026-12-10) -- the model no longer writes one, but this still strips a
+    // leading "Answer:"/"**Answer:**"/"Answer -" label (or its old Hindi counterpart "उत्तर:"),
+    // case-insensitively, with either markdown-bold placement, so an OLD saved chat/cached PYQ
+    // solution generated before that change, or any model that still emits the label despite the
+    // instruction, renders exactly as if it had never been there. Anchored at the very start (^)
+    // ONLY -- never touches "Answer" anywhere else in real content (mid-sentence, "Answer Key:",
+    // etc.), since the separator right after the word must be ':' or '-' for the match to fire at
+    // all. Shared by extractAnswerMeta (chat doubts, after NEET Importance/Chapter are stripped --
+    // or immediately, for the mnemonic/study-aid shape that has neither) and parseWithMath (the PYQ
+    // solve modal's raw text, which never has NEET Importance/Chapter lines to strip first).
+    const LEADING_ANSWER_LABEL_RE = /^\s*\*{0,2}\s*(answer|उत्तर)\s*\*{0,2}\s*[:\-]\s*\*{0,2}\s*\n*/i;
+    function stripLeadingAnswerLabel(text) {
+      return text ? text.replace(LEADING_ANSWER_LABEL_RE, '') : text;
+    }
+
     // suppressChapter: true when a verified "From NCERT" quote card (see renderNcertSectionsCardHtml)
     // is being shown for this same message -- the card already names its own chapter in each
     // quote's citation, so the separate chapter pill this function would otherwise build is
@@ -3622,12 +3638,19 @@ let selectedImages = [];
       text = text.replace(/^\s*VISUAL_INTENT:\s*(yes|no)\s*\n+/i, '');
       const ratingMatch = text.match(/NEET Importance:\s*\[?(\d)\]?\s*\/\s*5/i);
       const chapterMatch = text.match(/\**\s*Chapter:\**\s*\[?([^\n\]]+)\]?/i);
-      if (!ratingMatch && !chapterMatch) return { cleanText: text, metaHtml: '' };
+      // Neither line present -- either a non-doubt reply, or the mnemonic/study-aid/format-
+      // follow-up shape (SYSTEM_PROMPT omits both NEET Importance and Chapter there), where the
+      // answer content follows VISUAL_INTENT directly. Still worth stripping a leading "Answer:"
+      // label here too -- an old saved reply in that shape never had NEET Importance/Chapter to
+      // strip in the first place, so this is the only chance to catch it.
+      if (!ratingMatch && !chapterMatch) return { cleanText: stripLeadingAnswerLabel(text), metaHtml: '' };
 
-      const cleanText = text
-        .replace(/NEET Importance:\s*\[?\d\]?\s*\/\s*5\s*\n*/i, '')
-        .replace(/\**\s*Chapter:\**\s*\[?[^\n\]]+\]?\s*\n*/i, '')
-        .replace(/^\s+/, '');
+      const cleanText = stripLeadingAnswerLabel(
+        text
+          .replace(/NEET Importance:\s*\[?\d\]?\s*\/\s*5\s*\n*/i, '')
+          .replace(/\**\s*Chapter:\**\s*\[?[^\n\]]+\]?\s*\n*/i, '')
+          .replace(/^\s+/, '')
+      );
 
       let starsHtml = '';
       if (ratingMatch) {
@@ -3947,7 +3970,7 @@ let selectedImages = [];
     }
 
     function parseWithMath(text) {
-      let html = stripAnswerEmojiMarkers(text);
+      let html = stripLeadingAnswerLabel(stripAnswerEmojiMarkers(text));
       // Terminator covers every real "Solution:" shape in this codebase. server.py's /solve PYQ
       // template (reused by the PYQ-modal solve box) has no Final Answer line and ends the block
       // at "Key Concept:". server.py's /chat numeric-answer format moved its "Final Answer:" line
