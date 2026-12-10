@@ -1,6 +1,6 @@
 {
   "scripts": {
-    "test": "node test-paste-parser.js && node test-error-formatter.js && node test-chat-sync-client.js && node test-ncert-content-draft-restore.js && node test-ncert-content-local-edit.js && node test-formula-insert.js"
+    "test": "node test-paste-parser.js && node test-error-formatter.js && node test-chat-sync-client.js && node test-ncert-content-draft-restore.js && node test-ncert-content-local-edit.js && node test-ncert-content-card-save.js && node test-formula-insert.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.106.0"

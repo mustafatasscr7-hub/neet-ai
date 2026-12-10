@@ -193,9 +193,11 @@
   .fk-rx-row input[type="text"]:focus { border-color: #4f8ef7; }
   .fk-rx-row select { background: #151515; border: 1px solid #2a2a2a; border-radius: 5px; padding: 7px 8px; color: #ececec; font-size: 12px; font-family: 'Inter', sans-serif; outline: none; min-height: 30px; }
 
-  /* "Save all" for the loaded-chapter editor -- editing a heading/text no longer saves itself;
-     it marks the row with a small blue dot and the change sits in memory until Save all runs. */
-  .edited-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #4f8ef7; margin-left: 7px; vertical-align: middle; }
+  /* Editing a heading/text commits to memory immediately but doesn't persist itself -- every
+     section card (loaded chapter, manual chapter, upload preview) shows this badge the moment any
+     field differs from what was last saved, and it disappears again only once that section is
+     actually saved (its own Save button, or a batch Save all/Apply that covers it). */
+  .edited-dot { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 10px; background: #4f8ef722; color: #4f8ef7; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; vertical-align: middle; }
   .save-all-bar { padding: 10px 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .save-all-bar-top { border-bottom: 1px solid #1a1a1a; }
   .save-all-bar-bottom { border-top: 1px solid #1a1a1a; }
@@ -770,11 +772,17 @@
   // structural validation after every single action.
   window._editState = {};
 
-  // Chapter mode only: warn before leaving the page (reload, close tab, navigate away) while any
-  // section has an unsaved edit sitting in memory.
+  // Warn before leaving the page (reload, close tab, navigate away) while any section in any
+  // editor -- loaded chapter, manual chapter, or upload preview -- has an unsaved edit sitting in
+  // memory. Never auto-saves; this is a warning only.
+  function anyUnsavedSections() {
+    return Object.keys(window._editState).some(containerId => {
+      const state = window._editState[containerId];
+      return state && Array.isArray(state.sections) && state.sections.some(s => s._dirty);
+    });
+  }
   window.addEventListener('beforeunload', function (e) {
-    const state = window._editState['detailSections'];
-    if (state && state.mode && state.mode.type === 'chapter' && state.sections.some(s => s._dirty)) {
+    if (anyUnsavedSections()) {
       e.preventDefault();
       e.returnValue = '';
     }
@@ -793,11 +801,14 @@
       flags.map(f => `<li>${escapeHtml(f)}</li>`).join('') + '</ul>Edit a section below to fix it.';
   }
 
-  // A section carries _dirty/_origHeading/_origText in chapter and manual mode (both commit
-  // heading/text edits live, on every keystroke -- see onFieldEdited) -- the preview editor (not
-  // yet applied to the database) keeps its original immediate-save-on-click behavior unchanged.
+  // Every section carries _dirty/_origHeading/_origText in every mode (chapter, manual, preview)
+  // -- heading/text edits commit live into memory on every keystroke (see onFieldEdited) and
+  // _dirty just tracks whether the current value still matches what was last saved. Only used for
+  // a FRESH, already-saved load (initial render, chapter switch, draft restore) where "current"
+  // and "saved" are the same thing by definition -- a structural edit (insert/delete/merge/move)
+  // must NOT re-stamp this way, or it would wipe dirty-tracking for every other section in the
+  // list; see recomputeDirtyTracking for that case instead.
   function stampOriginals(sections, mode) {
-    if (mode.type === 'preview') return sections || [];
     return (sections || []).map(s => Object.assign({}, s, { _dirty: false, _origHeading: s.heading, _origText: s.text }));
   }
 
@@ -852,7 +863,7 @@
       if (state.insertAt === i) html += renderInsertForm(containerId, i, true);
       const s = sections[i];
       const open = state.openIndex === i;
-      const dot = isChapterMode ? `<span class="edited-dot" id="${containerId}-dot-${i}" style="${s._dirty ? '' : 'display:none;'}" title="Unsaved changes"></span>` : '';
+      const dot = `<span class="edited-dot" id="${containerId}-dot-${i}" style="${s._dirty ? '' : 'display:none;'}" title="Unsaved changes">Unsaved</span>`;
       html += `
         <div class="edit-section-row">
           <div class="edit-section-row-head" onclick="toggleSectionEditor('${containerId}', ${i})">
@@ -870,18 +881,20 @@
 
   function renderSectionEditorForm(containerId, i, s) {
     const modeType = window._editState[containerId].mode.type;
-    // Chapter and manual mode both commit heading/text into memory on every keystroke (no
-    // separate per-section Save click) -- manual mode just has nothing stored server-side yet to
-    // regenerate keywords against, so only chapter mode gets that button.
-    const liveCommit = modeType === 'chapter' || modeType === 'manual';
+    // Every mode commits heading/text into memory on every keystroke now (see onFieldEdited) --
+    // nothing typed can be lost to a re-render triggered elsewhere. Chapter mode keeps its
+    // existing batch "Save all" (no per-card button); manual and preview both get their own
+    // per-card Save button + Unsaved marker, since neither has any other commit point before
+    // their one bulk action (Save all / Apply) -- manual mode has nothing stored server-side yet
+    // to regenerate keywords against, so only chapter mode gets that button.
     const regenBtn = modeType === 'chapter'
       ? `<button type="button" class="action-btn" onclick="regenerateSectionKeywords('${containerId}', ${i})">Regenerate keywords</button>`
       : '';
-    const saveBtn = liveCommit
-      ? ''
-      : `<button type="button" class="action-btn" onclick="runSectionAction('${containerId}', ${i}, 'save')">Save</button>`;
-    const headingOninput = liveCommit ? ` oninput="onFieldEdited('${containerId}', ${i})"` : '';
-    const textOninput = liveCommit ? `onFieldEdited('${containerId}', ${i})` : `updateLiveWc('${containerId}', ${i})`;
+    const saveBtn = (modeType === 'preview' || modeType === 'manual')
+      ? `<button type="button" class="action-btn" onclick="saveSectionCard('${containerId}', ${i})">Save</button>`
+      : '';
+    const headingOninput = ` oninput="onFieldEdited('${containerId}', ${i})"`;
+    const textOninput = `onFieldEdited('${containerId}', ${i})`;
     const headingId = `${containerId}-heading-${i}`;
     const textId = `${containerId}-text-${i}`;
     return `
@@ -907,9 +920,11 @@
     `;
   }
 
-  // Chapter mode only: typing updates the in-memory section (so the row/word-count reflect it)
-  // and marks it dirty without saving -- no network call, and no full-list re-render (that would
-  // blow away the textarea's cursor position while the admin is still typing).
+  // Every mode: typing updates the in-memory section (so the row/word-count reflect it) and marks
+  // it dirty -- no network call, and no full-list re-render (that would blow away the textarea's
+  // cursor position while the admin is still typing, and would also collapse any OTHER open
+  // card). This is what makes Save all/Apply/Create always see the latest typed content for
+  // every section, including one just added -- nothing sits in a DOM field only.
   function onFieldEdited(containerId, i) {
     const state = window._editState[containerId];
     if (!state) return;
@@ -926,6 +941,52 @@
     // whole chapter) -- only chapter mode's batch-edit bar needs this.
     if (state.mode.type === 'chapter') updateSaveAllButtons(containerId);
     if (state.mode.type === 'manual') saveManualDraft();
+    if (state.mode.type === 'preview' && currentPreview) {
+      currentPreview.sections = state.sections;
+      currentPreview.words = state.sections.reduce((sum, sec) => sum + wordCount(sec.text), 0);
+      currentPreview.flags = jsValidateSectionsLocal(state.sections.map(sec => ({ heading: sec.heading, text: sec.text })));
+      currentPreview.section_count = state.sections.length;
+      saveDraft();
+      refreshPreviewBanner();
+    }
+  }
+
+  // Explicit per-card "Save" for the manual-chapter and upload-preview editors: every field
+  // already committed into state.sections live (see onFieldEdited above), so this never loses
+  // anything -- it validates (a blank heading keeps the card Unsaved with the error shown, same
+  // rule _apply_section_edit_action's 'save' action enforces server-side), then marks just THIS
+  // section clean. Deliberately does not touch any other section's _dirty, and never re-renders
+  // the whole list, so it cannot mark a different unsaved card "Saved" by accident. Clicking it
+  // again with nothing changed is a no-op, not a duplicate -- this only ever updates sections[i]
+  // in place, never appends.
+  function saveSectionCard(containerId, i) {
+    const state = window._editState[containerId];
+    if (!state) return;
+    const s = state.sections[i];
+    if (!s) return;
+    const statusEl = document.getElementById(`${containerId}-status-${i}`);
+    if (!(s.heading || '').trim()) {
+      if (statusEl) { statusEl.textContent = 'Heading is required.'; statusEl.className = 'edit-section-status error'; }
+      return;
+    }
+    s._dirty = false;
+    s._origHeading = s.heading;
+    s._origText = s.text;
+    const dot = document.getElementById(`${containerId}-dot-${i}`);
+    if (dot) dot.style.display = 'none';
+    if (statusEl) { statusEl.textContent = 'Saved.'; statusEl.className = 'edit-section-status success'; }
+
+    const flags = jsValidateSectionsLocal(state.sections.map(sec => ({ heading: sec.heading, text: sec.text })));
+    if (state.mode.type === 'preview' && currentPreview) {
+      currentPreview.sections = state.sections;
+      currentPreview.flags = flags;
+      saveDraft();
+      renderFlagsBox('flagsBox', flags);
+      updateApplyButtonState();
+    } else if (state.mode.type === 'manual') {
+      renderFlagsBox('manualFlagsBox', flags);
+      saveManualDraft();
+    }
   }
 
   function updateSaveAllButtons(containerId) {
@@ -1244,21 +1305,44 @@
     return flags;
   }
 
+  // Recomputes _dirty for every section after a structural edit (insert/delete/merge/move),
+  // preserving each surviving section's own _origHeading/_origText (carried through
+  // jsApplySectionEditAction's shallow clones, since it only ever touches heading/text) instead of
+  // resetting it -- so editing section 2 and then inserting a new section 5 elsewhere doesn't
+  // silently mark section 2 "saved" just because the whole array got rebuilt. A brand-new section
+  // has no _origHeading at all yet; defaulting it to '' makes it read as dirty ("Unsaved")
+  // immediately, since a real heading is always non-empty -- it only clears once its own Save (or
+  // a Save all/Apply covering it) runs.
+  function recomputeDirtyTracking(sections) {
+    return (sections || []).map(s => {
+      const hasOrig = Object.prototype.hasOwnProperty.call(s, '_origHeading');
+      const origHeading = hasOrig ? s._origHeading : '';
+      const origText = hasOrig ? s._origText : '';
+      return Object.assign({}, s, {
+        _origHeading: origHeading, _origText: origText,
+        _dirty: s.heading !== origHeading || s.text !== origText,
+      });
+    });
+  }
+
   // Runs one editor action against the preview's current in-memory sections and returns the same
   // {sections, flags, words, section_count} shape postSectionEdit's server round trip used to --
   // or {error} -- so applyEditResult/runSectionAction/runInsertAction don't need to know which
-  // path produced the result.
+  // path produced the result. Passes the full section objects through (not a stripped {heading,
+  // text} copy) so _dirty/_origHeading/_origText survive a move/merge/delete alongside their row's
+  // content -- see recomputeDirtyTracking.
   function runLocalSectionEdit(state, action, index, heading, text) {
-    const plain = state.sections.map(s => ({ heading: s.heading, text: s.text }));
-    const [newSections, err] = jsApplySectionEditAction(plain, action, index, heading, text);
+    const current = state.sections.map(s => Object.assign({}, s));
+    const [newSections, err] = jsApplySectionEditAction(current, action, index, heading, text);
     if (err) return { error: err };
+    const tracked = recomputeDirtyTracking(newSections);
     // ordinal/word_count on every section, same as the server's own _renumber_sections -- Apply
     // and the localStorage draft only ever read heading/text themselves, but other code in this
     // page (e.g. restoreDraft's word count) still checks for these fields first.
-    newSections.forEach((s, i) => { s.ordinal = i; s.word_count = wordCount(s.text); });
-    const flags = jsValidateSectionsLocal(newSections);
-    const words = newSections.reduce((sum, s) => sum + wordCount(s.text), 0);
-    return { sections: newSections, flags, words, section_count: newSections.length };
+    tracked.forEach((s, i) => { s.ordinal = i; s.word_count = wordCount(s.text); });
+    const flags = jsValidateSectionsLocal(tracked);
+    const words = tracked.reduce((sum, s) => sum + wordCount(s.text), 0);
+    return { sections: tracked, flags, words, section_count: tracked.length };
   }
 
   async function postSectionEdit(mode, action, index, heading, text) {
@@ -1336,7 +1420,13 @@
 
   function applyEditResult(containerId, data, newOpenIndex) {
     const state = window._editState[containerId];
-    state.sections = stampOriginals(data.sections, state.mode);
+    // Chapter mode's data.sections comes straight from the server (plain, never dirty -- and
+    // ensureSavedBeforeStructuralAction already forced a flush before any structural action could
+    // run, so nothing was dirty anyway) -- stampOriginals' wholesale "current = saved" reset is
+    // correct there. Preview/manual's data.sections instead comes from runLocalSectionEdit, which
+    // already ran recomputeDirtyTracking -- re-stamping wholesale here would wipe the Unsaved
+    // marker off every OTHER section in the list just because one of them got edited/inserted.
+    state.sections = state.mode.type === 'chapter' ? stampOriginals(data.sections, state.mode) : (data.sections || []);
     state.openIndex = (newOpenIndex != null && newOpenIndex >= 0 && newOpenIndex < state.sections.length) ? newOpenIndex : null;
     state.insertAt = null;
     renderEditableSectionsList(containerId);
@@ -2128,7 +2218,19 @@
 
   // ---------------- Chapter detail ----------------
 
+  // Warns before replacing #detailSections' content with a different chapter (or closing it)
+  // while it has unsaved edits sitting in memory -- same "do not auto-save, just ask" rule as
+  // beforeunload, for the one navigation beforeunload can't catch (switching chapters without
+  // leaving the page). Discarding is the only option offered here, since there's no sensible
+  // "save first" for a Save-all batch that was never asked for.
+  async function confirmDiscardUnsavedChapterDetail() {
+    const state = window._editState['detailSections'];
+    if (!state || !state.sections.some(s => s._dirty)) return true;
+    return showConfirmModal('You have unsaved edits in the chapter you were viewing. Discard them and continue?', { confirmLabel: 'Discard and continue' });
+  }
+
   async function openChapterDetail(clsEnc, subjectEnc, chapterEnc) {
+    if (!(await confirmDiscardUnsavedChapterDetail())) return;
     const cls = decodeURIComponent(clsEnc), subject = decodeURIComponent(subjectEnc), chapter = decodeURIComponent(chapterEnc);
     const panel = document.getElementById('chapterDetail');
     panel.style.display = 'block';
@@ -2159,7 +2261,8 @@
     renderFlagsBox('detailFlagsBox', data.flags || []);
   }
 
-  function closeChapterDetail() {
+  async function closeChapterDetail() {
+    if (!(await confirmDiscardUnsavedChapterDetail())) return;
     document.getElementById('chapterDetail').style.display = 'none';
   }
 

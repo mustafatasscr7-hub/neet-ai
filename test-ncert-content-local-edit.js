@@ -55,7 +55,7 @@ async function test(name, fn) {
 function makePureModule() {
   const sandbox = { console };
   vm.createContext(sandbox);
-  const wrapped = `(function() {\n${wordCountSource}\n${editSource}\nreturn { jsApplySectionEditAction, jsValidateSectionsLocal, runLocalSectionEdit }; })()`;
+  const wrapped = `(function() {\n${wordCountSource}\n${editSource}\nreturn { jsApplySectionEditAction, jsValidateSectionsLocal, runLocalSectionEdit, recomputeDirtyTracking }; })()`;
   return vm.runInContext(wrapped, sandbox, { filename: 'admin-ncert-content.html (extracted edit block)' });
 }
 
@@ -231,6 +231,59 @@ const THREE_GOOD_SECTIONS = [
     assert.strictEqual(result.error, undefined);
     assert.strictEqual(result.section_count, 2);
     assert(result.flags.some(f => /only 2 heading/.test(f)), result.flags);
+  });
+
+  await test('saving a section via the local "save" action twice never duplicates it', () => {
+    const state = { sections: THREE_GOOD_SECTIONS.map(s => ({ ...s })) };
+    const once = mod.runLocalSectionEdit(state, 'save', 0, '1.1 Edited', 'New synthetic text right here, plenty of words.');
+    const twice = mod.runLocalSectionEdit({ sections: once.sections }, 'save', 0, '1.1 Edited', 'New synthetic text right here, plenty of words.');
+    assert.strictEqual(once.section_count, 3);
+    assert.strictEqual(twice.section_count, 3);
+  });
+
+  console.log('recomputeDirtyTracking -- the fix for a bug added/changed elsewhere silently clearing an unrelated section\'s "Unsaved" marker');
+
+  await test('a brand-new section (no _origHeading yet) is dirty by default', () => {
+    const tracked = mod.recomputeDirtyTracking([{ heading: '1.4 New', text: 'Just typed.' }]);
+    assert.strictEqual(tracked[0]._dirty, true);
+  });
+
+  await test('a section with matching heading/text and orig stays clean', () => {
+    const tracked = mod.recomputeDirtyTracking([{ heading: 'H', text: 'T', _origHeading: 'H', _origText: 'T' }]);
+    assert.strictEqual(tracked[0]._dirty, false);
+  });
+
+  await test('a section whose current value differs from its own orig is dirty', () => {
+    const tracked = mod.recomputeDirtyTracking([{ heading: 'H2', text: 'T', _origHeading: 'H', _origText: 'T' }]);
+    assert.strictEqual(tracked[0]._dirty, true);
+  });
+
+  await test('inserting a new section via runLocalSectionEdit leaves a pre-existing dirty section untouched and marks the new one Unsaved', () => {
+    const sections = THREE_GOOD_SECTIONS.map(s => ({ ...s, _origHeading: s.heading, _origText: s.text }));
+    sections[1] = { ...sections[1], heading: 'Edited but not yet saved', _origHeading: sections[1]._origHeading, _origText: sections[1]._origText };
+    const state = { sections };
+    const result = mod.runLocalSectionEdit(state, 'insert_below', 2, '1.4 Freshly Added', 'Brand new content just typed in.');
+    assert.strictEqual(result.error, undefined);
+    assert.strictEqual(result.section_count, 4);
+    const stillDirty = result.sections.find(s => s.heading === 'Edited but not yet saved');
+    assert(stillDirty, 'the pre-existing edited section must survive the insert');
+    assert.strictEqual(stillDirty._dirty, true, 'a structural edit elsewhere must not silently clear an unrelated section\'s dirty flag');
+    const fresh = result.sections.find(s => s.heading === '1.4 Freshly Added');
+    assert(fresh, 'the newly inserted section must be present');
+    assert.strictEqual(fresh._dirty, true, 'a newly added section must start Unsaved, not silently clean');
+    const untouched = result.sections.find(s => s.heading === THREE_GOOD_SECTIONS[0].heading);
+    assert.strictEqual(untouched._dirty, false, 'a section nobody touched must stay clean');
+  });
+
+  await test('moving a dirty section keeps it dirty (tracking travels with its content, not its position)', () => {
+    const sections = THREE_GOOD_SECTIONS.map(s => ({ ...s, _origHeading: s.heading, _origText: s.text }));
+    sections[0] = { ...sections[0], text: 'Edited text, not yet saved.' };
+    const state = { sections };
+    const result = mod.runLocalSectionEdit(state, 'move_down', 0);
+    assert.strictEqual(result.error, undefined);
+    const moved = result.sections.find(s => s.text === 'Edited text, not yet saved.');
+    assert(moved, 'the edited section must still be present after the move');
+    assert.strictEqual(moved._dirty, true);
   });
 })().then(() => {
   console.log(`\n${passed} passed, ${failed} failed`);
