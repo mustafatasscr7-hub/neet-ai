@@ -11,8 +11,9 @@ Covers:
   * the target's own id is never returned as one of its own matches;
   * only same-subject, same-language rows are considered (a different subject or a different
     language never comes back as a match even with identical text);
-  * a rejected row is never returned as a match (kept as reject-reason proof only);
-  * an inactive row is never returned as a match;
+  * a rejected row IS still returned as a match (the panel's job is showing what a stored
+    "Duplicate" pill actually matched, even if the other copy has since been rejected);
+  * an inactive (soft-deactivated) row IS still returned as a match, same reasoning;
   * matches are capped at 5, sorted by similarity (highest first), with the true total reported;
   * each match carries id, match_percent, uploader_name, uploaded_at, review_status, subject,
     chapter, year, question, options and figure urls;
@@ -164,17 +165,23 @@ async def main():
     data = await server.admin_pyq_matches(target["id"], None)
     check("different language never matched", data["matches"] == [], data)
 
-    # ---- a rejected row is never returned as a match ------------------------------------------
+    # ---- a rejected row IS still returned as a match (admin_pyq_matches intentionally widens
+    # the live duplicate-corpus scope with include_rejected=True, so the cross-check panel can
+    # always show what a stored "Duplicate" pill actually matched, even once the other copy has
+    # since been rejected -- see _pyq_dup_corpus's own docstring) ------------------------------
     rejected = pyq_row(TEXT, subject="Biology", language="en", review_status="rejected")
     reset([target, rejected])
     data = await server.admin_pyq_matches(target["id"], None)
-    check("rejected row never matched", data["matches"] == [], data)
+    check("rejected row is still matched (cross-check panel shows it as reject-reason proof)",
+          len(data["matches"]) == 1 and data["matches"][0]["id"] == rejected["id"], data)
 
-    # ---- an inactive row is never returned as a match ------------------------------------------
+    # ---- an inactive row IS still returned as a match (_pyq_dup_corpus never filters on
+    # is_active at all -- "any status" per its own docstring) ----------------------------------
     inactive = pyq_row(TEXT, subject="Biology", language="en", is_active=False)
     reset([target, inactive])
     data = await server.admin_pyq_matches(target["id"], None)
-    check("inactive row never matched", data["matches"] == [], data)
+    check("inactive row is still matched",
+          len(data["matches"]) == 1 and data["matches"][0]["id"] == inactive["id"], data)
 
     # ---- capped at 5, sorted by similarity, true total reported ------------------------------
     close_text_tpl = TEXT + " extra filler word number {}"

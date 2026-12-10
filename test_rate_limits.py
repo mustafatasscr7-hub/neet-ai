@@ -170,6 +170,25 @@ def test_route_table():
         ("GET", "/guest-usage-status"): (30, 60, "device"),
         ("GET", "/me/settings"): (30, 60, "account"), ("PUT", "/me/settings"): (30, 60, "account"),
         ("GET", "/chats/sync"): (120, 60, "account"),
+        ("GET", "/me/personalisation"): (30, 60, "account"), ("POST", "/me/doubt-topic"): (30, 60, "account"),
+        ("GET", "/me/suggested-chapters"): (30, 60, "account"),
+        ("POST", "/reply-availability"): (40, 60, "device"),
+        ("POST", "/admin/scan-pdf/job"): (10, 300, "ip"),
+        ("GET", "/todos"): (30, 60, "account"), ("POST", "/todos"): (20, 60, "account"),
+        ("PATCH", "/todos/{task_id}"): (30, 60, "account"), ("DELETE", "/todos/{task_id}"): (30, 60, "account"),
+        ("POST", "/admin/ncert-content/verify"): (10, 300, "ip"),
+        ("POST", "/admin/ncert-content/verify/mark-ok"): (20, 300, "ip"),
+        ("POST", "/admin/ncert-content/preview"): (10, 300, "ip"),
+        ("POST", "/admin/ncert-content/keywords"): (10, 300, "ip"),
+        ("POST", "/admin/ncert-content/keywords/all-pending"): (5, 300, "ip"),
+        ("POST", "/admin/ncert-content/preview/reverify"): (40, 300, "ip"),
+        ("POST", "/admin/ncert-content/preview/edit"): (40, 300, "ip"),
+        ("POST", "/admin/ncert-content/chapter/edit"): (40, 300, "ip"),
+        ("POST", "/admin/ncert-content/chapter/save-all"): (40, 300, "ip"),
+        ("POST", "/admin/ncert-content/chapter/rename"): (40, 300, "ip"),
+        ("POST", "/admin/ncert-content/chapter/create"): (40, 300, "ip"),
+        ("POST", "/admin/ncert-content/apply"): (10, 300, "ip"),
+        ("POST", "/admin/ncert-content/section"): (20, 300, "ip"),
     }
     found = {}
     for route in server.app.routes:
@@ -391,8 +410,11 @@ TOKENS_PER_ANSWER = 6000
 
 async def fake_stream_response(*args):
     """Stands in for server.stream_response: bills one answer the way the real streaming helpers
-    do -- from a task spawned mid-stream -- so the guest's device must reach it via the context."""
-    user_id, ip = args[7], args[10]
+    do -- from a task spawned mid-stream -- so the guest's device must reach it via the context.
+    Positional indices must track stream_response's own signature (...,user_id, personalize,
+    key_points, skip_cache, ip,...) -- skip_cache was inserted before ip at some point, shifting
+    ip from index 10 to 11; this drifted out of sync until that was noticed here."""
+    user_id, ip = args[7], args[11]
     task = asyncio.create_task(server.log_token_usage(user_id, TOKENS_PER_ANSWER, ip))
     yield "ok"
     await task

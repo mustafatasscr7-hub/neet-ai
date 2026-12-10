@@ -273,7 +273,7 @@ def test_full_document_extraction():
 if __name__ == "__main__":
     if not os.path.exists(PDF_PATH):
         print(f"SKIPPED: {PDF_PATH} not found -- these tests need the real PDF fixture.")
-        sys.exit(1)
+        sys.exit(0)
 
     test_zero_padded_question_number_detected()
     test_running_header_not_mistaken_for_a_question()

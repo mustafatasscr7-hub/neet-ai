@@ -185,6 +185,9 @@ def test_progress_checkpoint_resume():
 
 def test_chapter_groups_cover_known_counts():
     print("\n9. filename->chapter mapping covers the expected chapter counts")
+    if not os.path.isdir(rechunk.PDF_DIR):
+        print(f"  SKIP: {rechunk.PDF_DIR} not found -- this test needs the real source PDFs (gitignored).")
+        return
     groups = rechunk._chapter_groups()
     counts = {}
     for subject, class_num, _, _ in groups:

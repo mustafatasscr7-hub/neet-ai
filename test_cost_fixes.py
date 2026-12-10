@@ -455,6 +455,20 @@ class FakeDeepSeekClient:
         return self._stream
 
 
+class FakeDeepSeekCreateClient:
+    """Stands in for deepseek_async_client's non-streaming .messages.create() path, used by
+    /title, /summarize-answer and friends (as opposed to FakeDeepSeekClient's .messages.stream(),
+    used by /chat and /solve)."""
+    def __init__(self, resp):
+        self.kwargs = None
+        self._resp = resp
+        self.messages = SimpleNamespace(create=self._create)
+
+    async def _create(self, **kw):
+        self.kwargs = kw
+        return self._resp
+
+
 class Recorder:
     """Patches log_provider_usage and log_token_usage_with_bonus to record their arguments."""
     def __enter__(self):
@@ -541,7 +555,7 @@ def test_log_provider_usage_columns():
 
 def test_new_endpoints_logged():
     print("\n[3] /title, /summarize-answer, alternate methods, usage summary")
-    saved = {n: getattr(server, n) for n in ("deepseek_client", "log_provider_usage", "log_token_usage", "enforce_daily_budget",
+    saved = {n: getattr(server, n) for n in ("deepseek_async_client", "log_provider_usage", "log_token_usage", "enforce_daily_budget",
                                              "async_client", "generate_alternate_method", "get_user_plan", "_fetch_usage_rows")}
     logged = []
 
@@ -559,12 +573,12 @@ def test_new_endpoints_logged():
         server.log_provider_usage = rec
         server.log_token_usage = noop
         server.enforce_daily_budget = noop
-        server.deepseek_client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kw: response("Osmosis Explained", stop="max_tokens")))
+        server.deepseek_async_client = FakeDeepSeekCreateClient(response("Osmosis Explained", stop="max_tokens"))
         out = asyncio.run(server.generate_title(server.Message(text="explain osmosis"), fake_request(), None, "u1"))
         check("/title still returns its title", out == {"title": "Osmosis Explained"})
         check("/title cost-logged, with cache hits and its cap hit", logged and logged[-1].args[5] == "/title" and logged[-1].cache_hit_tokens == 320
               and logged[-1].output_capped is True and logged[-1].args[0] == "deepseek-flash")
-        server.deepseek_client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kw: response("- point")))
+        server.deepseek_async_client = FakeDeepSeekCreateClient(response("- point"))
         asyncio.run(server.summarize_answer(server.SummarizeAnswerRequest(text="long answer"), fake_request(), None, "u1"))
         check("/summarize-answer cost-logged", logged[-1].args[5] == "/summarize-answer" and logged[-1].output_capped is False)
 

@@ -133,6 +133,11 @@ def pyq_row(uploader_name, review_status, **extra):
     row = {
         "id": str(uuid.uuid4()), "uploader_name": uploader_name, "review_status": review_status,
         "subject": "Biology", "question": "q?", "is_active": True,
+        # mock_exam_columns.sql: `source text not null default 'pyq'` -- every real row has one,
+        # never null. admin_pyq_contractor_queue_counts filters every count on source=eq.pyq so a
+        # mock-exam row never inflates the PYQ panel; a fixture row missing this key would never
+        # match any of those counts.
+        "source": "pyq",
         **{c: None for c in DIAGRAM_COLS},
     }
     row.update(extra)

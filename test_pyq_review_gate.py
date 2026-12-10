@@ -208,6 +208,10 @@ def pyq_row(status="approved", *, subject="Biology", chapter=CHAPTER, active=Tru
         # source=eq.pyq as a real filter, so a fixture row missing this key entirely would never
         # match it, unlike the real DB's column default.
         "source": "pyq",
+        # pyq_language.sql (Hindi PYQ rollout): PYQ_STUDENT_VISIBLE now filters on language=eq.en,
+        # same reasoning as source above -- a fixture row missing this key would never match it,
+        # unlike a real row where the column backfill left every pre-existing row "en".
+        "language": "en",
     }
     row.update(extra)
     return row

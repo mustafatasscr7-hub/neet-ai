@@ -123,6 +123,31 @@ class FakeSupabase:
             return str(value) in [a.strip() for a in arg.strip("()").split(",")]
         raise AssertionError(f"fake PostgREST: unsupported filter {field}={cond}")
 
+    @staticmethod
+    def _split_top_level(cond):
+        """Split a filter group's inner string on top-level commas only, so a nested
+        or(...)/and(...) group's own commas aren't mistaken for separators between parts."""
+        parts, depth, current = [], 0, ""
+        for ch in cond:
+            if ch in "()":
+                depth += (1 if ch == "(" else -1)
+                current += ch
+            elif ch == "," and depth == 0:
+                parts.append(current)
+                current = ""
+            else:
+                current += ch
+        if current:
+            parts.append(current)
+        return parts
+
+    def _any_col(self, r, parts):
+        for part in parts:
+            col, _, rest = part.partition(".")
+            if self.matches(r, col, rest):
+                return True
+        return False
+
     def filtered(self, table, params):
         rows = self.tables[table]
         for field, cond in params:
@@ -132,13 +157,20 @@ class FakeSupabase:
                 # (col1.neq.,col2.neq.,...) -- true if ANY listed column is non-empty, same
                 # shape _PYQ_HAS_DIAGRAM_OR uses.
                 parts = cond.strip("()").split(",")
-                def any_col(r, parts=parts):
-                    for part in parts:
+                rows = [r for r in rows if self._any_col(r, parts)]
+                continue
+            if field == "and":
+                # (col.op.val,...), where one part may itself be a nested or(...) group --
+                # e.g. admin_pyq_search's exclude_rejected: and=(or(review_status.is.null,
+                # review_status.neq.rejected)).
+                inner = cond[1:-1] if cond.startswith("(") and cond.endswith(")") else cond
+                for part in self._split_top_level(inner):
+                    if part.startswith("or(") and part.endswith(")"):
+                        sub_parts = self._split_top_level(part[3:-1])
+                        rows = [r for r in rows if self._any_col(r, sub_parts)]
+                    else:
                         col, _, rest = part.partition(".")
-                        if self.matches(r, col, rest):
-                            return True
-                    return False
-                rows = [r for r in rows if any_col(r)]
+                        rows = [r for r in rows if self.matches(r, col, rest)]
                 continue
             rows = [r for r in rows if self.matches(r, field, cond)]
         return rows
@@ -208,7 +240,11 @@ def pyq_row(filename, *, review_status="approved", active=True, has_diagram=Fals
             "created_at": datetime.now(timezone.utc).isoformat(),
             "diagram_url": "https://x/d.png" if has_diagram else None,
             "option_a_diagram_url": None, "option_b_diagram_url": None,
-            "option_c_diagram_url": None, "option_d_diagram_url": None}
+            "option_c_diagram_url": None, "option_d_diagram_url": None,
+            # mock_exam_columns.sql: `source text not null default 'pyq'` -- every real row has
+            # one, never null. /contractor/pyq-fix filters on it (see server.py's contractor
+            # source hardening); a fixture row missing this key would never match that filter.
+            "source": "pyq"}
 
 
 class FakeSyncRequests:

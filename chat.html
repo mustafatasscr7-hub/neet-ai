@@ -1974,8 +1974,8 @@
          the same situation (see the body.light-mode rules earlier in this block). Dropped from a
          flat 55vw max-width to an actual flex-shrink target (min-width: 0 so the browser can
          shrink it below its text's intrinsic width instead of refusing to and forcing overflow)
-         with tighter own padding/gap so the "Casual Chat ▾" chevron survives the squeeze and only
-         the title text truncates with an ellipsis. */
+         with tighter own padding/gap so a short title like "Casual Chat" plus its dropdown
+         chevron survives the squeeze and only the title text truncates with an ellipsis. */
       .chat-title-btn { max-width: 55vw !important; flex-shrink: 1; min-width: 0; padding: 6px 4px !important; gap: 4px !important; }
       #chatTitleText { min-width: 0; }
 

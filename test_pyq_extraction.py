@@ -192,7 +192,7 @@ def test_math_only_options_reconstructed_in_order():
 if __name__ == "__main__":
     if not os.path.exists(EMI_PDF_PATH):
         print(f"SKIPPED: {EMI_PDF_PATH} not found -- these tests need the real PDF fixture.")
-        sys.exit(1)
+        sys.exit(0)
 
     test_q2_disc_question_math_preserved_in_stem()
     test_find_missing_raw_tokens_catches_the_original_bug_shape()
