@@ -173,6 +173,9 @@ class FakeSupabase:
                     row.setdefault("review_status", "pending")
                     row.setdefault("uploaded_at", datetime.now(timezone.utc).isoformat())
                     row.setdefault("embedding", None)
+                    # mock_exam_columns.sql: `source text not null default 'pyq'` -- every row has
+                    # one, never null, same as the real table.
+                    row.setdefault("source", "pyq")
                 if table == "mock_test_attempts":
                     for col in ("submitted_at", "answers", "is_late", "result_id", "mock_test_id"):
                         row.setdefault(col, None)

@@ -12288,9 +12288,11 @@ class ContractorPyqFix(BaseModel):
     option_d_diagram_url: Optional[str] = None
 
 @app.patch("/contractor/pyq-fix/{pyq_id}")
-async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, _: None = Depends(verify_contractor_pdf_review)):
+async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, source: str = "pyq",
+                              _: None = Depends(verify_contractor_pdf_review)):
     if not _UUID_RE.match(pyq_id):
         return {"error": "Invalid question id"}
+    source = _contractor_source_param(source)
     sent = body.model_fields_set
     fields = {}
     for name in CONTRACTOR_FIXABLE_FIELDS:
@@ -12304,12 +12306,13 @@ async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, _: None = Depe
     # Back in the admin's queue. review_note stays so the admin sees what was asked for.
     fields["review_status"] = "pending"
     try:
-        # The filter makes this a no-op unless the row is still marked needs_fix -- an approved
-        # row can't be touched from here. Any uploader (contractor or admin) can be sent back.
+        # The filter makes this a no-op unless the row is still marked needs_fix for the caller's
+        # own source (mock callers can never touch a pyq row or vice versa) -- an approved row
+        # can't be touched from here either. Any uploader (contractor or admin) can be sent back.
         resp = await async_client.patch(
             f"{SUPABASE_URL}/rest/v1/pyq",
             headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
-            params={"id": f"eq.{pyq_id}", "review_status": "eq.needs_fix",
+            params={"id": f"eq.{pyq_id}", "review_status": "eq.needs_fix", "source": f"eq.{source}",
                     "select": "id,question,chapter,option_a,option_b,option_c,option_d,review_status"},
             json=fields
         )

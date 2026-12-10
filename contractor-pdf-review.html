@@ -155,7 +155,9 @@
   .save-btn:disabled { opacity: 0.4; cursor: not-allowed; }
   .q-source-page { font-size: 11px; color: #555; }
 
-  /* Needs-fix list: the reviewer's note sits above each question's editable fields. */
+  /* Needs-fix list: a status badge, then the reviewer's note, sit above each question's
+     editable fields. Same orange token admin-pyq-preview.html's own .q-status.needs_fix uses. */
+  .fix-badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #f9731620; color: #fb923c; margin-bottom: 10px; }
   .fix-note { font-size: 12px; line-height: 1.5; padding: 10px 12px; border-radius: 8px; background: #f9731614; border: 1px solid #f9731650; color: #fdba74; margin-bottom: 12px; white-space: pre-wrap; }
   .fix-note b { color: #fb923c; }
   /* Rejected by admin -- read-only, same block shell as a fix card, red family like the gate error. */
@@ -2906,14 +2908,16 @@
     if (r._unsaved) return unsavedFixCardHtml(r);
     const textField = (field, label, rows) => `
       <div class="q-field">
-        <label>${label}</label>
-        <textarea id="fix-${field}-${r.id}" rows="${rows}" oninput="autoResizeTextarea(this)">${escapeHtml(r[field] || '')}</textarea>
+        <div class="q-field-label-row"><label>${label}</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
+        <textarea id="fix-${field}-${r.id}" rows="${rows}" oninput="autoResizeTextarea(this); updateMathPreview('fix-${field}-${r.id}')">${escapeHtml(r[field] || '')}</textarea>
+        <div class="math-preview" id="fix-${field}-${r.id}-preview"></div>
       </div>`;
     const answer = String(r.correct_answer || '').trim().toUpperCase();
     return `
       <div class="q-block" id="fix-card-${r.id}">
         ${r.source === 'mock' ? `<div style="font-size:11px;color:#888;margin-bottom:6px;">Mock: ${escapeHtml(r.mock_name || '')}${r.mock_position != null ? ' · position ' + r.mock_position : ''}</div>` : ''}
         ${r._justAdded ? '<div class="q-just-added-note">Shown because it was just added -- it is pending, not actually needs_fix. This note clears once you reopen the Needs fix list.</div>' : `
+        <span class="fix-badge">Needs fix</span>
         <div class="fix-note"><b>Reviewer's note:</b> ${escapeHtml(r.review_note || '(no note)')}</div>`}
         <div class="q-meta-grid" style="grid-template-columns: 1fr 1fr 90px 90px; margin-bottom:10px;">
           <div class="q-field"><label>Subject</label>
@@ -2953,6 +2957,9 @@
     if (!rows.length) { listEl.innerHTML = '<div class="empty-hint">Nothing to fix right now.</div>'; return; }
     listEl.innerHTML = rows.map(fixCardHtml).join('');
     listEl.querySelectorAll('textarea').forEach(autoResizeTextarea);
+    // Same reasoning as the main block list's own render pass -- show a formula that's already
+    // in the text immediately, not just after the next keystroke in that field.
+    listEl.querySelectorAll('.q-field textarea').forEach(t => updateMathPreview(t.id));
   }
 
   function rerenderFixCard(id) {
@@ -2963,6 +2970,7 @@
     Object.assign(row, readFixFields(id));
     card.outerHTML = fixCardHtml(row);
     document.querySelectorAll(`#fix-card-${id} textarea`).forEach(autoResizeTextarea);
+    document.querySelectorAll(`#fix-card-${id} .q-field textarea`).forEach(t => updateMathPreview(t.id));
   }
 
   function uploadFixImage(id, field, inputEl) {
@@ -3030,7 +3038,8 @@
     btnEl.disabled = true;
     btnEl.textContent = 'Saving...';
     try {
-      const res = await fetch(`${API_BASE}/contractor/pyq-fix/${encodeURIComponent(id)}`, {
+      const source = mockMode ? 'mock' : 'pyq';
+      const res = await fetch(`${API_BASE}/contractor/pyq-fix/${encodeURIComponent(id)}?source=${source}`, {
         method: 'PATCH',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(fields)

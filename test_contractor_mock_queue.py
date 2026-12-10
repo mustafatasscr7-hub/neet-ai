@@ -317,6 +317,66 @@ async def main():
     check("approved excludes mock here too", counts["approved"] == 2, counts)
     check("mock_approved reported separately on this panel too", counts["mock_approved"] == 1, counts)
 
+    # ---- /contractor/pyq-fix/{id}: edit-and-resubmit, source-scoped ----
+    mock_fix_id = str(uuid.uuid4())
+    pyq_fix_id = str(uuid.uuid4())
+    fake.tables["pyq"] = [
+        pyq_row("needs_fix", source="mock", mock_name="Mock Test 1", mock_position=7,
+                uploader_name=CONTRACTOR, question="needs a fix", id=mock_fix_id),
+        pyq_row("needs_fix", source="pyq", uploader_name=CONTRACTOR, question="pyq needs a fix", id=pyq_fix_id),
+    ]
+
+    def fix_body(**kw):
+        return server.ContractorPyqFix(**kw)
+
+    r = await server.contractor_pyq_fix(mock_fix_id, fix_body(question="fixed wording"), source="mock", _=None)
+    check("editing a mock needs_fix row through source=mock succeeds", "updated" in r, r)
+    saved = next(row for row in fake.tables["pyq"] if row["id"] == mock_fix_id)
+    check("the edited field is saved", saved["question"] == "fixed wording", saved)
+    check("status moves back to pending", saved["review_status"] == "pending", saved)
+    check("the admin's original note stays attached for history", saved["review_note"] == "Fix the wording", saved)
+
+    r = await server.contractor_pyq_fix(pyq_fix_id, fix_body(question="should not apply"), source="mock", _=None)
+    check("a non-mock (pyq) row is rejected when fixed through source=mock", "error" in r, r)
+    untouched = next(row for row in fake.tables["pyq"] if row["id"] == pyq_fix_id)
+    check("...and is left completely unchanged", untouched["question"] == "pyq needs a fix", untouched)
+
+    r = await server.contractor_pyq_fix(pyq_fix_id, fix_body(question="fixed pyq wording"), source="pyq", _=None)
+    check("the same pyq row still works through its own source=pyq (unchanged existing behavior)",
+          "updated" in r, r)
+
+    approved_mock_id = str(uuid.uuid4())
+    fake.tables["pyq"].append(
+        pyq_row("approved", source="mock", mock_name="Mock Test 1", mock_position=8,
+                uploader_name=CONTRACTOR, question="already approved", id=approved_mock_id)
+    )
+    r = await server.contractor_pyq_fix(approved_mock_id, fix_body(question="should not apply"), source="mock", _=None)
+    check("an already-approved mock row is rejected by the fix endpoint", "error" in r, r)
+
+    # ---- Pay: needs_fix -> pending -> approved counts the row exactly once ----
+    fake.tables["pyq"] = [
+        pyq_row("needs_fix", source="mock", mock_name="Mock Test 3", mock_position=1,
+                uploader_name=CONTRACTOR, question="round trip", id=mock_fix_id),
+    ]
+    fake.tables["pyq_upload_log"] = []
+    before = await server.admin_pyq_contractor_queue_counts(_=None)
+    check("before resubmission: mock_approved is 0", before["mock_approved"] == 0, before)
+
+    r = await server.contractor_pyq_fix(mock_fix_id, fix_body(question="round trip fixed"), source="mock", _=None)
+    check("resubmit succeeds", "updated" in r, r)
+    after_resubmit = await server.admin_pyq_contractor_queue_counts(_=None)
+    check("resubmitting alone (still pending) never increments mock_approved",
+          after_resubmit["mock_approved"] == 0, after_resubmit)
+
+    await server.admin_pyq_review(server.PyqReviewRequest(ids=[mock_fix_id], status="approved"), _=None)
+    after_approve = await server.admin_pyq_contractor_queue_counts(_=None)
+    check("approving the resubmitted row counts it exactly once", after_approve["mock_approved"] == 1, after_approve)
+    tally = await server.admin_contractor_tally(_=None)
+    tally_row = next(r for r in tally["rows"] if r["uploader_name"] == CONTRACTOR)
+    check("admin_contractor_tally agrees: exactly 1 approved mock question, never doubled",
+          tally_row["mock_approved"] == 1, tally_row)
+    check("the PYQ-only payable figure is untouched by this mock round trip", tally_row["payable"] == 0, tally_row)
+
     # ---- Security: CONTRACTOR_PDF_KEY still rejected on admin-only endpoints ----
     client = TestClient(server.app)
     resp = client.get("/admin/mock-exams-status", headers={"X-Admin-Key": CONTRACTOR_KEY})
