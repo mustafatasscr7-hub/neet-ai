@@ -17166,6 +17166,69 @@ async def admin_session_feedback_list(
         "counts": {"good": good, "fine": fine, "bad": bad, "bad_with_comment": bad_with_comment},
     }
 
+# ---------- Client-side error reports (first use: the mobile app's native markdown renderer) ----------
+# No auth -- these can fire before/without a session and matter regardless. Every occurrence is
+# inserted into client_errors (client_errors.sql); the Telegram ping is deduped per (context,
+# message) signature for CLIENT_ERROR_ALERT_DEDUP_SECONDS so one bad pattern firing across many
+# users doesn't spam the channel -- the DB insert itself is never throttled.
+CLIENT_ERROR_SNIPPET_MAX = 500
+CLIENT_ERROR_ALERT_DEDUP_SECONDS = 600
+_client_error_alert_last_sent: dict = {}  # sha256(context+message) -> last-sent monotonic seconds
+
+async def _send_client_error_telegram_alert(platform: str, context: str, message: str, snippet: str):
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    signature = hashlib.sha256(f"{context}\x00{message}".encode()).hexdigest()
+    now = time.monotonic()
+    last_sent = _client_error_alert_last_sent.get(signature)
+    if last_sent and now - last_sent < CLIENT_ERROR_ALERT_DEDUP_SECONDS:
+        return
+    _client_error_alert_last_sent[signature] = now
+    try:
+        text = (
+            f"⚠️ Client error\nPlatform: {platform}\nContext: {context}\n"
+            f"Message: {message}\nSnippet: {snippet[:150]}"
+        )
+        await async_client.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
+            timeout=10.0,
+        )
+    except Exception as telegram_err:
+        print(f"CLIENT ERROR TELEGRAM ALERT FAILED (non-fatal): {telegram_err}", flush=True)
+
+@app.post("/client-errors")
+async def report_client_error(request: Request):
+    """Deliberately loose: a malformed/partial payload must never 500, it should just get
+    whatever fields it has inserted (see the header comment above for why there's no auth)."""
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
+    platform = str(body.get("platform") or "unknown").strip()[:100]
+    context = str(body.get("context") or "unknown").strip()[:200]
+    message = str(body.get("message") or "").strip()[:500]
+    snippet = str(body.get("snippet") or "").strip()[:CLIENT_ERROR_SNIPPET_MAX]
+    user_id_raw = body.get("user_id")
+    user_id = str(user_id_raw).strip()[:200] if user_id_raw else None
+    user_id = user_id or None
+
+    try:
+        resp = await async_client.post(
+            f"{SUPABASE_URL}/rest/v1/client_errors",
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+            json={"platform": platform, "context": context, "message": message, "snippet": snippet, "user_id": user_id},
+        )
+        if resp.status_code >= 400:
+            print(f"CLIENT ERROR INSERT FAILED: status={resp.status_code}", flush=True)
+    except Exception as e:
+        print(f"CLIENT ERROR INSERT ERROR (non-fatal): {type(e).__name__}: {e}", flush=True)
+
+    await _send_client_error_telegram_alert(platform, context, message, snippet)
+    return {"ok": True}
+
 # ---------- Admin dashboard: Usage & Cost tab ----------
 # Every number here is read from provider_usage_log/usage_log/user_plan/auth.users via the
 # read-only SECURITY DEFINER functions in admin_dashboard_stats.sql (that file must be run in the
