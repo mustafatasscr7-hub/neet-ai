@@ -9065,11 +9065,85 @@ def _build_share_snapshot(title, messages) -> dict:
     return {"title": title or "Untitled chat", "messages": out}
 
 def _share_list_fields(row: dict) -> dict:
+    # message_count (not the snapshot itself) lets the owner's own Share dialog tell them their
+    # chat has moved on since this was last shared/updated, by comparing it against the live
+    # chat's current message count -- this endpoint is owner-only (scoped to GET /shares'
+    # caller's own user_id), so exposing a plain count here is fine even though the public
+    # endpoint never exposes anything about a share beyond its content.
+    snapshot = row.get("snapshot") or {}
     return {
         "id": row.get("id"), "chat_id": row.get("chat_id"), "title": row.get("title"),
         "created_at": row.get("created_at"), "updated_at": row.get("updated_at"),
         "view_count": row.get("view_count") or 0,
+        "message_count": len(snapshot.get("messages") or []),
     }
+
+async def _revoke_chat_shares(filter_params: dict) -> int:
+    """Soft-revokes (revoked_at set, snapshot blanked) every still-active chat_shares row
+    matching filter_params, so GET /public/shares/{id} 404s for it immediately afterwards --
+    the same outcome as the owner hitting DELETE /shares/{id} by hand, just triggered by the
+    chat itself disappearing instead. Called from every place a chat can be deleted (POST
+    /chats/delete, account deletion) and from the orphaned-share cleanup job below, so none of
+    them duplicate this logic. Soft, not a hard delete, so the row still carries its real
+    created_at/view_count if anything ever needs to audit it -- GET /shares already filters
+    revoked_at is.null, so a revoked row simply stops appearing there on its own, no separate
+    bookkeeping needed. Best-effort: a failure here is logged and swallowed rather than failing
+    the chat delete itself -- losing a few shares to a lingering snapshot is far better than
+    refusing to let a student delete their own chat.
+    snapshot NOT NULL on the table rules out a real SQL NULL -- {} is the "nothing left" value.
+    """
+    try:
+        params = {**filter_params, "revoked_at": "is.null"}
+        resp = await async_client.patch(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers={**ADMIN_HEADERS, "Prefer": "return=minimal,count=exact"},
+            params=params,
+            json={"revoked_at": datetime.now(timezone.utc).isoformat(), "snapshot": {}}
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"chat_shares revoke: {resp.status_code} {resp.text[:200]}")
+        return _account_rows_affected(resp)
+    except Exception as e:
+        print(f"CHAT SHARE REVOKE-ON-DELETE ERROR (filter={filter_params}): {type(e).__name__}: {e}", flush=True)
+        return 0
+
+class ChatsDeleteRequest(BaseModel):
+    chat_ids: List[str]
+
+# The only server-side chat-delete route -- single delete (chat.html's own "Delete" menu option)
+# and any future bulk-select delete both just send however many ids they have; nothing here
+# distinguishes "one" from "many". Deleting a chat used to go straight through the Supabase JS
+# client (RLS-scoped, no server round trip at all), which is exactly why shares never got
+# revoked when their chat was deleted -- chat_shares.chat_id has no foreign key to chats.id (a
+# share is a deliberately independent snapshot, so it can't cascade), so nothing on the DB side
+# ever did this automatically either.
+@app.post("/chats/delete")
+async def delete_chats(req: ChatsDeleteRequest, _: None = Depends(rate_limit(60, 3600, by="account")),
+                        verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    chat_ids = [c for c in (req.chat_ids or []) if _is_uuid(c)]
+    if not chat_ids:
+        raise HTTPException(status_code=400, detail="No valid chat_ids given")
+    if len(chat_ids) > 200:
+        raise HTTPException(status_code=400, detail="Too many chats in one request")
+    ids_csv = ",".join(chat_ids)
+    try:
+        resp = await async_client.delete(
+            f"{SUPABASE_URL}/rest/v1/chats", headers={**ADMIN_HEADERS, "Prefer": "return=minimal,count=exact"},
+            params={"id": f"in.({ids_csv})", "user_id": f"eq.{verified_user_id}"}
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"chats delete: {resp.status_code} {resp.text[:200]}")
+        deleted = _account_rows_affected(resp)
+        # Scoped by user_id too, not just chat_id -- chat_ids came from the request body, so this
+        # can never touch a share that belongs to a DIFFERENT student even if an id collided.
+        revoked = await _revoke_chat_shares({"chat_id": f"in.({ids_csv})", "user_id": f"eq.{verified_user_id}"})
+        return {"deleted": deleted, "shares_revoked": revoked}
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"CHATS DELETE ERROR (user_id={verified_user_id}): {type(e).__name__}: {e}", flush=True)
+        raise HTTPException(status_code=503, detail="Couldn't delete this chat. Please try again.")
 
 @app.post("/shares")
 async def create_share(req: ShareCreateRequest, _: None = Depends(rate_limit(10, 3600, by="account")),
@@ -9192,7 +9266,7 @@ async def list_shares(_: None = Depends(rate_limit(60, 3600, by="account")),
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
             params={"user_id": f"eq.{verified_user_id}", "revoked_at": "is.null",
-                    "select": "id,chat_id,title,created_at,updated_at,view_count", "order": "updated_at.desc"}
+                    "select": "id,chat_id,title,created_at,updated_at,view_count,snapshot", "order": "updated_at.desc"}
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"chat_shares list: {resp.status_code} {resp.text[:200]}")
@@ -9278,6 +9352,45 @@ async def get_public_share(share_id: str, _: None = Depends(rate_limit(60, 60, b
     except Exception as e:
         print(f"PUBLIC SHARE GET ERROR (share_id={share_id}): {type(e).__name__}: {e}", flush=True)
         raise HTTPException(status_code=404, detail="Not found", headers=no_store)
+
+# Safety net, not the primary mechanism -- POST /chats/delete and /account/delete both already
+# revoke shares themselves at the moment a chat/account is deleted (see _revoke_chat_shares).
+# This is for anything that slips past both of those some other way (e.g. a row removed directly
+# in the Supabase dashboard, or a future delete path that forgets to call it): it finds every
+# still-active share whose chat no longer exists at all and revokes it too. Admin-triggered, like
+# this app's other maintenance tools, not a cron job -- there's no scheduler in this deployment.
+@app.post("/admin/cleanup-orphaned-shares")
+async def cleanup_orphaned_shares(_: None = Depends(verify_admin)):
+    try:
+        active_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
+            params={"revoked_at": "is.null", "select": "id,chat_id"}
+        )
+        if active_resp.status_code >= 400:
+            raise RuntimeError(f"active shares list: {active_resp.status_code} {active_resp.text[:200]}")
+        active = active_resp.json()
+        if not active:
+            return {"checked": 0, "orphaned": 0}
+        chat_ids = sorted({row["chat_id"] for row in active if row.get("chat_id")})
+        existing_ids = set()
+        for i in range(0, len(chat_ids), 200):
+            batch = chat_ids[i:i + 200]
+            chats_resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/chats", headers=ADMIN_HEADERS,
+                params={"id": f"in.({','.join(batch)})", "select": "id"}
+            )
+            if chats_resp.status_code >= 400:
+                raise RuntimeError(f"chats existence check: {chats_resp.status_code} {chats_resp.text[:200]}")
+            existing_ids.update(row["id"] for row in chats_resp.json())
+        orphaned_ids = [row["id"] for row in active if row.get("chat_id") not in existing_ids]
+        revoked = 0
+        for i in range(0, len(orphaned_ids), 100):
+            batch = orphaned_ids[i:i + 100]
+            revoked += await _revoke_chat_shares({"id": f"in.({','.join(batch)})"})
+        return {"checked": len(active), "orphaned": len(orphaned_ids), "revoked": revoked}
+    except Exception as e:
+        print(f"CLEANUP ORPHANED SHARES ERROR: {type(e).__name__}: {e}", flush=True)
+        raise HTTPException(status_code=503, detail="Cleanup failed. Please try again.")
 
 USAGE_PROVIDER_BREAKDOWN_DAYS = 30  # no real billing-cycle concept exists yet (flat subscription,
                                      # Razorpay not live) -- a rolling 30-day window is used as the
@@ -14504,6 +14617,15 @@ async def account_delete(body: AccountDeleteRequest, _: None = Depends(rate_limi
                     raise RuntimeError(f"storage delete {bucket}: {resp.status_code} {resp.text[:200]}")
         _forget_chat_upload_urls(user_id)
         summary["uploads"] = sum(len(p) for p in uploads.values())
+
+        # chat_shares isn't in ACCOUNT_DELETE_TABLES (it's a deliberately independent snapshot --
+        # see _revoke_chat_shares -- not a row this table loop owns by convention), and the
+        # auth-user delete at the very end of this function WOULD eventually hard-delete every
+        # one of this student's chat_shares rows via its own ON DELETE CASCADE, but that's
+        # untestable here and leaves a window where the snapshot is still live. Revoking
+        # explicitly, before any of that, makes GET /public/shares/{id} 404 immediately and
+        # makes this path exercisable the same way as POST /chats/delete.
+        summary["shares_revoked"] = await _revoke_chat_shares({"user_id": f"eq.{user_id}"})
 
         for table in ACCOUNT_DELETE_TABLES:
             resp = await async_client.delete(

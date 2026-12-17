@@ -102,6 +102,10 @@ class FakeSupabase:
             elif isinstance(v, str) and v.startswith("eq."):
                 if str(row.get(k)) != v[3:]:
                     return False
+            elif isinstance(v, str) and v.startswith("in.(") and v.endswith(")"):
+                allowed = v[4:-1].split(",")
+                if str(row.get(k)) not in allowed:
+                    return False
         return True
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -116,6 +120,12 @@ class FakeSupabase:
 
         if path == "/rest/v1/chats" and method == "GET":
             return httpx.Response(200, json=[c for c in self.chats.values() if self._match(c, params)])
+
+        if path == "/rest/v1/chats" and method == "DELETE":
+            matches = [c for c in self.chats.values() if self._match(c, params)]
+            for c in matches:
+                del self.chats[c["id"]]
+            return httpx.Response(200, json=matches, headers={"content-range": f"0-0/{len(matches)}"})
 
         if path == "/rest/v1/chat_shares":
             if method == "GET":
@@ -134,7 +144,7 @@ class FakeSupabase:
                 matches = [s for s in self.shares.values() if self._match(s, params)]
                 for s in matches:
                     s.update(body)
-                return httpx.Response(200, json=matches)
+                return httpx.Response(200, json=matches, headers={"content-range": f"0-0/{len(matches)}"})
 
         if path == "/rest/v1/rpc/increment_share_view_count" and method == "POST":
             body = json.loads(request.content)
@@ -143,6 +153,20 @@ class FakeSupabase:
                 self.shares[sid]["view_count"] = (self.shares[sid].get("view_count") or 0) + 1
             self.view_rpc_calls += 1
             return httpx.Response(200, json=None)
+
+        # ---- Minimal support for /account/delete's OWN flow (test_account_delete_revokes_
+        # shares below) -- this test cares only about chat_shares getting revoked as part of
+        # that endpoint, not about faithfully modeling every other table/bucket it touches, so
+        # everything else here is a harmless no-op response just to keep that endpoint's own
+        # code moving without a 500.
+        if path.startswith("/storage/v1/object/list/"):
+            return httpx.Response(200, json=[])
+        if path.startswith("/storage/v1/object/") and method == "DELETE":
+            return httpx.Response(200, json={})
+        if path.startswith("/auth/v1/admin/users/") and method == "DELETE":
+            return httpx.Response(200, json={})
+        if path.startswith("/rest/v1/") and method in ("PATCH", "DELETE"):
+            return httpx.Response(200, json=[], headers={"content-range": "0-0/0"})
 
         return httpx.Response(404, json={"message": "not found"})
 
@@ -344,11 +368,73 @@ def test_list_shares(client, fake):
     check("200 OK", r.status_code == 200, r.text)
     shares = r.json()["shares"]
     check("only the still-active share is listed (the unshared one is excluded)", len(shares) == 1 and shares[0]["chat_id"] == CHAT_2, shares)
-    check("each row has exactly id/chat_id/title/created_at/updated_at/view_count",
-          set(shares[0].keys()) == {"id", "chat_id", "title", "created_at", "updated_at", "view_count"}, shares[0])
+    check("each row has exactly id/chat_id/title/created_at/updated_at/view_count/message_count",
+          set(shares[0].keys()) == {"id", "chat_id", "title", "created_at", "updated_at", "view_count", "message_count"}, shares[0])
+    check("message_count matches the snapshot (CHAT_2 has 2 messages)", shares[0]["message_count"] == 2, shares[0])
 
     rb = client.get("/shares", headers=auth("token-b"))
     check("user B's own (empty) share list never sees A's shares", rb.json()["shares"] == [], rb.json())
+
+
+def test_single_delete_revokes_share(client, fake):
+    print("\n# deleting a single chat revokes its share and blanks the snapshot; public link 404s")
+    reset(fake)
+    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    share_id = created["id"]
+
+    before = client.get(f"/public/shares/{share_id}")
+    check("public link works before the chat is deleted", before.status_code == 200, before.text)
+
+    r = client.post("/chats/delete", json={"chat_ids": [CHAT_1]}, headers=auth("token-a"))
+    check("delete succeeds", r.status_code == 200, r.text)
+    check("response reports 1 deleted, 1 share revoked", r.json() == {"deleted": 1, "shares_revoked": 1}, r.json())
+    check("the chat row is actually gone", CHAT_1 not in fake.chats, fake.chats)
+    check("the share row itself still exists but is revoked", fake.shares[share_id]["revoked_at"] is not None, fake.shares[share_id])
+    check("the snapshot content was blanked, not just the chat", fake.shares[share_id]["snapshot"] == {}, fake.shares[share_id])
+
+    after = client.get(f"/public/shares/{share_id}")
+    check("public link now 404s, same as any revoked share", after.status_code == 404, after.text)
+
+
+def test_bulk_delete_revokes_shares(client, fake):
+    print("\n# deleting several chats at once (bulk/'delete all') revokes every one of their shares")
+    reset(fake)
+    s1 = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    s2 = client.post("/shares", json={"chat_id": CHAT_2}, headers=auth("token-a")).json()
+
+    r = client.post("/chats/delete", json={"chat_ids": [CHAT_1, CHAT_2]}, headers=auth("token-a"))
+    check("bulk delete succeeds", r.status_code == 200, r.text)
+    check("both chats deleted, both shares revoked", r.json() == {"deleted": 2, "shares_revoked": 2}, r.json())
+    check("CHAT_1's share is revoked", fake.shares[s1["id"]]["revoked_at"] is not None, fake.shares[s1["id"]])
+    check("CHAT_2's share is revoked", fake.shares[s2["id"]]["revoked_at"] is not None, fake.shares[s2["id"]])
+    check("both public links now 404", client.get(f"/public/shares/{s1['id']}").status_code == 404 and client.get(f"/public/shares/{s2['id']}").status_code == 404)
+
+
+def test_delete_ownership_enforced(client, fake):
+    print("\n# deleting a chat_id you don't own neither deletes it nor touches its share")
+    reset(fake)
+    b_share = client.post("/shares", json={"chat_id": CHAT_B}, headers=auth("token-b")).json()
+
+    r = client.post("/chats/delete", json={"chat_ids": [CHAT_B]}, headers=auth("token-a"))
+    check("request itself still succeeds (silently deletes nothing)", r.status_code == 200, r.text)
+    check("nothing was actually deleted", r.json() == {"deleted": 0, "shares_revoked": 0}, r.json())
+    check("B's chat still exists", CHAT_B in fake.chats, fake.chats)
+    check("B's share is still active", fake.shares[b_share["id"]].get("revoked_at") is None, fake.shares[b_share["id"]])
+    check("B's public link still works", client.get(f"/public/shares/{b_share['id']}").status_code == 200)
+
+
+def test_account_delete_revokes_shares(client, fake):
+    print("\n# deleting your account revokes every one of your shares too; public link 404s")
+    reset(fake)
+    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    share_id = created["id"]
+
+    r = client.post("/account/delete", json={"confirm": "DELETE"}, headers=auth("token-a"))
+    check("account delete succeeds", r.status_code == 200, r.text)
+    check("the share is revoked as part of account deletion", fake.shares[share_id]["revoked_at"] is not None, fake.shares[share_id])
+
+    after = client.get(f"/public/shares/{share_id}")
+    check("public link 404s once the account (and its shares) are gone", after.status_code == 404, after.text)
 
 
 def test_rate_limit_spec(client):
@@ -424,6 +510,27 @@ def test_share_mode_in_chat_html_static():
     check('no relative href="assets/..." left', 'href="assets/' not in chat_html)
     check('no "./"-relative src=/href= left', 'src="./' not in chat_html and "src='./" not in chat_html and 'href="./' not in chat_html and "href='./" not in chat_html)
 
+    # A real top-level Share button in the header, not just inside the "..." menu -- with a
+    # compact (icon-only, no label text) form for narrow screens.
+    check('header has a standalone #headerShareBtn, not just the chat-menu "Share" option', 'id="headerShareBtn"' in chat_html)
+    check("header Share button opens the same dialog as the chat menu's Share option", 'onclick="openShareDialog(currentId)"' in chat_html)
+    check("mobile breakpoint hides the Share button's text label (icon-only)", '.header-share-label { display: none; }' in chat_html)
+
+    # Share mode: a muted time + hover copy icon per message (read-only otherwise -- no retry/
+    # edit/follow-up anywhere in that render path).
+    check("share mode has its own minimal per-message actions (time + copy icon)", "function buildShareActionsDiv" in chat_html)
+    check("share-mode messages still show no retry button", "buildShareActionsDiv" in chat_html and 'title="Retry"' in chat_html and "SHARE_MODE ? buildShareActionsDiv" in chat_html)
+
+    # Settings > Account "Shared chats" list: exact empty-state copy, and the title is a real
+    # link (not inert text) to the share page.
+    check('Settings section heading is "Shared chats"', '>Shared chats<' in chat_html)
+    check('empty state reads exactly "No shared chats yet"', 'No shared chats yet' in chat_html)
+    check("each row's title is a clickable link to its /share/<id> page", 'class="sessions-device-name" href=' in chat_html)
+
+    # Share dialog: Public/Private selector and the exact required disclaimer note.
+    check("share dialog has a Private/Public visibility selector", 'id="shareVisPrivateBtn"' in chat_html and 'id="shareVisPublicBtn"' in chat_html)
+    check("share dialog shows the exact required note", "Anyone with the link can read a copy of this chat up to now. Attachments are not included. Do not share anything you would not post publicly." in chat_html)
+
 
 if __name__ == "__main__":
     fake = FakeSupabase()
@@ -445,6 +552,10 @@ if __name__ == "__main__":
     test_public_response_shape_and_caching(tc, fake)
     test_view_count_increments(tc, fake)
     test_list_shares(tc, fake)
+    test_single_delete_revokes_share(tc, fake)
+    test_bulk_delete_revokes_shares(tc, fake)
+    test_delete_ownership_enforced(tc, fake)
+    test_account_delete_revokes_shares(tc, fake)
     test_public_owner_fields(tc, fake)
     test_rate_limit_spec(tc)
     test_share_mode_in_chat_html_static()

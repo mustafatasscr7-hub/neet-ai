@@ -481,6 +481,7 @@
        of Active Sessions' single "Log out" -- everything else (colors, light-mode overrides,
        the <620px label/value card breakpoint) stays exactly shared, not duplicated. */
     .shared-links-table .sessions-row { grid-template-columns: minmax(196px, 2.2fr) 86px 86px 62px 150px; }
+    .shared-links-table .sessions-device-name:hover { text-decoration: underline; }
 
     /* Below ~620px there's no honest way to keep 5 columns readable, so the table becomes a
        stack of label/value cards instead -- same data, no cramped truncation. */
@@ -628,6 +629,17 @@
     .todo-btn-lock { flex-shrink: 0; color: #999; position: absolute; bottom: -2px; right: -2px; background: #0d0d0d; border-radius: 50%; padding: 1.5px; }
     body.light-mode .todo-btn-lock { background: #ffffff; }
     @media (prefers-reduced-motion: reduce) { .todo-btn, .todo-btn:active { transform: none; } }
+
+    /* Header Share button -- a real top-level button next to Upgrade/the countdown pill, not
+       buried in the chat-title "..." menu (which still has its own Share option too, for the
+       sidebar's per-chat menu where there's no header button at all). Same blue-pill language
+       as .todo-btn. Shown/hidden by updateHeaderTitle/resetHeaderTitle, same as #chatTitleBtn --
+       there's nothing to share before a chat actually exists. */
+    .header-share-btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 14px; box-sizing: border-box; background: #4f8ef710; color: #4f8ef7; border: 1px solid #4f8ef730; border-radius: 15px; cursor: pointer; font-size: 13px; font-weight: 600; font-family: 'Inter', sans-serif; transition: background-color 180ms ease, border-color 180ms ease; }
+    .header-share-btn:hover { background: #4f8ef71f; border-color: #4f8ef750; }
+    .header-share-btn:active { transform: scale(0.96); }
+    .header-share-label { white-space: nowrap; }
+    body.share-mode #headerShareBtn { display: none !important; }
 
     /* Study To-do modal: same dark-panel language as .settings-modal-panel/.diagram-modal-box
        (#1a1a1a body, #2a2a2a hairline border, 16px radius), blue accent only -- no purple, no
@@ -2010,7 +2022,13 @@
          check lands, and without this the brand text -- unlike the title, which has its own
          ellipsis handling -- would get squeezed by that transient overflow and visibly wrap at
          its hyphen ("NEET-" / "AI") instead of just staying put. */
-      .sidebar-hamburger-btn, #headerBrand, .todo-btn, #countdownWrapper, #headerUpgradeBtn { flex-shrink: 0; }
+      .sidebar-hamburger-btn, #headerBrand, .todo-btn, #countdownWrapper, #headerShareBtn, #headerUpgradeBtn { flex-shrink: 0; }
+
+      /* Compact Share icon button on mobile -- the "Share" label text is dropped (same idea as
+         the countdown pill's own full/compact text swap) so this stays a small circle like
+         .todo-btn instead of taking a full pill's worth of width away from the title. */
+      .header-share-btn { width: 30px; padding: 0; justify-content: center; }
+      .header-share-label { display: none; }
 
       /* .chat-title-btn and the controls below all carry an inline style="..." in the markup
          (see the buttons right after <body>) -- an element's own inline style always beats a
@@ -2259,6 +2277,10 @@
             <div style="font-size:10px;color:#333;margin-top:10px;text-align:center;" data-i18n="chat.neetDateFormatted">May 4, 2027</div>
           </div>
        </div>
+        <button id="headerShareBtn" class="header-share-btn" style="display:none;" onclick="openShareDialog(currentId)" title="Share" aria-label="Share">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+          <span class="header-share-label">Share</span>
+        </button>
         <button id="headerUpgradeBtn" class="upgrade-btn" onclick="window.location.href='/pricing.html'" data-i18n="chat.upgradeBtn">Upgrade</button>
       </div>
     </div>
@@ -6077,6 +6099,27 @@ let selectedImages = [];
       return actions;
     }
 
+    // Share mode's own minimal actions row -- just the muted time + a copy icon, reusing
+    // .message-actions/.action-btn/.message-time verbatim so the same hover-to-reveal CSS
+    // (.message-row:hover, .message-content:hover) applies with no extra rules needed. Never
+    // retry/edit/thumbs/read-aloud/share: a snapshot has no live chat row behind it to retry or
+    // continue, and the whole point of this view is read-only. copyMessage(this) already works
+    // unchanged here -- it reads currentConversation[row.dataset.msgIndex], which
+    // renderSharedChat() points at the snapshot's own messages array.
+    function buildShareActionsDiv(role, timeStr) {
+      const actions = document.createElement('div');
+      actions.className = 'message-actions';
+      const copyBtnHtml = '<button class="action-btn" title="Copy" onclick="copyMessage(this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>';
+      if (role === 'user') {
+        actions.style.justifyContent = 'flex-end';
+        actions.style.alignSelf = 'flex-end';
+        actions.innerHTML = copyBtnHtml + `<span class="message-time">${timeStr}</span>`;
+      } else {
+        actions.innerHTML = `<span class="message-time">${timeStr}</span>` + copyBtnHtml;
+      }
+      return actions;
+    }
+
     function addMessageRow(role, text, userQuestion, msgIndex, diagram, msgObj, beforeNode) {
       const row = document.createElement('div');
       row.className = 'message-row ' + role;
@@ -6203,7 +6246,7 @@ let selectedImages = [];
         }
 
         contentWrapper.appendChild(bubble);
-        if (!SHARE_MODE) contentWrapper.appendChild(buildActionsDiv('ai', timeStr, msgObj));
+        contentWrapper.appendChild(SHARE_MODE ? buildShareActionsDiv('ai', timeStr) : buildActionsDiv('ai', timeStr, msgObj));
       } else {
         // sendMessage renders a fresh image send through this exact same branch (seeding
         // msgObj.images with local data URLs before calling this function, then swapping in the
@@ -6259,7 +6302,7 @@ let selectedImages = [];
           bubble.innerHTML = parseUserMathText(text);
           contentWrapper.appendChild(bubble);
         }
-        if (!SHARE_MODE) contentWrapper.appendChild(buildActionsDiv('user', timeStr));
+        contentWrapper.appendChild(SHARE_MODE ? buildShareActionsDiv('user', timeStr) : buildActionsDiv('user', timeStr));
       }
     
       if (avatar) row.appendChild(avatar);
@@ -8017,9 +8060,19 @@ function plainTextFromMarkdown(text) {
       const supabaseId = conv ? (conv.supabaseId || conv.id) : id;
       const { data: { session } } = await client.auth.getSession();
       if (session && supabaseId) {
-        const { error } = await client.from('chats').delete().eq('id', supabaseId).eq('user_id', session.user.id);
-        if (error) {
-          console.error('Failed to delete chat', error);
+        // Goes through server.py now (POST /chats/delete), not a direct Supabase client call,
+        // specifically so deleting a chat also revokes any share for it -- a share has no
+        // foreign key to the chat it's a snapshot of (by design, see create_chat_shares_table.
+        // sql), so nothing on the DB side would otherwise notice the chat is gone.
+        try {
+          const res = await fetch(`${API_BASE}/chats/delete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
+            body: JSON.stringify({ chat_ids: [supabaseId] })
+          });
+          if (!res.ok) throw new Error('delete failed: ' + res.status);
+        } catch (e) {
+          console.error('Failed to delete chat', e);
           alert(t('chat', 'deleteChatFailed'));
           return;
         }
@@ -8213,11 +8266,16 @@ function plainTextFromMarkdown(text) {
       // Shared fallback with createHistoryItem's .item-title -- see displayableTitle's own
       // comment for why this needs to catch more than just empty/whitespace.
       document.getElementById('chatTitleText').textContent = displayableTitle(title);
+      // Share mode's own body.share-mode CSS rule already hides this with !important, but
+      // skipping it here too means this function never has to fight that rule's timing (it
+      // runs AFTER this, from updateShareHeaderTitle) just to immediately hide it again.
+      document.getElementById('headerShareBtn').style.display = SHARE_MODE ? 'none' : 'inline-flex';
     }
 
     function resetHeaderTitle() {
       document.getElementById('headerBrand').style.display = '';
       document.getElementById('chatTitleBtn').style.display = 'none';
+      document.getElementById('headerShareBtn').style.display = 'none';
     }
 
     // Looks up current pin state fresh (not from whatever it was at createHistoryItem() time) --
@@ -10660,7 +10718,7 @@ function plainTextFromMarkdown(text) {
       };
     }
 
-    // ---------- Share dialog (chat menu > Share) ----------
+    // ---------- Share dialog (header Share button, chat menu > Share) ----------
     // server.py's POST/GET /shares/... return a path ("/share/<id>"), never an absolute URL --
     // this API is reached from production, every Vercel preview branch AND localhost (see its
     // CORS comment), so there's no one "real" origin for it to hardcode. The browser calling it
@@ -10669,14 +10727,31 @@ function plainTextFromMarkdown(text) {
       return window.location.origin + path;
     }
 
+    const SHARE_DIALOG_NOTE = 'Anyone with the link can read a copy of this chat up to now. Attachments are not included. Do not share anything you would not post publicly.';
+
+    // 429 is RATE_LIMIT_DETAIL server-side -- generic, technical wording shared across the
+    // whole app (and not this feature's to rewrite everywhere it's used). Caps (300 messages,
+    // 500 KB, 50-shares-per-account) already come back from server.py as plain, friendly
+    // sentences, so those pass through untouched; anything else falls back to one generic line
+    // rather than ever surfacing a raw/technical server error in this dialog.
+    function shareDialogErrorText(status, detail) {
+      if (status === 429) return "You're doing that too quickly. Please wait a bit and try again.";
+      if (detail && typeof detail === 'string') return detail;
+      return "Couldn't share this chat. Please try again.";
+    }
+
     // Looked up fresh from GET /shares every time the dialog opens (rather than cached on
     // `conv`) -- it's the one source of truth both this dialog and the Settings > Account
-    // "Shared links" list read from, so unsharing in one place is always reflected in the other
+    // "Shared chats" list read from, so unsharing in one place is always reflected in the other
     // without needing to keep two caches in sync.
     async function openShareDialog(id) {
       const conv = conversations.find(c => c.id === id || c.supabaseId === id);
       const chatId = conv && conv.supabaseId;
       const title = (conv && conv.title) || displayableTitle(document.getElementById('chatTitleText')?.textContent);
+      // conv.messages is kept live (persistConversationSilently updates it on every send) for
+      // whichever chat is actually open right now -- compared below against the snapshot's own
+      // message_count to tell the owner their chat has moved on since it was last shared.
+      const liveMessageCount = conv && Array.isArray(conv.messages) ? conv.messages.length : null;
       const { data: { session } } = await client.auth.getSession();
       if (!session) { alert('Log in to share this chat.'); return; }
       if (!chatId) { alert('Send a message first, then try sharing again.'); return; }
@@ -10690,18 +10765,27 @@ function plainTextFromMarkdown(text) {
       const box = document.createElement('div');
       box.id = 'shareModalBox';
       box.style.cssText = 'background:#1a1a1a;border:1px solid #2a2a2a;border-radius:12px;padding:24px;max-width:420px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,0.5);font-family:Inter,sans-serif;';
-      box.innerHTML = '<h3 style="margin:0 0 16px;font-size:16px;font-weight:600;color:#ececec;">Share chat</h3><div id="shareModalBody" style="font-size:13px;color:#888;">Loading...</div>';
+      box.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
+          <h3 style="margin:0;font-size:16px;font-weight:600;color:#ececec;">Share chat</h3>
+          <button id="shareModalCloseBtn" type="button" title="Close" aria-label="Close" style="background:transparent;border:none;color:#666;cursor:pointer;padding:4px;display:flex;border-radius:6px;">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div id="shareModalBody" style="font-size:13px;color:#888;">Loading...</div>
+      `;
       modal.appendChild(box);
       document.body.appendChild(modal);
+      document.getElementById('shareModalCloseBtn').onclick = () => modal.remove();
 
       let share = null;
       try {
         const res = await fetch(`${API_BASE}/shares`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
         const data = await res.json().catch(() => ({}));
         if (res.ok) share = (data.shares || []).find(s => s.chat_id === chatId) || null;
-      } catch (e) { /* treated as "not shared yet" below -- Make Public still works from there */ }
+      } catch (e) { /* treated as "not shared yet" below -- the Public option still works from there */ }
       if (document.getElementById('shareModal') !== modal) return; // dialog was closed mid-fetch
-      renderShareDialogBody(chatId, title, session, share);
+      renderShareDialogBody(chatId, title, session, share, liveMessageCount);
     }
 
     function shareDialogButtonStyle(primary) {
@@ -10710,56 +10794,92 @@ function plainTextFromMarkdown(text) {
         : 'padding:8px 16px;border-radius:8px;border:1px solid #3a3a3a;background:transparent;color:#ececec;cursor:pointer;font-size:13px;font-family:Inter,sans-serif;';
     }
 
-    function renderShareDialogBody(chatId, title, session, share) {
+    // isPublic/isPublicOption together pick one of three looks: the currently-selected option
+    // (filled, blue if it's "Public" -- the live/visible state, plain white/grey if "Private"),
+    // or the unselected option (flat, muted, still clickable to switch).
+    function shareVisibilityBtnStyle(selected, isPublicOption) {
+      if (!selected) return 'flex:1;padding:7px 14px;border-radius:7px;border:1px solid transparent;background:transparent;color:#888;cursor:pointer;font-size:12px;font-weight:500;font-family:Inter,sans-serif;';
+      return isPublicOption
+        ? 'flex:1;padding:7px 14px;border-radius:7px;border:1px solid #4f8ef730;background:#4f8ef71f;color:#4f8ef7;cursor:pointer;font-size:12px;font-weight:600;font-family:Inter,sans-serif;'
+        : 'flex:1;padding:7px 14px;border-radius:7px;border:1px solid transparent;background:#2a2a2a;color:#ececec;cursor:pointer;font-size:12px;font-weight:600;font-family:Inter,sans-serif;';
+    }
+
+    function renderShareDialogBody(chatId, title, session, share, liveMessageCount) {
       const body = document.getElementById('shareModalBody');
       if (!body) return;
+      const isPublic = !!share;
+
+      // The Private/Public selector is the one thing that never gets wiped by an error message
+      // below it (errors only ever replace #shareDialogContent) -- switching visibility must
+      // stay possible even right after a failed attempt.
+      body.innerHTML = `
+        <div style="display:flex;gap:4px;background:#111;border:1px solid #2a2a2a;border-radius:9px;padding:3px;margin-bottom:16px;">
+          <button id="shareVisPrivateBtn" type="button" style="${shareVisibilityBtnStyle(!isPublic, false)}">Private</button>
+          <button id="shareVisPublicBtn" type="button" style="${shareVisibilityBtnStyle(isPublic, true)}">Public</button>
+        </div>
+        <div id="shareDialogContent"></div>
+      `;
+      const content = document.getElementById('shareDialogContent');
+
+      document.getElementById('shareVisPublicBtn').onclick = async function() {
+        if (isPublic) return;
+        this.disabled = true;
+        try {
+          const res = await fetch(`${API_BASE}/shares`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
+            body: JSON.stringify({ chat_id: chatId })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            content.innerHTML = `<p style="color:#ef4444;margin:0;">${escapeHtml(shareDialogErrorText(res.status, data.detail))}</p>`;
+            this.disabled = false;
+            return;
+          }
+          renderShareDialogBody(chatId, title, session, { id: data.id, chat_id: chatId, title, created_at: data.created_at, updated_at: data.updated_at, view_count: 0, message_count: liveMessageCount || 0 }, liveMessageCount);
+        } catch (e) {
+          content.innerHTML = `<p style="color:#ef4444;margin:0;">Couldn't share this chat. Please try again.</p>`;
+          this.disabled = false;
+        }
+      };
+      document.getElementById('shareVisPrivateBtn').onclick = async function() {
+        if (!isPublic) return;
+        const ok = await showConfirmModal('This will disable the public link. Anyone who has it will no longer be able to view this chat.', { confirmLabel: 'Make private', danger: true });
+        if (!ok) return;
+        try {
+          const res = await fetch(`${API_BASE}/shares/${share.id}`, {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${session.access_token}` }
+          });
+          if (!res.ok && res.status !== 404) {
+            content.innerHTML = `<p style="color:#ef4444;margin:0;">${escapeHtml(shareDialogErrorText(res.status, null))}</p>`;
+            return;
+          }
+        } catch (e) {
+          content.innerHTML = `<p style="color:#ef4444;margin:0;">Couldn't make this chat private. Please try again.</p>`;
+          return;
+        }
+        renderShareDialogBody(chatId, title, session, null, liveMessageCount);
+      };
 
       if (!share) {
-        body.innerHTML = `
-          <p style="margin:0 0 20px;line-height:1.6;color:#999;">
-            Create a public link anyone can use to view a copy of "${escapeHtml(title)}" up to now.
-            Attachments are not included, and messages you send after sharing stay private until
-            you update the link. You can turn this off anytime.
-          </p>
-          <div style="display:flex;justify-content:flex-end;gap:10px;">
-            <button id="shareCancelBtn" style="${shareDialogButtonStyle(false)}">Cancel</button>
-            <button id="shareMakePublicBtn" style="${shareDialogButtonStyle(true)}">Make public</button>
-          </div>
-        `;
-        document.getElementById('shareCancelBtn').onclick = () => document.getElementById('shareModal')?.remove();
-        document.getElementById('shareMakePublicBtn').onclick = async function() {
-          this.disabled = true;
-          this.textContent = 'Creating...';
-          try {
-            const res = await fetch(`${API_BASE}/shares`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
-              body: JSON.stringify({ chat_id: chatId })
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) {
-              body.innerHTML = `<p style="color:#ef4444;margin:0 0 16px;">${escapeHtml(data.detail || "Couldn't share this chat. Please try again.")}</p>`;
-              return;
-            }
-            renderShareDialogBody(chatId, title, session, { id: data.id, chat_id: chatId, title, created_at: data.created_at, updated_at: data.updated_at, view_count: 0 });
-          } catch (e) {
-            body.innerHTML = `<p style="color:#ef4444;margin:0 0 16px;">Couldn't share this chat. Please try again.</p>`;
-          }
-        };
+        content.innerHTML = `<p style="margin:0;line-height:1.6;color:#999;">${escapeHtml(SHARE_DIALOG_NOTE)}</p>`;
         return;
       }
 
       const url = shareFullUrl(share.url || `/share/${share.id}`);
-      body.innerHTML = `
-        <p style="margin:0 0 14px;line-height:1.6;color:#999;">Anyone with this link can view a copy of this chat as shared ${formatSessionTime(share.updated_at || share.created_at)}.</p>
-        <div style="display:flex;gap:8px;margin-bottom:18px;">
+      const hasNewerMessages = typeof liveMessageCount === 'number' && typeof share.message_count === 'number' && liveMessageCount > share.message_count;
+      content.innerHTML = `
+        <p style="margin:0 0 10px;line-height:1.6;color:#999;">Anyone with this link can view a copy of this chat as shared ${formatSessionTime(share.updated_at || share.created_at)}.</p>
+        ${hasNewerMessages ? '<p style="margin:0 0 10px;line-height:1.5;color:#f5a524;font-size:12px;">This chat has new messages since it was last shared. Update the link to include them.</p>' : ''}
+        <div style="display:flex;gap:8px;margin-bottom:14px;">
           <input id="shareUrlInput" type="text" readonly value="${escapeHtml(url)}" style="flex:1;min-width:0;padding:8px 10px;border-radius:8px;border:1px solid #2a2a2a;background:#111;color:#ececec;font-size:12px;font-family:Inter,sans-serif;" onclick="this.select()">
-          <button id="shareCopyBtn" style="${shareDialogButtonStyle(false)};flex-shrink:0;">Copy</button>
+          <button id="shareCopyBtn" style="${shareDialogButtonStyle(false)};flex-shrink:0;">Copy link</button>
         </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-          <button id="shareMakePrivateBtn" style="padding:8px 14px;border-radius:8px;border:1px solid #ef444460;background:transparent;color:#ef4444;cursor:pointer;font-size:13px;font-family:Inter,sans-serif;">Make private</button>
+        <div style="display:flex;justify-content:flex-end;margin-bottom:14px;">
           <button id="shareUpdateBtn" style="${shareDialogButtonStyle(false)}">Update shared chat</button>
         </div>
+        <p style="margin:0;line-height:1.5;color:#666;font-size:12px;">${escapeHtml(SHARE_DIALOG_NOTE)}</p>
       `;
       document.getElementById('shareCopyBtn').onclick = function() {
         navigator.clipboard.writeText(url).then(() => {
@@ -10778,35 +10898,17 @@ function plainTextFromMarkdown(text) {
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
-            alert(data.detail || "Couldn't update the shared link. Please try again.");
+            content.insertAdjacentHTML('beforeend', `<p style="color:#ef4444;margin:10px 0 0;">${escapeHtml(shareDialogErrorText(res.status, data.detail))}</p>`);
             this.disabled = false;
             this.textContent = 'Update shared chat';
             return;
           }
-          renderShareDialogBody(chatId, title, session, { ...share, updated_at: data.updated_at });
+          renderShareDialogBody(chatId, title, session, { ...share, updated_at: data.updated_at, message_count: liveMessageCount != null ? liveMessageCount : share.message_count }, liveMessageCount);
         } catch (e) {
-          alert("Couldn't update the shared link. Please try again.");
+          content.insertAdjacentHTML('beforeend', `<p style="color:#ef4444;margin:10px 0 0;">Couldn't update the shared link. Please try again.</p>`);
           this.disabled = false;
           this.textContent = 'Update shared chat';
         }
-      };
-      document.getElementById('shareMakePrivateBtn').onclick = async function() {
-        const ok = await showConfirmModal('This will disable the public link. Anyone who has it will no longer be able to view this chat.', { confirmLabel: 'Make private', danger: true });
-        if (!ok) return;
-        try {
-          const res = await fetch(`${API_BASE}/shares/${share.id}`, {
-            method: 'DELETE',
-            headers: { 'Authorization': `Bearer ${session.access_token}` }
-          });
-          if (!res.ok && res.status !== 404) {
-            alert("Couldn't make this chat private. Please try again.");
-            return;
-          }
-        } catch (e) {
-          alert("Couldn't make this chat private. Please try again.");
-          return;
-        }
-        renderShareDialogBody(chatId, title, session, null);
       };
     }
 
@@ -12274,7 +12376,7 @@ function plainTextFromMarkdown(text) {
         if (document.getElementById('sharedLinksContainer') !== container) return; // settings tab changed mid-fetch
 
         if (shares.length === 0) {
-          container.innerHTML = `<div style="font-size:13px;color:#555;padding:16px 0;">No shared links yet.</div>`;
+          container.innerHTML = `<div style="font-size:13px;color:#555;padding:16px 0;">No shared chats yet</div>`;
           return;
         }
 
@@ -12286,7 +12388,7 @@ function plainTextFromMarkdown(text) {
             ${shares.map(s => `
               <div class="sessions-row">
                 <div class="sessions-device-cell">
-                  <span class="sessions-device-name" title="${escapeHtml(s.title || 'Untitled chat')}">${escapeHtml(s.title || 'Untitled chat')}</span>
+                  <a class="sessions-device-name" href="${escapeHtml(shareFullUrl(`/share/${s.id}`))}" target="_blank" rel="noopener" title="${escapeHtml(s.title || 'Untitled chat')}" style="color:inherit;text-decoration:none;">${escapeHtml(s.title || 'Untitled chat')}</a>
                 </div>
                 <div class="sessions-cell muted sessions-meta" data-label="Created">${formatSessionTime(s.created_at)}</div>
                 <div class="sessions-cell muted sessions-meta" data-label="Updated">${formatSessionTime(s.updated_at)}</div>
@@ -13138,7 +13240,7 @@ function openSettings() {
           </div>
 
           <div style="margin-bottom:32px;">
-            <h3 style="font-size:13px;font-weight:600;color:#888;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:16px;">Shared links</h3>
+            <h3 style="font-size:13px;font-weight:600;color:#888;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:16px;">Shared chats</h3>
             <div id="sharedLinksContainer">
               <div style="font-size:13px;color:#555;padding:16px 0;">Loading…</div>
             </div>
