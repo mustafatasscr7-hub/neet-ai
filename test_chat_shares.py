@@ -11,11 +11,16 @@ Checks:
 4. The 50-active-shares-per-user ceiling is enforced (400) and does not count revoked shares.
 5. Update replaces the snapshot and keeps the same id; owner-only.
 6. Unshare (DELETE) revokes, and the public link then 404s; an unknown id gives the SAME 404.
-7. Public response carries ONLY title/messages/created_at/updated_at -- no user_id/chat_id/
-   view_count/email -- and sets Cache-Control: no-store.
+7. Public response carries ONLY title/messages/created_at/updated_at for a logged-out or
+   non-owner request -- no user_id/chat_id/view_count/email -- and sets Cache-Control: no-store.
 8. Public GET increments view_count.
 9. POST /shares has its own real rate-limit spec (10/hour, by account).
-10. share.html is noindex,nofollow and has no <input> (static-file check, no server needed).
+10. GET /public/shares/{id} takes an OPTIONAL bearer token: the verified owner's own request
+    (and only that request) also gets is_owner=true and chat_id; a non-owner, a logged-out
+    request, and an invalid/garbage token all get neither field.
+11. The read-only view now lives inside chat.html itself (/share/:id rewrites to chat.html, not
+    a separate share.html), with root-absolute asset paths and its own noindex injected at
+    runtime rather than baked into the static <head> (static-file checks, no server needed).
 
 Run with: python test_chat_shares.py
 """
@@ -363,15 +368,61 @@ def test_rate_limit_spec(client):
     check("GET /public/shares/{id}: rate-limited by IP (logged-out traffic has no account)", public_spec is not None and public_spec[2] == "ip", public_spec)
 
 
-def test_share_html_static():
-    print("\n# share.html is noindex,nofollow, has no input box, and renders via the path rewrite")
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "share.html")
-    with open(path, encoding="utf-8") as f:
-        content = f.read()
-    check("share.html exists and is non-empty", len(content) > 0)
-    check('has <meta name="robots" content="noindex,nofollow">', 'name="robots" content="noindex,nofollow"' in content, content[:200])
-    check("has no <input> element (read-only page, no reply box)", "<input" not in content.lower())
-    check("reads the share id from window.location.pathname (works under the /share/:id rewrite)", "location.pathname" in content)
+def test_public_owner_fields(client, fake):
+    print("\n# GET /public/shares/{id} adds is_owner+chat_id ONLY for the verified owner's own token")
+    reset(fake)
+    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    share_id = created["id"]
+
+    owner = client.get(f"/public/shares/{share_id}", headers=auth("token-a"))
+    check("owner request -> 200", owner.status_code == 200, owner.text)
+    owner_data = owner.json()
+    check("owner gets is_owner=true", owner_data.get("is_owner") is True, owner_data)
+    check("owner gets the real chat_id back", owner_data.get("chat_id") == CHAT_1, owner_data)
+
+    non_owner = client.get(f"/public/shares/{share_id}", headers=auth("token-b")).json()
+    check("a different logged-in user gets neither field", "is_owner" not in non_owner and "chat_id" not in non_owner, non_owner)
+
+    logged_out = client.get(f"/public/shares/{share_id}").json()
+    check("no token at all -> neither field", "is_owner" not in logged_out and "chat_id" not in logged_out, logged_out)
+
+    garbage_token = client.get(f"/public/shares/{share_id}", headers=auth("not-a-real-token")).json()
+    check("an invalid/expired token behaves like no token -- neither field, never a 401", "is_owner" not in garbage_token and "chat_id" not in garbage_token, garbage_token)
+
+    check("owner's own user_id is still never echoed back anywhere in the body", "user_id" not in json.dumps(owner_data), owner_data)
+
+
+def test_share_mode_in_chat_html_static():
+    print("\n# the read-only view lives inside chat.html itself now, not a separate share.html")
+    base = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(base, "chat.html"), encoding="utf-8") as f:
+        chat_html = f.read()
+    with open(os.path.join(base, "vercel.json"), encoding="utf-8") as f:
+        vercel_json = f.read()
+
+    check("share.html no longer exists as a separate file", not os.path.exists(os.path.join(base, "share.html")))
+    check("vercel.json rewrites /share/:id to chat.html, not a standalone share.html",
+          '"source": "/share/:id"' in vercel_json and '"destination": "/chat.html"' in vercel_json, vercel_json)
+
+    check("chat.html detects share mode from the /share/<id> path", "SHARE_MODE" in chat_html and "SHARE_PATH_MATCH" in chat_html)
+    check("chat.html fetches the public share endpoint for share mode", "/public/shares/" in chat_html)
+    check("share mode's footer bar (replaces the composer) is in the markup", 'id="shareFooterBar"' in chat_html)
+    check("share mode's loading skeleton and unavailable states are in the markup",
+          'id="shareLoadingSkeleton"' in chat_html and 'id="shareUnavailable"' in chat_html)
+
+    # noindex must NOT be a static <head> tag -- this exact file is also served, unchanged, at
+    # the real /chat.html, where a static noindex would get the whole app deindexed. It's only
+    # ever injected at runtime, in share mode, via injectShareHeadTags().
+    head = chat_html.split('</head>')[0]
+    check('no static <meta name="robots" ...> in <head> (would deindex the real /chat.html too)', 'name="robots"' not in head, head[:4000])
+    check("noindex is injected at runtime instead, only in share mode", "injectShareHeadTags" in chat_html and "noindex,nofollow" in chat_html)
+
+    # The asset-path bug this task fixes: every src/href that used to be relative (broken once
+    # the SAME file is served at /share/<id>, whose "directory" is /share/, not /) is now
+    # root-absolute, so it resolves identically at /chat.html and /share/<id>.
+    check('no relative src="assets/..." left', 'src="assets/' not in chat_html)
+    check('no relative href="assets/..." left', 'href="assets/' not in chat_html)
+    check('no "./"-relative src=/href= left', 'src="./' not in chat_html and "src='./" not in chat_html and 'href="./' not in chat_html and "href='./" not in chat_html)
 
 
 if __name__ == "__main__":
@@ -394,8 +445,9 @@ if __name__ == "__main__":
     test_public_response_shape_and_caching(tc, fake)
     test_view_count_increments(tc, fake)
     test_list_shares(tc, fake)
+    test_public_owner_fields(tc, fake)
     test_rate_limit_spec(tc)
-    test_share_html_static()
+    test_share_mode_in_chat_html_static()
 
     print(f"\nTOTAL: {len(_passed)} passed, {len(_failed)} failed")
     sys.exit(1 if _failed else 0)

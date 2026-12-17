@@ -56,11 +56,11 @@
        sliding up above it. -->
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content"/>
   <title>NEET-AI</title>
-  <link rel="icon" href="assets/favicon.ico" sizes="any" />
-  <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
-  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
+  <link rel="icon" href="/assets/favicon.ico" sizes="any" />
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet"/>
-  <link rel="stylesheet" href="./scrollbar.css"/>
+  <link rel="stylesheet" href="/scrollbar.css"/>
   <!-- Chat Font setting (Settings > General > Appearance): serif option only, sans/system/dyslexic-friendly
        need no external font -- System uses the OS stack, Dyslexic-friendly is self-hosted (assets/fonts/). -->
   <link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet"/>
@@ -82,19 +82,19 @@
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" defer></script>
-  <script src="./math-format.js" defer></script>
+  <script src="/math-format.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js" defer></script>
-  <link rel="stylesheet" href="./sidebar-resize.css">
-  <link rel="stylesheet" href="./tint-buttons.css">
-  <link rel="stylesheet" href="./question-images.css">
-  <script src="./question-images.js"></script>
+  <link rel="stylesheet" href="/sidebar-resize.css">
+  <link rel="stylesheet" href="/tint-buttons.css">
+  <link rel="stylesheet" href="/question-images.css">
+  <script src="/question-images.js"></script>
   <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
     /* Self-hosted (assets/fonts/) rather than a third-party CDN at runtime -- one less external
        dependency for a feature that only a small slice of users will ever select, and it means
        the "Dyslexic Friendly" chat font option keeps working even if that CDN ever goes away. */
-    @font-face { font-family: 'OpenDyslexic'; src: url('assets/fonts/OpenDyslexic-Regular.woff') format('woff'); font-weight: 400; font-style: normal; font-display: swap; }
-    @font-face { font-family: 'OpenDyslexic'; src: url('assets/fonts/OpenDyslexic-Bold.woff') format('woff'); font-weight: 700; font-style: normal; font-display: swap; }
+    @font-face { font-family: 'OpenDyslexic'; src: url('/assets/fonts/OpenDyslexic-Regular.woff') format('woff'); font-weight: 400; font-style: normal; font-display: swap; }
+    @font-face { font-family: 'OpenDyslexic'; src: url('/assets/fonts/OpenDyslexic-Bold.woff') format('woff'); font-weight: 700; font-style: normal; font-display: swap; }
     /* --chat-bg/--chat-fg exist only so body's initial paint can read the <html> class the
        head script above sets synchronously (body itself doesn't exist yet when that script
        runs, so it can't carry the class until later) -- not a general token layer. */
@@ -1189,6 +1189,18 @@
     .chat-title-btn:hover { background: #1a1a1a; }
     body.light-mode .chat-title-btn { color: #0d0d0d !important; }
     body.light-mode .chat-title-btn:hover { background: #e4e4ea !important; }
+    .share-subtitle { font-size: 11px; font-weight: 500; color: #555; }
+    body.light-mode .share-subtitle { color: #7a7a85 !important; }
+    /* In share mode chatTitleBtn's click handler is a no-op (see its own guard) and the
+       dropdown it would otherwise open makes no sense for a read-only snapshot -- the chevron
+       and the button's own hover/cursor affordance are dropped so it doesn't look clickable. */
+    body.share-mode .chat-title-btn { cursor: default; }
+    body.share-mode .chat-title-btn:hover { background: transparent; }
+    body.share-mode #chatTitleChevron { display: none; }
+    /* Logged-out share view: no sidebar at all (a stranger with no account of their own has
+       nothing to show in it) -- same idea as .embed-mode hiding it, just scoped to the guest
+       case here since a logged-in viewer's share-mode sidebar stays exactly as normal. */
+    body.share-mode-guest .sidebar, body.share-mode-guest .sidebar-backdrop, body.share-mode-guest .sidebar-hamburger-btn { display: none !important; }
 
     /* NEET-exam-date countdown tooltip (#countdownTooltip, header) is built entirely with inline
        styles (background:#111, white day/hour/min numbers) and never had a light-mode
@@ -1363,6 +1375,7 @@
     .message-row.user { flex-direction: row-reverse; }
     .avatar { width: 32px; height: 32px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 14px; flex-shrink: 0; margin-top: 2px; }
     .avatar.ai img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .avatar-fallback-text { width: 100%; height: 100%; border-radius: 8px; background: #4f8ef7; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; font-family: 'Inter', sans-serif; }
     .message-content { flex: 1; max-width: 680px; min-width: 0; }
     .message-content.user { display: flex; flex-direction: column; align-items: flex-end; width: fit-content; align-self: flex-end; }
     /* overflow-wrap:anywhere (not just break-word) because break-word only wraps a long token if
@@ -1556,6 +1569,33 @@
        there, see the settings-modal safe-area fix above for why) but real once this page runs
        under viewport-fit=cover, e.g. a PWA or a WebView. */
     .input-area { padding: 16px 24px calc(24px + env(safe-area-inset-bottom, 0px)); background: #0d0d0d; }
+
+    /* ---------------- Share mode (/share/<id>, read-only) -- footer bar, loading skeleton,
+       and "not available" state. Sit where #inputArea normally does (same position in the DOM,
+       same .main flex column), never alongside it -- renderSharedChat/initShareMode always
+       keeps exactly one of #inputArea/#shareFooterBar/#shareLoadingSkeleton/#shareUnavailable
+       visible at a time. */
+    .share-footer-bar { padding: 16px 24px calc(20px + env(safe-area-inset-bottom, 0px)); background: #0d0d0d; border-top: 1px solid #1a1a1a; display: flex; align-items: center; justify-content: center; gap: 16px; flex-wrap: wrap; text-align: center; }
+    .share-footer-text { font-size: 13px; color: #888; }
+    .share-footer-btn { background: #4f8ef7; color: #fff; border: none; padding: 9px 18px; border-radius: 8px; font-size: 13px; font-weight: 600; font-family: 'Inter', sans-serif; cursor: pointer; white-space: nowrap; transition: filter 0.15s ease; }
+    .share-footer-btn:hover { filter: brightness(1.1); }
+    body.light-mode .share-footer-bar { background: #ffffff !important; border-color: #e0e0e0 !important; }
+    body.light-mode .share-footer-text { color: #6b6b75 !important; }
+
+    .share-loading-skeleton { flex: 1; overflow: hidden; padding: 32px 24px; display: flex; flex-direction: column; gap: 28px; max-width: 760px; margin: 0 auto; width: 100%; box-sizing: border-box; }
+    .share-skel-row { display: flex; gap: 14px; }
+    .share-skel-row.user { justify-content: flex-end; }
+    .share-skel-avatar { width: 32px; height: 32px; border-radius: 8px; background: #1a1a1a; flex-shrink: 0; animation: shareSkelPulse 1.4s ease-in-out infinite; }
+    .share-skel-lines { display: flex; flex-direction: column; gap: 8px; flex: 1; max-width: 520px; }
+    .share-skel-row.user .share-skel-lines { align-items: flex-end; }
+    .share-skel-line { height: 12px; border-radius: 6px; background: #1a1a1a; animation: shareSkelPulse 1.4s ease-in-out infinite; }
+    @keyframes shareSkelPulse { 0%, 100% { opacity: 0.6; } 50% { opacity: 1; } }
+    body.light-mode .share-skel-avatar, body.light-mode .share-skel-line { background: #e4e4ea !important; }
+
+    .share-unavailable { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding: 40px; text-align: center; }
+    .share-unavailable-logo { width: 40px; height: 40px; opacity: 0.85; }
+    .share-unavailable h2 { font-size: 18px; font-weight: 600; color: #ececec; margin: 0; }
+    body.light-mode .share-unavailable h2 { color: #0d0d0d !important; }
     .input-wrapper { max-width: 820px; margin: 0 auto; background: #111111; border: 1px solid #2a2a2a; border-radius: 14px; display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; transition: border-color 0.2s; }
     .input-row { display: flex; align-items: flex-end; gap: 8px; width: 100%; }
     @keyframes inputShake { 10%, 90% { transform: translateX(-1px); } 20%, 80% { transform: translateX(2px); } 30%, 50%, 70% { transform: translateX(-4px); } 40%, 60% { transform: translateX(4px); } }
@@ -2063,7 +2103,7 @@
 <div class="sidebar-resize-handle" id="sidebarResizeHandle"></div>
 <div class="logo">
       <div class="logo-icon">
-        <img src="assets/logo.svg" alt="NEET-AI" width="24" height="24" />
+        <img src="/assets/logo.svg" alt="NEET-AI" width="24" height="24" />
       </div>
       <button onclick="toggleSidebar()" style="background:transparent;border:none;color:#666;cursor:pointer;padding:4px;border-radius:6px;display:flex;align-items:center;">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
@@ -2087,23 +2127,23 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
         <span data-i18n="chat.chatsHeading">Chats</span>
       </div>
-    <div class="nav-item" id="navPYQ" onclick="window.location.href='./pyqbank.html'">
+    <div class="nav-item" id="navPYQ" onclick="window.location.href='/pyqbank.html'">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
         <span data-i18n="chat.pyqBank">Question Bank</span>
       </div>
-    <div class="nav-item" id="navSaved" onclick="window.location.href='./savedquestions.html'">
+    <div class="nav-item" id="navSaved" onclick="window.location.href='/savedquestions.html'">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
         <span data-i18n="chat.savedQuestions">Saved Questions</span>
       </div>
-    <div class="nav-item" id="navDiagramLibrary" onclick="window.location.href='./diagram-library.html'">
+    <div class="nav-item" id="navDiagramLibrary" onclick="window.location.href='/diagram-library.html'">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
         <span data-i18n="chat.diagramLibrary">Diagram Library</span>
       </div>
-      <div class="nav-item" id="navMockTests" onclick="window.location.href='./mocktest.html'">
+      <div class="nav-item" id="navMockTests" onclick="window.location.href='/mocktest.html'">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
         <span data-i18n="chat.mockTests">Mock Tests</span>
       </div>
-      <div class="nav-item" id="navScoreboard" onclick="window.location.href='./scoreboard.html'">
+      <div class="nav-item" id="navScoreboard" onclick="window.location.href='/scoreboard.html'">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20v-6"/></svg>
         <span data-i18n="chat.scoreboard">Scoreboard</span>
       </div>
@@ -2120,7 +2160,7 @@
       <div class="profile-menu" id="profileMenu" style="display:none">
         <div class="profile-menu-email" id="profileMenuEmail" style="display:none"></div>
         <div class="profile-menu-item" id="myPlanMenuItem" style="display:none;" onclick="alert('Coming soon!')"><span class="item-menu-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span><span data-i18n="chat.myPlan">My Plan</span></div>
-        <div class="profile-menu-item" id="upgradePlanMenuItem" onclick="window.open('./pricing.html','_blank')"><span class="item-menu-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></span><span data-i18n="chat.upgradePlan">Upgrade Plan</span></div>
+        <div class="profile-menu-item" id="upgradePlanMenuItem" onclick="window.open('/pricing.html','_blank')"><span class="item-menu-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></span><span data-i18n="chat.upgradePlan">Upgrade Plan</span></div>
         <div class="profile-menu-item" onclick="document.getElementById('profileMenu').style.display='none';openSettings();"><span class="item-menu-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span data-i18n="chat.settings">Settings</span></div>
         <div class="profile-menu-item" onclick="event.stopPropagation(); openProfileSubmenu('language', this)">
           <span class="item-menu-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span>
@@ -2151,7 +2191,7 @@
      </div>
 
       <div class="guest-menu" id="guestMenu" style="display:none;flex-direction:column;gap:1px;margin-bottom:6px;">
-        <div class="nav-item" onclick="window.location.href='./pricing.html'">
+        <div class="nav-item" onclick="window.location.href='/pricing.html'">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41L13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
           <span data-i18n="chat.seePricing">See plans and pricing</span>
         </div>
@@ -2159,14 +2199,14 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span data-i18n="chat.settingsLabel">Settings</span>
         </div>
-        <div class="nav-item" onclick="window.location.href='./help.html'">
+        <div class="nav-item" onclick="window.location.href='/help.html'">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
           <span data-i18n="chat.help">Help</span>
         </div>
         <div class="sidebar-divider" style="margin:6px 0;"></div>
       </div>
 
-      <div class="guest-avatar-btn" id="guestAvatarBtn" style="display:none;" onclick="window.location.href='./login.html'" title="Log in" data-i18n-title="chat.login">
+      <div class="guest-avatar-btn" id="guestAvatarBtn" style="display:none;" onclick="window.location.href='/login.html'" title="Log in" data-i18n-title="chat.login">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
       </div>
 
@@ -2175,7 +2215,7 @@
           <strong data-i18n="chat.guestTitle">Get answers tailored to you</strong>
           <span data-i18n="chat.guestSubtitle">Log in to save chats and track progress.</span>
         </div>
-        <button class="nudge-login-btn" onclick="window.location.href='./login.html'" data-i18n="chat.login">Log in</button>
+        <button class="nudge-login-btn" onclick="window.location.href='/login.html'" data-i18n="chat.login">Log in</button>
       </div>
     </div>
   </div>
@@ -2191,8 +2231,14 @@
         </button>
         <span class="logo-brand" id="headerBrand" style="font-size:15px;font-weight:700;color:#fff;">NEET<span style="color:#4f8ef7;">-AI</span></span>
         <button class="chat-title-btn" id="chatTitleBtn" style="display:none;align-items:center;gap:6px;background:transparent;border:none;color:#ececec;font-size:15px;font-weight:600;font-family:'Inter',sans-serif;cursor:pointer;padding:6px 8px;border-radius:8px;max-width:280px;">
-          <span id="chatTitleText" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;"><polyline points="6 9 12 15 18 9"/></svg>
+          <span style="display:flex;flex-direction:column;align-items:flex-start;overflow:hidden;min-width:0;">
+            <span id="chatTitleText" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+            <!-- Only filled/shown in share mode (read-only /share/<id> view) -- see
+                 updateShareHeaderTitle. A normal opened chat never sets this, so it stays
+                 display:none and takes no space, same as before this span existed. -->
+            <span id="shareHeaderSubtitle" class="share-subtitle" style="display:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+          </span>
+          <svg id="chatTitleChevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;"><polyline points="6 9 12 15 18 9"/></svg>
         </button>
       </div>
     <div style="display:flex;align-items:center;gap:10px;">
@@ -2213,14 +2259,14 @@
             <div style="font-size:10px;color:#333;margin-top:10px;text-align:center;" data-i18n="chat.neetDateFormatted">May 4, 2027</div>
           </div>
        </div>
-        <button id="headerUpgradeBtn" class="upgrade-btn" onclick="window.location.href='./pricing.html'" data-i18n="chat.upgradeBtn">Upgrade</button>
+        <button id="headerUpgradeBtn" class="upgrade-btn" onclick="window.location.href='/pricing.html'" data-i18n="chat.upgradeBtn">Upgrade</button>
       </div>
     </div>
 
     <div class="chat-window" id="chatWindow">
       <div class="welcome" id="welcome">
         <div class="welcome-greeting-row">
-          <img src="assets/logo.svg" alt="NEET-AI" class="welcome-logo" />
+          <img src="/assets/logo.svg" alt="NEET-AI" class="welcome-logo" />
           <h2 id="welcomeGreeting">What do you want to learn today?</h2>
         </div>
         <div id="welcome-attachment-preview-inner" style="display:none;width:100%;max-width:580px;"></div>
@@ -2285,7 +2331,7 @@
             <span id="proUsageWarningText" style="font-size:13px;color:#ececec;min-width:0;"></span>
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-shrink:0;">
-            <button class="pro-usage-warning-btn" onclick="window.location.href='./pricing.html'" style="background:#3a3a3d;border:none;color:#ececec;padding:7px 14px;border-radius:999px;cursor:pointer;font-size:12px;font-weight:600;font-family:Inter,sans-serif;white-space:nowrap;" data-i18n="chat.getMoreUsage">Get more usage</button>
+            <button class="pro-usage-warning-btn" onclick="window.location.href='/pricing.html'" style="background:#3a3a3d;border:none;color:#ececec;padding:7px 14px;border-radius:999px;cursor:pointer;font-size:12px;font-weight:600;font-family:Inter,sans-serif;white-space:nowrap;" data-i18n="chat.getMoreUsage">Get more usage</button>
             <button onclick="dismissProUsageWarning()" title="Dismiss" style="background:transparent;border:none;color:#8a8a8e;cursor:pointer;padding:4px;display:flex;align-items:center;flex-shrink:0;">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
             </button>
@@ -2293,7 +2339,7 @@
         </div>
        <div id="limitBanner" style="display:none;border-bottom:1px solid #1e1e1e;padding:10px 6px;margin-bottom:6px;align-items:center;justify-content:space-between;gap:12px;">
           <span id="limitBannerText" style="font-size:12px;color:#666;" data-i18n="chat.dailyLimitReached">Daily limit reached - resets at midnight</span>
-          <button id="limitBannerBtn" onclick="window.location.href='./pricing.html'" style="background:linear-gradient(135deg,#4f8ef7,#7c3aed);border:none;color:white;padding:5px 14px;border-radius:6px;cursor:pointer;font-size:11px;font-weight:600;font-family:Inter,sans-serif;white-space:nowrap;flex-shrink:0;" data-i18n="chat.upgradeToPro">Upgrade to Pro →</button>
+          <button id="limitBannerBtn" onclick="window.location.href='/pricing.html'" style="background:linear-gradient(135deg,#4f8ef7,#7c3aed);border:none;color:white;padding:5px 14px;border-radius:6px;cursor:pointer;font-size:11px;font-weight:600;font-family:Inter,sans-serif;white-space:nowrap;flex-shrink:0;" data-i18n="chat.upgradeToPro">Upgrade to Pro →</button>
         </div>
         <div id="longChatNudge" style="display:none;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 10px;padding:8px 12px;margin-bottom:8px;border-radius:10px;background:#141c26;border:1px solid #1d3550;">
           <span style="font-size:12px;color:#9cc3f0;min-width:0;flex:1 1 auto;" data-i18n="chat.longChatNudge">Long chat. A new chat gives faster answers.</span>
@@ -2328,20 +2374,49 @@
       <div class="input-hint" data-i18n="chat.disclaimerMistakes">NEET-AI can make mistakes.</div>
       <div class="input-hint input-hint-source" data-i18n="chat.disclaimerSource">Based on NCERT textbook content</div>
     </div>
+
+    <!-- Read-only /share/<id> view only (see SHARE_MODE/initShareMode): sits where #inputArea
+         normally does, replacing the composer rather than sitting alongside it. Its text/button
+         are filled in by renderShareFooterBar once the viewer's relationship to the chat
+         (owner / other logged-in viewer / logged-out) is known. -->
+    <div class="share-footer-bar" id="shareFooterBar" style="display:none;">
+      <span class="share-footer-text" id="shareFooterText"></span>
+      <button type="button" class="share-footer-btn" id="shareFooterBtn"></button>
+    </div>
+
+    <div class="share-loading-skeleton" id="shareLoadingSkeleton" style="display:none;">
+      <div class="share-skel-row"><div class="share-skel-avatar"></div><div class="share-skel-lines"><div class="share-skel-line" style="width:72%;"></div><div class="share-skel-line" style="width:48%;"></div></div></div>
+      <div class="share-skel-row user"><div class="share-skel-lines"><div class="share-skel-line" style="width:40%;"></div></div></div>
+      <div class="share-skel-row"><div class="share-skel-avatar"></div><div class="share-skel-lines"><div class="share-skel-line" style="width:85%;"></div><div class="share-skel-line" style="width:63%;"></div><div class="share-skel-line" style="width:30%;"></div></div></div>
+    </div>
+
+    <div class="share-unavailable" id="shareUnavailable" style="display:none;">
+      <img src="/assets/logo.svg" alt="NEET-AI" class="share-unavailable-logo" onerror="this.outerHTML='<span class=&quot;share-unavailable-logo&quot; style=&quot;display:flex;align-items:center;justify-content:center;border-radius:10px;background:#4f8ef7;color:#fff;font-weight:700;font-size:16px;&quot;>N</span>'" />
+      <h2>This shared chat is not available</h2>
+      <button type="button" class="share-footer-btn" onclick="window.location.href='/login.html'">Try NEET-AI</button>
+    </div>
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="./api-device.js"></script>
-  <script src="./theme.js"></script>
-  <script src="./i18n.js"></script>
-  <script src="./confirm-modal.js"></script>
-  <script src="./shortcuts.js"></script>
+  <script src="/api-device.js"></script>
+  <script src="/theme.js"></script>
+  <script src="/i18n.js"></script>
+  <script src="/confirm-modal.js"></script>
+  <script src="/shortcuts.js"></script>
   <script>
     const SUPABASE_URL = 'https://hvhnfttrfouajlyhvunq.supabase.co'
     const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh2aG5mdHRyZm91YWpseWh2dW5xIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg5NDI1NTIsImV4cCI6MjA5NDUxODU1Mn0.8RaSu5yiTpQCEUGKrFO2y6oiRXSqdBehIz933j9Z7WA'
     const API_BASE = 'https://neet-ai-production.up.railway.app'
     const { createClient } = supabase
     const client = createClient(SUPABASE_URL, SUPABASE_KEY)
+
+    // Read-only shared-chat view (/share/<id>, rewritten to this same file by vercel.json) --
+    // reuses the real app shell/stylesheet/renderer instead of a second copy. Everything that
+    // needs to behave differently in this mode checks this one flag rather than forking any
+    // function; see initShareMode() near the bottom of this script for where it's driven from.
+    const SHARE_PATH_MATCH = window.location.pathname.match(/^\/share\/([^/?#]+)/);
+    const SHARE_MODE = !!SHARE_PATH_MATCH;
+    const SHARE_ID = SHARE_MODE ? decodeURIComponent(SHARE_PATH_MATCH[1]) : null;
 
     // Session feedback strip ("How is NEET-AI doing this session?" above the input): every
     // tunable number in one place. The logic is in the "Session feedback strip" section below.
@@ -2955,6 +3030,9 @@ function toggleSearchChats() {
       if (isTypingTarget(document.activeElement)) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
+        // A shared link's "New chat" shortcut must leave the read-only view the same way the
+        // footer bar's own button does, not quietly reveal the normal composer underneath it.
+        if (SHARE_MODE) { window.location.href = isLoggedIn ? '/chat.html' : '/login.html'; return; }
         document.getElementById('newChatBtn').click();
         return;
       }
@@ -3819,6 +3897,11 @@ let selectedImages = [];
         btn.type = 'button';
         btn.className = 'clarify-option-btn';
         btn.textContent = optText;
+        // Share mode is read-only -- these options would otherwise post a brand-new synthetic
+        // follow-up message (sendSyntheticMessage/sendClarifyDiagramChoice) into a live
+        // streamAIResponse call, exactly the kind of follow-up/continue action a shared snapshot
+        // must never trigger. Left visible (so the real answer still reads the same) but inert.
+        if (SHARE_MODE) { btn.disabled = true; buttons.push(btn); optsWrap.appendChild(btn); return; }
         btn.onclick = () => {
           buttons.forEach(b => b.disabled = true);
           if (info.type === 'format') {
@@ -3877,7 +3960,7 @@ let selectedImages = [];
       const aiRow = document.createElement('div');
       aiRow.className = 'message-row ai';
       aiRow.dataset.msgIndex = aiIndex;
-      aiRow.innerHTML = '<div class="avatar ai"><img src="assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="message-content ai"><div class="message-bubble ai"><div class="bubble-text"></div></div></div>';
+      aiRow.innerHTML = '<div class="avatar ai"><img src="/assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="message-content ai"><div class="message-bubble ai"><div class="bubble-text"></div></div></div>';
       chatWindow.appendChild(aiRow);
       const bubble = aiRow.querySelector('.message-bubble.ai');
       const textArea = aiRow.querySelector('.bubble-text');
@@ -5262,7 +5345,7 @@ let selectedImages = [];
                   // tier, nowhere to send an "Upgrade" click); Pro still gets Upgrade-to-Max.
                   const pro = !guest && userPlan === 'pro';
                   const max = !guest && userPlan === 'max';
-                  const link = guest ? './login.html' : './pricing.html';
+                  const link = guest ? '/login.html' : '/pricing.html';
                   // Weekly limit shares this same 402 path (see server.py's enforce_daily_budget)
                   // -- distinguished from a daily block only by this detail flag, since
                   // WEEKLY_LIMIT_ENFORCED being off means this branch never actually fires yet.
@@ -6006,7 +6089,11 @@ let selectedImages = [];
       if (role === 'ai') {
         avatar = document.createElement('div');
         avatar.className = 'avatar ai';
-        avatar.innerHTML = '<img src="assets/logo.svg" alt="NEET-AI" width="32" height="32" />';
+        // A root-absolute src (correct at both /chat.html and /share/<id> -- see SHARE_MODE)
+        // still depends on the asset actually loading; onerror swaps in a plain text badge
+        // instead of leaving a broken-image icon, which matters most here since a logged-out
+        // stranger on a shared link has no other visual confirmation this is really NEET-AI.
+        avatar.innerHTML = '<img src="/assets/logo.svg" alt="NEET-AI" width="32" height="32" onerror="this.replaceWith(Object.assign(document.createElement(\'span\'),{className:\'avatar-fallback-text\',textContent:\'N\'}))" />';
       }
       const contentWrapper = document.createElement('div');
       contentWrapper.className = 'message-content ' + role;
@@ -6099,7 +6186,12 @@ let selectedImages = [];
         // DOUBT_TYPE) -- reusing that same signal here means a greeting/small-talk reply never
         // gets Diagram/PYQ buttons either, instead of just hiding metadata and leaving buttons
         // that would still trigger a real (wasted) lookup on click.
-        if (userQuestion && metaHtml) {
+        // Share mode (read-only, a frozen snapshot with no live chat row behind it) never gets
+        // the Diagram/PYQ lookup buttons or the Copy/Retry/Read-aloud/thumbs actions row below --
+        // every one of those either re-runs a live search or assumes a real, editable chat
+        // underneath, neither of which a shared snapshot has. Claude's own shared-chat pages show
+        // the same bare message content with no action chrome at all.
+        if (!SHARE_MODE && userQuestion && metaHtml) {
           attachAnswerActions(bubble, {
             searchText: userQuestion,
             chapterText,
@@ -6111,7 +6203,7 @@ let selectedImages = [];
         }
 
         contentWrapper.appendChild(bubble);
-        contentWrapper.appendChild(buildActionsDiv('ai', timeStr, msgObj));
+        if (!SHARE_MODE) contentWrapper.appendChild(buildActionsDiv('ai', timeStr, msgObj));
       } else {
         // sendMessage renders a fresh image send through this exact same branch (seeding
         // msgObj.images with local data URLs before calling this function, then swapping in the
@@ -6167,7 +6259,7 @@ let selectedImages = [];
           bubble.innerHTML = parseUserMathText(text);
           contentWrapper.appendChild(bubble);
         }
-        contentWrapper.appendChild(buildActionsDiv('user', timeStr));
+        if (!SHARE_MODE) contentWrapper.appendChild(buildActionsDiv('user', timeStr));
       }
     
       if (avatar) row.appendChild(avatar);
@@ -7426,7 +7518,7 @@ function plainTextFromMarkdown(text) {
       }
       const loadingRow = document.createElement('div');
       loadingRow.className = 'typing-row';
-      loadingRow.innerHTML = '<div class="avatar ai"><img src="assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="thinking-indicator"><span class="thinking-orb"></span><span class="thinking-text">Finding diagram…</span></div>';
+      loadingRow.innerHTML = '<div class="avatar ai"><img src="/assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="thinking-indicator"><span class="thinking-orb"></span><span class="thinking-text">Finding diagram…</span></div>';
       chatWindow.appendChild(loadingRow);
       scrollBottom();
 
@@ -7505,7 +7597,7 @@ function plainTextFromMarkdown(text) {
       }
       const loadingRow = document.createElement('div');
       loadingRow.className = 'typing-row';
-      loadingRow.innerHTML = '<div class="avatar ai"><img src="assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="thinking-indicator"><span class="thinking-orb"></span><span class="thinking-text">Summarizing…</span></div>';
+      loadingRow.innerHTML = '<div class="avatar ai"><img src="/assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="thinking-indicator"><span class="thinking-orb"></span><span class="thinking-text">Summarizing…</span></div>';
       chatWindow.appendChild(loadingRow);
       scrollBottom();
       try {
@@ -7759,8 +7851,8 @@ function plainTextFromMarkdown(text) {
         const rowEl = document.getElementById(`plannerMultiRow-${cardId}-${i}`);
         const statusEl = document.getElementById(`plannerMultiStatus-${cardId}-${i}`);
         const result = await _postPlannerAutoAdd(task.title, task.due);
-        if (result.redirectLogin) { window.location.href = './login.html'; return; }
-        if (result.planRequired) { window.location.href = './pricing.html'; return; }
+        if (result.redirectLogin) { window.location.href = '/login.html'; return; }
+        if (result.planRequired) { window.location.href = '/pricing.html'; return; }
         if (result.ok) {
           task.status = 'added';
           if (rowEl) rowEl.classList.add('planner-multi-row-done');
@@ -7812,12 +7904,12 @@ function plainTextFromMarkdown(text) {
     async function runSingleTaskAutoAdd(title, due) {
       const loadingRow = document.createElement('div');
       loadingRow.className = 'typing-row';
-      loadingRow.innerHTML = '<div class="avatar ai"><img src="assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="thinking-indicator"><span class="thinking-orb"></span></div>';
+      loadingRow.innerHTML = '<div class="avatar ai"><img src="/assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="thinking-indicator"><span class="thinking-orb"></span></div>';
       chatWindow.appendChild(loadingRow);
       scrollBottom();
       const result = await _postPlannerAutoAdd(title, due);
       loadingRow.remove();
-      if (result.redirectLogin) { window.location.href = './login.html'; return; }
+      if (result.redirectLogin) { window.location.href = '/login.html'; return; }
       if (result.planRequired) {
         const bubble = addMessageRow('ai', '');
         renderPlannerUpgradeCard(bubble, bubble.firstChild);
@@ -8137,6 +8229,7 @@ function plainTextFromMarkdown(text) {
     }
 
     document.getElementById('chatTitleBtn').addEventListener('click', function(e) {
+      if (SHARE_MODE) return; // read-only snapshot -- no rename/pin/delete/share menu here
       e.stopPropagation();
       document.querySelectorAll('.item-menu').forEach(m => m.style.display = 'none');
       let menu = document.getElementById('chatTitleMenu');
@@ -8636,7 +8729,7 @@ function plainTextFromMarkdown(text) {
       const welcome = document.createElement('div');
       welcome.className = 'welcome';
       welcome.id = 'welcome';
-      welcome.innerHTML = `<div class="welcome-greeting-row"><img src="assets/logo.svg" alt="NEET-AI" class="welcome-logo" /><h2 id="welcomeGreeting">${t('chat','welcomeHeading')}</h2></div><div id="welcome-attachment-preview-inner" style="display:none;width:100%;max-width:580px;"></div><div class="welcome-search"><button id="welcomePlusBtn" onclick="togglePlusMenu(this)" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Add attachment"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button><textarea id="welcomeInput" rows="1" placeholder="${t('chat','askPlaceholder')}"></textarea><button id="welcomeVoiceBtn" class="voice-btn" onclick="toggleVoice()" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Voice input"><svg class="voice-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button class="welcome-send" id="welcomeSend"><svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.59 5.58L20 12l-8-8-8 8z"/></svg></button></div><div class="input-hint">${t('chat','disclaimerMistakes')}</div><div class="input-hint input-hint-source">${t('chat','disclaimerSource')}</div>`;
+      welcome.innerHTML = `<div class="welcome-greeting-row"><img src="/assets/logo.svg" alt="NEET-AI" class="welcome-logo" /><h2 id="welcomeGreeting">${t('chat','welcomeHeading')}</h2></div><div id="welcome-attachment-preview-inner" style="display:none;width:100%;max-width:580px;"></div><div class="welcome-search"><button id="welcomePlusBtn" onclick="togglePlusMenu(this)" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Add attachment"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button><textarea id="welcomeInput" rows="1" placeholder="${t('chat','askPlaceholder')}"></textarea><button id="welcomeVoiceBtn" class="voice-btn" onclick="toggleVoice()" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Voice input"><svg class="voice-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button class="welcome-send" id="welcomeSend"><svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.59 5.58L20 12l-8-8-8 8z"/></svg></button></div><div class="input-hint">${t('chat','disclaimerMistakes')}</div><div class="input-hint input-hint-source">${t('chat','disclaimerSource')}</div>`;
       chatWindow.appendChild(welcome);
       renderWelcomeGreeting();
       document.getElementById('welcomeInput').addEventListener('keydown', function(e) {
@@ -8660,8 +8753,10 @@ function plainTextFromMarkdown(text) {
     // Initial page load always lands on the welcome screen (never auto-loads a past
     // conversation, logged in or not -- see the session-check block below), so the static
     // #welcomeInput already in the markup is what's on screen at this point; no need to wait
-    // for anything async first.
-    focusMessageInput({ skipOnMobile: true });
+    // for anything async first. Share mode shows neither the welcome screen nor any input, so
+    // this has nothing to focus there -- initShareMode() removes #welcome itself once it knows
+    // whether the viewer is logged in.
+    if (!SHARE_MODE) focusMessageInput({ skipOnMobile: true });
 
     document.getElementById('newChatBtn').addEventListener('click', function() {
       currentConversation = [];
@@ -8756,7 +8851,7 @@ function plainTextFromMarkdown(text) {
         } else {
           limitBtn.style.display = '';
           limitBtn.textContent = t('chat', tier === 'guest' ? 'login' : (tier === 'pro' ? 'upgradeToMax' : 'upgradeToPro'));
-          limitBtn.onclick = function() { window.location.href = tier === 'guest' ? './login.html' : './pricing.html'; };
+          limitBtn.onclick = function() { window.location.href = tier === 'guest' ? '/login.html' : '/pricing.html'; };
         }
         limitEl.style.display = 'flex';
         warningEl.style.display = 'none';
@@ -8976,7 +9071,7 @@ function plainTextFromMarkdown(text) {
       // Slash commands -- recognized here regardless of whether they arrived via the dropdown
       // menu (selectSlashCommand) or the student just typed the whole thing and hit Enter.
       if (/^\/mocktest\s*$/i.test(text)) {
-        window.location.href = './mocktest.html';
+        window.location.href = '/mocktest.html';
         return;
       }
       if (/^\/explain simply\s*$/i.test(text)) {
@@ -8986,7 +9081,7 @@ function plainTextFromMarkdown(text) {
         return;
       }
       if (/^\/pyq\s*$/i.test(text)) {
-        window.location.href = './pyqbank.html';
+        window.location.href = '/pyqbank.html';
         return;
       }
       const pyqTopicMatch = text.match(/^\/pyq\s+(.+)$/i);
@@ -9268,7 +9363,7 @@ function plainTextFromMarkdown(text) {
       } else {
         typingRow = document.createElement('div');
         typingRow.className = 'typing-row';
-        typingRow.innerHTML = '<div class="avatar ai"><img src="assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="thinking-indicator"><span class="thinking-orb"></span><span class="thinking-text"></span></div>';
+        typingRow.innerHTML = '<div class="avatar ai"><img src="/assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="thinking-indicator"><span class="thinking-orb"></span><span class="thinking-text"></span></div>';
         chatWindow.appendChild(typingRow);
         const thinkingTextEl = typingRow.querySelector('.thinking-text');
         if (looksConversational(questionText)) {
@@ -9461,7 +9556,7 @@ function plainTextFromMarkdown(text) {
           aiRow = document.createElement('div');
           aiRow.className = 'message-row ai';
           aiRow.dataset.msgIndex = aiIndex;
-          aiRow.innerHTML = '<div class="avatar ai"><img src="assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="message-content ai"><div class="message-bubble ai"><div class="bubble-text"></div></div></div>';
+          aiRow.innerHTML = '<div class="avatar ai"><img src="/assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="message-content ai"><div class="message-bubble ai"><div class="bubble-text"></div></div></div>';
           chatWindow.appendChild(aiRow);
           bubble = aiRow.querySelector('.message-bubble.ai');
           textArea = aiRow.querySelector('.bubble-text');
@@ -10518,7 +10613,7 @@ function plainTextFromMarkdown(text) {
       document.body.appendChild(modal);
       applyTranslations();
       const loginBtn = document.getElementById('deviceKickedLoginBtn');
-      loginBtn.onclick = () => { window.location.href = './login.html'; };
+      loginBtn.onclick = () => { window.location.href = '/login.html'; };
       // Focus trap: this dialog has exactly one focusable control, so trapping just means Tab/
       // Shift+Tab can never move focus off of it (no Esc handler at all -- see note above).
       loginBtn.focus();
@@ -10785,8 +10880,8 @@ function plainTextFromMarkdown(text) {
 
     async function openTodoModal() {
       const { data: { session } } = await client.auth.getSession();
-      if (!session) { window.location.href = './login.html'; return; }
-      if (!isPro()) { window.location.href = './pricing.html'; return; }
+      if (!session) { window.location.href = '/login.html'; return; }
+      if (!isPro()) { window.location.href = '/pricing.html'; return; }
       showTodoModal();
       if (todoState.loaded) {
         // Stale-while-revalidate: paint instantly from whatever the background prefetch (or a
@@ -11216,7 +11311,7 @@ function plainTextFromMarkdown(text) {
         const { data: { session } } = await client.auth.getSession();
         const res = await fetch(`${API_BASE}/todos`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
         const data = await res.json().catch(() => ({}));
-        if (_isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = './pricing.html'; return; }
+        if (_isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = '/pricing.html'; return; }
         if (!res.ok) throw new Error('load failed');
         todoState.tasks = data.tasks || [];
         todoState.loaded = true;
@@ -11237,7 +11332,7 @@ function plainTextFromMarkdown(text) {
         const { data: { session } } = await client.auth.getSession();
         const res = await fetch(`${API_BASE}/todos`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
         const data = await res.json().catch(() => ({}));
-        if (_isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = './pricing.html'; return; }
+        if (_isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = '/pricing.html'; return; }
         if (!res.ok) return;
         todoState.tasks = data.tasks || [];
         todoState.loaded = true;
@@ -11278,7 +11373,7 @@ function plainTextFromMarkdown(text) {
           body: JSON.stringify(body)
         });
         const data = await res.json().catch(() => ({}));
-        if (_isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = './pricing.html'; return; }
+        if (_isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = '/pricing.html'; return; }
         if (!res.ok || !data.task) {
           todoState.tasks = todoState.tasks.filter(x => x.id !== tempId);
           showTodoInlineError(typeof data.detail === 'string' ? data.detail : t('chat', 'todoError'));
@@ -11311,7 +11406,7 @@ function plainTextFromMarkdown(text) {
           body: JSON.stringify({ done })
         });
         const data = await res.json().catch(() => ({}));
-        if (_isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = './pricing.html'; return; }
+        if (_isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = '/pricing.html'; return; }
         if (!res.ok || !data.task) throw new Error('update failed');
         const idx2 = todoState.tasks.findIndex(x => x.id === id);
         if (idx2 !== -1) todoState.tasks[idx2] = data.task;
@@ -11627,7 +11722,7 @@ function plainTextFromMarkdown(text) {
           body: JSON.stringify(patch)
         });
         const data = await res.json().catch(() => ({}));
-        if (_isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = './pricing.html'; return false; }
+        if (_isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = '/pricing.html'; return false; }
         if (!res.ok || !data.task) return false;
         const idx = todoState.tasks.findIndex(x => x.id === id);
         if (idx !== -1) todoState.tasks[idx] = data.task;
@@ -11648,7 +11743,7 @@ function plainTextFromMarkdown(text) {
           headers: { 'Authorization': `Bearer ${session.access_token}` }
         });
         const data = res.status === 403 ? await res.json().catch(() => ({})) : null;
-        if (data && _isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = './pricing.html'; return; }
+        if (data && _isTodoPlanRequired(res.status, data)) { closeTodoModal(); window.location.href = '/pricing.html'; return; }
         if (!res.ok) throw new Error('delete failed');
       } catch (e) {
         todoState.tasks = prevTasks;
@@ -11809,7 +11904,7 @@ function plainTextFromMarkdown(text) {
     }
 
     function renderPlannerUpgradeCard(bubble, textArea) {
-      textArea.insertAdjacentHTML('beforeend', `<div class="planner-upgrade-row"><button type="button" class="planner-upgrade-btn" onclick="window.location.href='./pricing.html'">${escapeHtml(t('chat', 'plannerUpgradeBtn'))}</button></div>`);
+      textArea.insertAdjacentHTML('beforeend', `<div class="planner-upgrade-row"><button type="button" class="planner-upgrade-btn" onclick="window.location.href='/pricing.html'">${escapeHtml(t('chat', 'plannerUpgradeBtn'))}</button></div>`);
     }
 
     function _initPlannerCard(cardId, msgIndex, initialTitle, initialDue) {
@@ -12003,7 +12098,7 @@ function plainTextFromMarkdown(text) {
       errEl.style.display = 'none';
       try {
         const { data: { session } } = await client.auth.getSession();
-        if (!session) { window.location.href = './login.html'; return; }
+        if (!session) { window.location.href = '/login.html'; return; }
         const due_date = (state.dateChip && state.dateValue) ? state.dateValue : null;
         const res = await fetch(`${API_BASE}/todos`, {
           method: 'POST',
@@ -12011,7 +12106,7 @@ function plainTextFromMarkdown(text) {
           body: JSON.stringify({ title, due_date })
         });
         const data = await res.json().catch(() => ({}));
-        if (_isTodoPlanRequired(res.status, data)) { window.location.href = './pricing.html'; return; }
+        if (_isTodoPlanRequired(res.status, data)) { window.location.href = '/pricing.html'; return; }
         if (!res.ok) {
           errEl.textContent = typeof data.detail === 'string' ? data.detail : t('chat', 'plannerCardError');
           errEl.style.display = '';
@@ -12383,8 +12478,170 @@ function plainTextFromMarkdown(text) {
       }
     }
 
+    // ---------------- Share mode (/share/<id>, read-only) ----------------
+    // Reuses this exact file/stylesheet/renderer (addMessageRow, parseWithMath, KaTeX, etc. --
+    // see the SHARE_MODE guards threaded through them above) instead of a second page, so a
+    // shared chat always looks pixel-identical to the real one. Driven entirely from here: the
+    // normal bootstrap below (client.auth.getSession().then(...)) hands off to initShareMode()
+    // immediately once it knows whether the viewer is logged in, then returns -- none of that
+    // function's other usual side effects (device-session tracking, chat sync, streak bump,
+    // referral registration, usage-banner refresh, Planner prefetch) have anything to do with
+    // just opening a link someone sent, so share mode never runs them.
+    function formatShareUpdatedAt(iso) {
+      if (!iso) return '';
+      try {
+        return new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+      } catch (e) {
+        return '';
+      }
+    }
+
+    // noindex/OG/Twitter tags are injected at runtime rather than sitting statically in <head>
+    // because this one HTML file is also served, unchanged, at the real /chat.html -- a static
+    // noindex tag there would get the real app deindexed too. Only ever called in share mode.
+    function injectShareHeadTags() {
+      const metas = [
+        { name: 'robots', content: 'noindex,nofollow' },
+        { property: 'og:title', content: 'Shared chat - NEET-AI' },
+        { property: 'og:description', content: 'View a shared conversation from NEET-AI.' },
+        { property: 'og:image', content: window.location.origin + '/assets/apple-touch-icon.png' },
+        { property: 'og:type', content: 'website' },
+        { name: 'twitter:card', content: 'summary' },
+        { name: 'twitter:title', content: 'Shared chat - NEET-AI' },
+        { name: 'twitter:description', content: 'View a shared conversation from NEET-AI.' },
+        { name: 'twitter:image', content: window.location.origin + '/assets/apple-touch-icon.png' },
+      ];
+      metas.forEach(m => {
+        const tag = document.createElement('meta');
+        if (m.name) tag.setAttribute('name', m.name); else tag.setAttribute('property', m.property);
+        tag.setAttribute('content', m.content);
+        document.head.appendChild(tag);
+      });
+    }
+
+    function showShareLoadingSkeleton() {
+      document.getElementById('inputArea').style.display = 'none';
+      document.getElementById('shareFooterBar').style.display = 'none';
+      document.getElementById('shareUnavailable').style.display = 'none';
+      document.getElementById('shareLoadingSkeleton').style.display = 'flex';
+    }
+
+    function showShareUnavailable() {
+      document.getElementById('shareLoadingSkeleton').style.display = 'none';
+      document.getElementById('shareFooterBar').style.display = 'none';
+      document.getElementById('inputArea').style.display = 'none';
+      document.getElementById('shareUnavailable').style.display = 'flex';
+    }
+
+    function updateShareHeaderTitle(title, updatedAtIso) {
+      updateHeaderTitle(title);
+      const sub = document.getElementById('shareHeaderSubtitle');
+      const stamp = formatShareUpdatedAt(updatedAtIso);
+      sub.textContent = stamp ? `Shared chat - last updated ${stamp}` : 'Shared chat';
+      sub.style.display = 'block';
+    }
+
+    // One bar, one message, one button -- which of the three depends only on who's looking:
+    // the owner, some other logged-in viewer, or a logged-out stranger. Exact copy per the spec.
+    function renderShareFooterBar(data, session) {
+      const bar = document.getElementById('shareFooterBar');
+      const textEl = document.getElementById('shareFooterText');
+      const btn = document.getElementById('shareFooterBtn');
+      if (data.is_owner && data.chat_id) {
+        textEl.textContent = 'This is the read-only copy that you shared of your chat.';
+        btn.textContent = 'Open original chat';
+        btn.onclick = () => { window.location.href = '/chat.html?open=' + encodeURIComponent(data.chat_id); };
+      } else if (session) {
+        textEl.textContent = 'This is a shared chat.';
+        btn.textContent = 'Go to your chats';
+        btn.onclick = () => { window.location.href = '/chat.html'; };
+      } else {
+        textEl.textContent = 'This is a shared chat. Start your own with NEET-AI';
+        btn.textContent = 'Start free';
+        btn.onclick = () => { window.location.href = '/login.html'; };
+      }
+      bar.style.display = 'flex';
+    }
+
+    function renderSharedChat(data, session) {
+      document.getElementById('shareLoadingSkeleton').style.display = 'none';
+      chatWindow.innerHTML = '';
+      const messages = Array.isArray(data.messages) ? data.messages : [];
+      currentConversation = messages;
+      oldestRenderedIndex = 0;
+      renderMessageRange(messages, 0, messages.length, null);
+      scrollBottom();
+
+      const title = displayableTitle(data.title);
+      document.title = title + ' - NEET-AI';
+      updateShareHeaderTitle(title, data.updated_at);
+      renderShareFooterBar(data, session);
+    }
+
+    async function initShareMode(session) {
+      document.body.classList.add('share-mode');
+      if (session) {
+        const user = session.user;
+        const name = user.user_metadata.full_name || user.email || user.phone || 'Student';
+        document.querySelector('.profile-name').textContent = name;
+        document.querySelector('.profile-avatar').textContent = name[0].toUpperCase();
+        document.querySelector('.profile-plan').textContent = 'Free';
+        const emailEl = document.getElementById('profileMenuEmail');
+        if (emailEl && user.email) { emailEl.textContent = user.email; emailEl.style.display = 'block'; }
+        document.getElementById('loginNudge').style.display = 'none';
+        document.getElementById('guestMenu').style.display = 'none';
+        document.getElementById('guestAvatarBtn').style.display = 'none';
+        document.getElementById('profileSection').style.display = 'flex';
+        // Same sidebar a normal login shows (their own chats) -- just without this mode's own
+        // chat ever being clicked into it, so nothing here is ever marked .active.
+        try {
+          const { data: chats } = await client.from('chats').select('*').eq('user_id', user.id).order('sort_order', { ascending: true });
+          (chats || []).forEach(chat => {
+            const item = createHistoryItem(chat.id, chat.title, () => loadConversationFromSupabase(chat), chat.is_pinned);
+            document.getElementById(chat.is_pinned ? 'pinnedList' : 'historyList').appendChild(item);
+            conversations.push({ id: chat.id, title: chat.title, messages: chat.messages, supabaseId: chat.id, sortOrder: chat.sort_order, isPinned: !!chat.is_pinned, updatedAt: chat.updated_at });
+          });
+          refreshPinnedSectionVisibility();
+          makeHistoryListSortable(document.getElementById('pinnedList'), document.getElementById('historyList'));
+        } catch (e) { /* sidebar is a nice-to-have here -- a failed fetch just leaves it empty */ }
+      } else {
+        document.getElementById('loginNudge').style.display = 'none';
+        document.getElementById('guestMenu').style.display = 'none';
+        document.getElementById('guestAvatarBtn').style.display = 'none';
+        document.getElementById('profileSection').style.display = 'none';
+        document.body.classList.add('share-mode-guest');
+        // Simpler logged-out header: just the wordmark + one blue CTA -- no Planner/countdown/
+        // Upgrade, none of which mean anything to a stranger who followed a link and has no
+        // account yet.
+        document.getElementById('todoBtn').style.display = 'none';
+        document.getElementById('countdownWrapper').style.display = 'none';
+        const upgradeBtn = document.getElementById('headerUpgradeBtn');
+        upgradeBtn.textContent = 'Try NEET-AI';
+        upgradeBtn.removeAttribute('data-i18n');
+        upgradeBtn.style.display = '';
+        upgradeBtn.onclick = () => { window.location.href = '/login.html'; };
+      }
+
+      injectShareHeadTags();
+      const welcomeEl = document.getElementById('welcome');
+      if (welcomeEl) welcomeEl.remove();
+      showShareLoadingSkeleton();
+
+      try {
+        const headers = {};
+        if (session) headers['Authorization'] = 'Bearer ' + session.access_token;
+        const res = await fetch(`${API_BASE}/public/shares/${encodeURIComponent(SHARE_ID)}`, { headers });
+        if (!res.ok) { showShareUnavailable(); return; }
+        const data = await res.json();
+        renderSharedChat(data, session);
+      } catch (e) {
+        showShareUnavailable();
+      }
+    }
+
     client.auth.getSession().then(async ({ data: { session } }) => {
       isLoggedIn = !!session;
+      if (SHARE_MODE) { await initShareMode(session); return; }
       if (session) {
         const user = session.user;
         initDeviceSessionTracking(user.id);
@@ -12464,7 +12721,7 @@ function plainTextFromMarkdown(text) {
         if (headerUpgradeBtn) {
           headerUpgradeBtn.textContent = t('chat', 'login');
           headerUpgradeBtn.setAttribute('data-i18n', 'chat.login');
-          headerUpgradeBtn.onclick = () => { window.location.href = './login.html'; };
+          headerUpgradeBtn.onclick = () => { window.location.href = '/login.html'; };
         }
         refreshPinnedSectionVisibility();
       }
@@ -12910,7 +13167,7 @@ function openSettings() {
             <div style="font-size:22px;font-weight:700;color:#fff;margin-bottom:8px;" data-i18n="chat.free">Free</div>
             <div style="font-size:13px;color:#666;margin-bottom:20px;" data-i18n="chat.freePlanDesc">Limited daily doubts · Basic access</div>
             `}
-            <button onclick="window.open('./pricing.html','_blank')" style="background:${pro ? 'transparent' : '#4f8ef7'};border:${pro ? '1px solid #2a2a2a' : 'none'};color:${pro ? '#ececec' : 'white'};padding:10px 24px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;font-family:Inter,sans-serif;" data-i18n="${isMax ? 'chat.viewPlans' : pro ? 'chat.upgradeToMaxShort' : 'chat.upgradeToProShort'}">${isMax ? 'View Plans' : pro ? 'Upgrade to Max' : 'Upgrade to Pro'}</button>
+            <button onclick="window.open('/pricing.html','_blank')" style="background:${pro ? 'transparent' : '#4f8ef7'};border:${pro ? '1px solid #2a2a2a' : 'none'};color:${pro ? '#ececec' : 'white'};padding:10px 24px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;font-family:Inter,sans-serif;" data-i18n="${isMax ? 'chat.viewPlans' : pro ? 'chat.upgradeToMaxShort' : 'chat.upgradeToProShort'}">${isMax ? 'View Plans' : pro ? 'Upgrade to Max' : 'Upgrade to Pro'}</button>
           </div>
           ${isMax ? '' : '<div style="font-size:12px;color:#333;text-align:center;" data-i18n="chat.razorpayNote">Payments powered by Razorpay · Launching soon</div>'}
         `;
@@ -13186,9 +13443,9 @@ function openSettings() {
         );
       },
       learnMore: () =>
-        `<div class="item-menu-option" onclick="window.open('./index.html','_blank')">${t('chat', 'learnMoreNeetAi')}</div>` +
-        `<div class="item-menu-option" onclick="window.open('./privacy.html','_blank')">${t('chat', 'learnMorePrivacy')}</div>` +
-        `<div class="item-menu-option" onclick="window.open('./terms.html','_blank')">${t('chat', 'learnMoreTerms')}</div>`,
+        `<div class="item-menu-option" onclick="window.open('/index.html','_blank')">${t('chat', 'learnMoreNeetAi')}</div>` +
+        `<div class="item-menu-option" onclick="window.open('/privacy.html','_blank')">${t('chat', 'learnMorePrivacy')}</div>` +
+        `<div class="item-menu-option" onclick="window.open('/terms.html','_blank')">${t('chat', 'learnMoreTerms')}</div>`,
     };
 
     function openProfileSubmenu(key, anchorEl) {
@@ -13443,7 +13700,7 @@ function openSettings() {
       // The auth user no longer exists, so only clear the local session (a server-side sign-out
       // would just fail).
       try { await client.auth.signOut({ scope: 'local' }); } catch (e) { /* session already invalid */ }
-      window.location.href = './login.html';
+      window.location.href = '/login.html';
     }
 
     // Apply all saved settings on load
@@ -13474,7 +13731,7 @@ function openSettings() {
     document.getElementById('logoutBtn').addEventListener('click', async () => {
       stopChatSync();
       await client.auth.signOut();
-      window.location.href = './login.html';
+      window.location.href = '/login.html';
     });
 
    

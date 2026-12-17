@@ -1,6 +1,6 @@
 {
   "rewrites": [
-    { "source": "/share/:id", "destination": "/share.html" }
+    { "source": "/share/:id", "destination": "/chat.html" }
   ],
   "headers": [
     {

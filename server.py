@@ -9226,14 +9226,22 @@ async def delete_share(share_id: str, _: None = Depends(rate_limit(30, 3600, by=
 # No rate_limit(by="account")/by="device" here -- a public shared link is read by people who were
 # never on this site before and have no device id/session of their own, so by="ip" (the admin-
 # route convention) is the only one that fits a logged-out, cross-device audience.
+#
+# The bearer token is OPTIONAL here (unlike every other /shares route): this page must render
+# with no login at all, never redirecting to one. _get_verified_user_id already returns "" for a
+# missing/invalid/expired token instead of raising, so Depends()-ing it directly is enough to
+# accept a token when one happens to be present without requiring one. It's used for exactly one
+# thing -- telling the owner's own browser apart from everyone else's, so the read-only chat.html
+# share view can show "Open original chat" only to them -- never anything else about the owner.
 @app.get("/public/shares/{share_id}")
-async def get_public_share(share_id: str, _: None = Depends(rate_limit(60, 60, by="ip"))):
+async def get_public_share(share_id: str, _: None = Depends(rate_limit(60, 60, by="ip")),
+                            verified_user_id: str = Depends(_get_verified_user_id)):
     no_store = {"Cache-Control": "no-store"}
     try:
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
             params={"id": f"eq.{share_id}", "revoked_at": "is.null",
-                    "select": "snapshot,created_at,updated_at", "limit": 1}
+                    "select": "snapshot,created_at,updated_at,user_id,chat_id", "limit": 1}
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"public share lookup: {resp.status_code} {resp.text[:200]}")
@@ -9251,12 +9259,19 @@ async def get_public_share(share_id: str, _: None = Depends(rate_limit(60, 60, b
             )
         except Exception:
             pass  # a lost view count is never worth failing the page load over
-        body = json.dumps({
+        result = {
             "title": snapshot.get("title") or "Untitled chat",
             "messages": snapshot.get("messages") or [],
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
-        })
+        }
+        # is_owner/chat_id are added ONLY for the verified owner's own request -- every other
+        # viewer (logged out, or logged in as someone else) gets exactly the same four fields as
+        # before, with no trace of who owns this link or which real chat it came from.
+        if verified_user_id and verified_user_id == row.get("user_id"):
+            result["is_owner"] = True
+            result["chat_id"] = row.get("chat_id")
+        body = json.dumps(result)
         return Response(content=body, media_type="application/json", headers=no_store)
     except HTTPException:
         raise
