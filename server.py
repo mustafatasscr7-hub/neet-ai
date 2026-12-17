@@ -9021,6 +9021,249 @@ async def chats_sync(chat_id: Optional[str] = Query(None), if_none_match: Option
     body = json.dumps({"latest_updated_at": latest_updated_at, "chat_count": chat_count, "chat": chat})
     return Response(content=body, media_type="application/json", headers={"ETag": etag})
 
+# ---------------- Public chat sharing (snapshot links) ----------------
+# Modelled on Claude's own "Share" -- a share is a frozen SNAPSHOT of a chat's messages at the
+# moment it's created/updated, never a live view of the chats table. Public viewers (GET
+# /public/shares/{id}) never touch the chats table, auth, or any other student's data -- only
+# the one chat_shares row, read with the service-role key (chat_shares has RLS enabled with zero
+# policies, same default-deny pattern as active_sessions).
+#
+# Every route here treats a missing/not-yet-migrated chat_shares table (create_chat_shares_
+# table.sql not run) the same way _call_admin_rpc treats a missing RPC: caught, logged, answered
+# with a plain 503/empty result instead of a 500 -- see _share_db_error.
+SHARE_MAX_MESSAGES = 300
+SHARE_MAX_SNAPSHOT_BYTES = 500 * 1024
+SHARE_MAX_ACTIVE_PER_USER = 50
+SHARE_UNAVAILABLE_DETAIL = "Sharing is temporarily unavailable. Please try again later."
+
+class ShareCreateRequest(BaseModel):
+    chat_id: str
+
+def _share_db_error(action: str, user_id: str, exc) -> HTTPException:
+    print(f"CHAT SHARE {action} ERROR (user_id={user_id}): {type(exc).__name__}: {exc}", flush=True)
+    return HTTPException(status_code=503, detail=SHARE_UNAVAILABLE_DETAIL)
+
+def _share_url(share_id: str) -> str:
+    # Deliberately a path, not an absolute URL -- this API is reachable from the production
+    # frontend, every Vercel preview-branch deployment, AND plain localhost (see the CORS
+    # section's _LOCALHOST_OR_PREVIEW_ORIGIN_REGEX above), so there is no one "real" origin for
+    # this process to hardcode here. The browser that calls this endpoint already knows which of
+    # those it's running on -- it prepends its own window.location.origin before showing or
+    # copying the link.
+    return f"/share/{share_id}"
+
+def _build_share_snapshot(title, messages) -> dict:
+    """Strips a chat's messages down to exactly {role, text, time} per message -- no images, pdf,
+    pdfName, diagram, versions, plannerCard/plannerUpgrade, ncertQuotes, runningSummary or any
+    other field a live message object carries. `text` is copied verbatim (never re-formatted or
+    name-stripped) -- only which fields travel is filtered here, not their content."""
+    out = []
+    for m in (messages or []):
+        if not isinstance(m, dict):
+            continue
+        out.append({"role": m.get("role"), "text": m.get("text") or "", "time": m.get("time")})
+    return {"title": title or "Untitled chat", "messages": out}
+
+def _share_list_fields(row: dict) -> dict:
+    return {
+        "id": row.get("id"), "chat_id": row.get("chat_id"), "title": row.get("title"),
+        "created_at": row.get("created_at"), "updated_at": row.get("updated_at"),
+        "view_count": row.get("view_count") or 0,
+    }
+
+@app.post("/shares")
+async def create_share(req: ShareCreateRequest, _: None = Depends(rate_limit(10, 3600, by="account")),
+                        verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    if not _is_uuid(req.chat_id):
+        raise HTTPException(status_code=400, detail="Invalid chat_id")
+    try:
+        # Existing active share for this chat -> return it rather than making a second one (a
+        # student re-opening the Share dialog on an already-shared chat gets the SAME link back,
+        # not a fresh id that would orphan the one they may have already sent someone).
+        existing_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
+            params={"chat_id": f"eq.{req.chat_id}", "user_id": f"eq.{verified_user_id}", "revoked_at": "is.null",
+                    "select": "id,created_at,updated_at", "limit": 1}
+        )
+        if existing_resp.status_code >= 400:
+            raise RuntimeError(f"existing-share lookup: {existing_resp.status_code} {existing_resp.text[:200]}")
+        existing_rows = existing_resp.json()
+        if existing_rows:
+            row = existing_rows[0]
+            return {"id": row["id"], "url": _share_url(row["id"]), "created_at": row["created_at"], "updated_at": row["updated_at"]}
+
+        # Ownership check + snapshot source, in one query: a chat_id the caller doesn't own
+        # simply isn't found (never a distinguishable 403 that would confirm the id exists).
+        chat_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chats", headers=ADMIN_HEADERS,
+            params={"id": f"eq.{req.chat_id}", "user_id": f"eq.{verified_user_id}", "select": "title,messages", "limit": 1}
+        )
+        if chat_resp.status_code >= 400:
+            raise RuntimeError(f"chats lookup: {chat_resp.status_code} {chat_resp.text[:200]}")
+        chat_rows = chat_resp.json()
+        if not chat_rows:
+            raise HTTPException(status_code=404, detail="Chat not found")
+
+        count_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers={**ADMIN_HEADERS, "Prefer": "count=exact"},
+            params={"user_id": f"eq.{verified_user_id}", "revoked_at": "is.null", "select": "id", "limit": 1}
+        )
+        if count_resp.status_code >= 400:
+            raise RuntimeError(f"active-share count: {count_resp.status_code} {count_resp.text[:200]}")
+        if _account_rows_affected(count_resp) >= SHARE_MAX_ACTIVE_PER_USER:
+            raise HTTPException(status_code=400, detail=f"You've reached the limit of {SHARE_MAX_ACTIVE_PER_USER} shared links. Unshare one before creating another.")
+
+        snapshot = _build_share_snapshot(chat_rows[0].get("title"), chat_rows[0].get("messages"))
+        if len(snapshot["messages"]) > SHARE_MAX_MESSAGES:
+            raise HTTPException(status_code=400, detail=f"This chat has more than {SHARE_MAX_MESSAGES} messages and can't be shared.")
+        if len(json.dumps(snapshot).encode("utf-8")) > SHARE_MAX_SNAPSHOT_BYTES:
+            raise HTTPException(status_code=400, detail="This chat is too large to share.")
+
+        share_id = secrets.token_urlsafe(16)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        insert_resp = await async_client.post(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
+            json={"id": share_id, "user_id": verified_user_id, "chat_id": req.chat_id, "title": snapshot["title"],
+                  "snapshot": snapshot, "created_at": now_iso, "updated_at": now_iso, "view_count": 0}
+        )
+        if insert_resp.status_code >= 400:
+            raise RuntimeError(f"chat_shares insert: {insert_resp.status_code} {insert_resp.text[:200]}")
+        return {"id": share_id, "url": _share_url(share_id), "created_at": now_iso, "updated_at": now_iso}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _share_db_error("CREATE", verified_user_id, e)
+
+@app.post("/shares/{share_id}/update")
+async def update_share(share_id: str, _: None = Depends(rate_limit(30, 3600, by="account")),
+                        verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        share_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
+            params={"id": f"eq.{share_id}", "user_id": f"eq.{verified_user_id}", "revoked_at": "is.null",
+                    "select": "id,chat_id", "limit": 1}
+        )
+        if share_resp.status_code >= 400:
+            raise RuntimeError(f"chat_shares lookup: {share_resp.status_code} {share_resp.text[:200]}")
+        share_rows = share_resp.json()
+        if not share_rows:
+            raise HTTPException(status_code=404, detail="Shared link not found")
+        chat_id = share_rows[0]["chat_id"]
+
+        chat_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chats", headers=ADMIN_HEADERS,
+            params={"id": f"eq.{chat_id}", "user_id": f"eq.{verified_user_id}", "select": "title,messages", "limit": 1}
+        )
+        if chat_resp.status_code >= 400:
+            raise RuntimeError(f"chats lookup: {chat_resp.status_code} {chat_resp.text[:200]}")
+        chat_rows = chat_resp.json()
+        if not chat_rows:
+            raise HTTPException(status_code=404, detail="Chat not found")
+
+        snapshot = _build_share_snapshot(chat_rows[0].get("title"), chat_rows[0].get("messages"))
+        if len(snapshot["messages"]) > SHARE_MAX_MESSAGES:
+            raise HTTPException(status_code=400, detail=f"This chat has more than {SHARE_MAX_MESSAGES} messages and can't be shared.")
+        if len(json.dumps(snapshot).encode("utf-8")) > SHARE_MAX_SNAPSHOT_BYTES:
+            raise HTTPException(status_code=400, detail="This chat is too large to share.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        patch_resp = await async_client.patch(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS, params={"id": f"eq.{share_id}"},
+            json={"title": snapshot["title"], "snapshot": snapshot, "updated_at": now_iso}
+        )
+        if patch_resp.status_code >= 400:
+            raise RuntimeError(f"chat_shares update: {patch_resp.status_code} {patch_resp.text[:200]}")
+        return {"id": share_id, "url": _share_url(share_id), "updated_at": now_iso}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _share_db_error("UPDATE", verified_user_id, e)
+
+@app.get("/shares")
+async def list_shares(_: None = Depends(rate_limit(60, 3600, by="account")),
+                       verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
+            params={"user_id": f"eq.{verified_user_id}", "revoked_at": "is.null",
+                    "select": "id,chat_id,title,created_at,updated_at,view_count", "order": "updated_at.desc"}
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"chat_shares list: {resp.status_code} {resp.text[:200]}")
+        return {"shares": [_share_list_fields(r) for r in resp.json()]}
+    except Exception as e:
+        print(f"CHAT SHARE LIST ERROR (user_id={verified_user_id}): {type(e).__name__}: {e}", flush=True)
+        return {"shares": []}
+
+@app.delete("/shares/{share_id}")
+async def delete_share(share_id: str, _: None = Depends(rate_limit(30, 3600, by="account")),
+                        verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        resp = await async_client.patch(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
+            params={"id": f"eq.{share_id}", "user_id": f"eq.{verified_user_id}", "revoked_at": "is.null"},
+            json={"revoked_at": now_iso}
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"chat_shares revoke: {resp.status_code} {resp.text[:200]}")
+        if not resp.json():
+            raise HTTPException(status_code=404, detail="Shared link not found")
+        return {"ok": True}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _share_db_error("DELETE", verified_user_id, e)
+
+# No rate_limit(by="account")/by="device" here -- a public shared link is read by people who were
+# never on this site before and have no device id/session of their own, so by="ip" (the admin-
+# route convention) is the only one that fits a logged-out, cross-device audience.
+@app.get("/public/shares/{share_id}")
+async def get_public_share(share_id: str, _: None = Depends(rate_limit(60, 60, by="ip"))):
+    no_store = {"Cache-Control": "no-store"}
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
+            params={"id": f"eq.{share_id}", "revoked_at": "is.null",
+                    "select": "snapshot,created_at,updated_at", "limit": 1}
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"public share lookup: {resp.status_code} {resp.text[:200]}")
+        rows = resp.json()
+        if not rows:
+            # Unknown id and a revoked one (filtered out by revoked_at=is.null above) are
+            # deliberately indistinguishable -- a 404 never confirms a link ever existed.
+            raise HTTPException(status_code=404, detail="Not found", headers=no_store)
+        row = rows[0]
+        snapshot = row.get("snapshot") or {}
+        try:
+            await async_client.post(
+                f"{SUPABASE_URL}/rest/v1/rpc/increment_share_view_count", headers=ADMIN_HEADERS,
+                json={"p_share_id": share_id}
+            )
+        except Exception:
+            pass  # a lost view count is never worth failing the page load over
+        body = json.dumps({
+            "title": snapshot.get("title") or "Untitled chat",
+            "messages": snapshot.get("messages") or [],
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+        })
+        return Response(content=body, media_type="application/json", headers=no_store)
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"PUBLIC SHARE GET ERROR (share_id={share_id}): {type(e).__name__}: {e}", flush=True)
+        raise HTTPException(status_code=404, detail="Not found", headers=no_store)
+
 USAGE_PROVIDER_BREAKDOWN_DAYS = 30  # no real billing-cycle concept exists yet (flat subscription,
                                      # Razorpay not live) -- a rolling 30-day window is used as the
                                      # closest honest stand-in for "current billing period" and is

@@ -1,0 +1,401 @@
+"""Public chat sharing (snapshot links): /shares, /shares/{id}/update, /shares/{id} (DELETE),
+GET /shares (list), GET /public/shares/{id}. Offline-mock shape like test_chats_sync.py --
+Supabase is an httpx.MockTransport, nothing here ever reaches the real Supabase project.
+
+Checks:
+1. Create: snapshot excludes attachments/diagram/NCERT-quote data, keeps role/text/time, text
+   unaltered verbatim, chat ownership enforced (other user's chat -> 404).
+2. Create is idempotent: a chat that already has an active share returns that same share, no
+   second insert.
+3. Caps: >300 messages and a snapshot over 500 KB are both rejected (400), no row written.
+4. The 50-active-shares-per-user ceiling is enforced (400) and does not count revoked shares.
+5. Update replaces the snapshot and keeps the same id; owner-only.
+6. Unshare (DELETE) revokes, and the public link then 404s; an unknown id gives the SAME 404.
+7. Public response carries ONLY title/messages/created_at/updated_at -- no user_id/chat_id/
+   view_count/email -- and sets Cache-Control: no-store.
+8. Public GET increments view_count.
+9. POST /shares has its own real rate-limit spec (10/hour, by account).
+10. share.html is noindex,nofollow and has no <input> (static-file check, no server needed).
+
+Run with: python test_chat_shares.py
+"""
+import io
+import json
+import os
+import sys
+
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import httpx
+import server
+from fastapi.testclient import TestClient
+
+_passed = []
+_failed = []
+
+
+def check(label, condition, detail=""):
+    if condition:
+        _passed.append(label)
+        print(f"  PASS: {label}")
+    else:
+        _failed.append(label)
+        print(f"  FAIL: {label}  {detail}")
+
+
+UID_A = "aaaaaaaa-0000-4000-8000-00000000000a"
+UID_B = "bbbbbbbb-0000-4000-8000-00000000000b"
+TOKENS = {"token-a": UID_A, "token-b": UID_B}
+CHAT_1 = "11111111-1111-4111-8111-111111111111"
+CHAT_2 = "22222222-2222-4222-8222-222222222222"
+CHAT_B = "33333333-3333-4333-8333-333333333333"
+
+
+def auth(token):
+    return {"Authorization": f"Bearer {token}", "X-Real-IP": "203.0.113.50"}
+
+
+def make_messages(n=3):
+    """Messages shaped like real currentConversation entries -- every field a live message
+    object can carry BESIDES role/text/time, so the snapshot builder has something real to strip."""
+    msgs = []
+    for i in range(n):
+        role = "user" if i % 2 == 0 else "ai"
+        m = {"role": role, "text": f"message {i} $E=mc^2$", "time": f"2026-12-0{(i % 9) + 1}T10:00:00+00:00"}
+        if role == "user":
+            m["images"] = ["https://example.com/private-upload.png"]
+            m["pdf"] = "https://example.com/private.pdf"
+            m["pdfName"] = "notes.pdf"
+        else:
+            m["diagram"] = {"url": "https://example.com/diagram.png"}
+            m["ncertQuotes"] = [{"quote": "a verified NCERT sentence", "citation": "NCERT Ch 1"}]
+            m["versions"] = [{"text": "old version"}]
+            m["activeVersionIndex"] = 0
+            m["plannerCard"] = {"title": "Revise", "due": "2026-12-20", "status": "pending"}
+        msgs.append(m)
+    return msgs
+
+
+class FakeSupabase:
+    def __init__(self):
+        self.chats = {}
+        self.shares = {}
+        self.insert_calls = 0
+        self.view_rpc_calls = 0
+
+    def seed_chat(self, chat_id, user_id, title, messages):
+        self.chats[chat_id] = {"id": chat_id, "user_id": user_id, "title": title, "messages": messages}
+
+    @staticmethod
+    def _match(row, params):
+        for k, v in params.items():
+            if k in ("select", "order", "limit", "offset"):
+                continue
+            if v == "is.null":
+                if row.get(k) is not None:
+                    return False
+            elif isinstance(v, str) and v.startswith("eq."):
+                if str(row.get(k)) != v[3:]:
+                    return False
+        return True
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        method = request.method
+        params = dict(request.url.params)
+
+        if path == "/auth/v1/user":
+            authz = request.headers.get("authorization", "")
+            uid = TOKENS.get(authz[7:]) if authz.lower().startswith("bearer ") else None
+            return httpx.Response(200, json={"id": uid}) if uid else httpx.Response(401, json={})
+
+        if path == "/rest/v1/chats" and method == "GET":
+            return httpx.Response(200, json=[c for c in self.chats.values() if self._match(c, params)])
+
+        if path == "/rest/v1/chat_shares":
+            if method == "GET":
+                matches = [s for s in self.shares.values() if self._match(s, params)]
+                headers = {}
+                if "count=exact" in request.headers.get("prefer", ""):
+                    headers["content-range"] = f"0-0/{len(matches)}"
+                return httpx.Response(200, json=matches, headers=headers)
+            if method == "POST":
+                body = json.loads(request.content)
+                self.shares[body["id"]] = dict(body)
+                self.insert_calls += 1
+                return httpx.Response(201, json=[body])
+            if method == "PATCH":
+                body = json.loads(request.content)
+                matches = [s for s in self.shares.values() if self._match(s, params)]
+                for s in matches:
+                    s.update(body)
+                return httpx.Response(200, json=matches)
+
+        if path == "/rest/v1/rpc/increment_share_view_count" and method == "POST":
+            body = json.loads(request.content)
+            sid = body.get("p_share_id")
+            if sid in self.shares:
+                self.shares[sid]["view_count"] = (self.shares[sid].get("view_count") or 0) + 1
+            self.view_rpc_calls += 1
+            return httpx.Response(200, json=None)
+
+        return httpx.Response(404, json={"message": "not found"})
+
+
+def reset(fake):
+    fake.chats.clear()
+    fake.shares.clear()
+    fake.insert_calls = 0
+    fake.view_rpc_calls = 0
+    fake.seed_chat(CHAT_1, UID_A, "My doubt chat", make_messages(3))
+    fake.seed_chat(CHAT_2, UID_A, "Another chat", make_messages(2))
+    fake.seed_chat(CHAT_B, UID_B, "B's private chat", make_messages(2))
+    # Each test function below is its own isolated scenario against POST /shares' real, strict
+    # 10/hour-per-account rate limit -- without clearing buckets here, the handful of calls each
+    # test makes would accumulate ACROSS test functions within this one process run and trip a
+    # 429 well before reaching the later tests (confirmed: ~15 total calls across every test
+    # function here, past the 10/hour cap). test_rate_limit_spec itself (which checks the spec
+    # number, not real throttling behavior) deliberately never calls reset(), so it's unaffected.
+    server._rate_buckets.clear()
+    server._rate_windows.clear()
+
+
+def test_unauthenticated(client):
+    print("\n# every owner-only route requires a verified session")
+    check("POST /shares, no token -> 401", client.post("/shares", json={"chat_id": CHAT_1}).status_code == 401)
+    check("GET /shares, no token -> 401", client.get("/shares").status_code == 401)
+    check("POST /shares/x/update, no token -> 401", client.post("/shares/x/update").status_code == 401)
+    check("DELETE /shares/x, no token -> 401", client.delete("/shares/x").status_code == 401)
+
+
+def test_create_snapshot_fields(client, fake):
+    print("\n# create: snapshot keeps only role/text/time, text unaltered, attachments stripped")
+    reset(fake)
+    r = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a"))
+    check("201-ish create succeeds", r.status_code == 200, r.text)
+    data = r.json()
+    check("response has id/url/created_at/updated_at", set(data.keys()) == {"id", "url", "created_at", "updated_at"}, data)
+    check("url is a relative /share/<id> path (no hardcoded origin)", data["url"] == f"/share/{data['id']}", data["url"])
+
+    row = fake.shares[data["id"]]
+    check("row's own user_id/chat_id are set correctly", row["user_id"] == UID_A and row["chat_id"] == CHAT_1, row)
+    snap = row["snapshot"]
+    check("snapshot title matches the chat's title", snap["title"] == "My doubt chat", snap)
+    check("snapshot has exactly as many messages as the chat", len(snap["messages"]) == 3, snap)
+    original = fake.chats[CHAT_1]["messages"]
+    for i, m in enumerate(snap["messages"]):
+        check(f"message {i}: only role/text/time present", set(m.keys()) == {"role", "text", "time"}, m)
+        check(f"message {i}: text is byte-for-byte unaltered", m["text"] == original[i]["text"], (m["text"], original[i]["text"]))
+        check(f"message {i}: role/time preserved", m["role"] == original[i]["role"] and m["time"] == original[i]["time"], m)
+    check("no image/pdf/diagram/ncertQuotes/versions/plannerCard field anywhere in the snapshot",
+          "image" not in json.dumps(snap) and "ncertQuotes" not in json.dumps(snap)
+          and "plannerCard" not in json.dumps(snap) and "private-upload" not in json.dumps(snap)
+          and "private.pdf" not in json.dumps(snap), snap)
+
+
+def test_ownership_enforced(client, fake):
+    print("\n# a chat owned by someone else is simply not found, never a distinguishing error")
+    reset(fake)
+    r = client.post("/shares", json={"chat_id": CHAT_B}, headers=auth("token-a"))
+    check("sharing another user's chat_id -> 404", r.status_code == 404, r.text)
+    check("fake store got no new share row", len(fake.shares) == 0, fake.shares)
+
+
+def test_invalid_chat_id(client, fake):
+    print("\n# a non-uuid chat_id is rejected before any lookup")
+    reset(fake)
+    r = client.post("/shares", json={"chat_id": "not-a-uuid"}, headers=auth("token-a"))
+    check("non-uuid chat_id -> 400", r.status_code == 400, r.text)
+
+
+def test_create_idempotent(client, fake):
+    print("\n# re-sharing an already-shared chat returns the SAME share, not a new one")
+    reset(fake)
+    r1 = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a"))
+    r2 = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a"))
+    check("both calls succeed", r1.status_code == 200 and r2.status_code == 200, (r1.text, r2.text))
+    check("same share id both times", r1.json()["id"] == r2.json()["id"], (r1.json(), r2.json()))
+    check("only one row was ever inserted", fake.insert_calls == 1, fake.insert_calls)
+
+
+def test_message_count_cap(client, fake):
+    print("\n# more than 300 messages is rejected, not truncated")
+    reset(fake)
+    fake.seed_chat(CHAT_1, UID_A, "Huge chat", make_messages(301))
+    r = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a"))
+    check("301 messages -> 400", r.status_code == 400, r.text)
+    check("nothing was inserted", fake.insert_calls == 0, fake.insert_calls)
+
+
+def test_snapshot_byte_cap(client, fake):
+    print("\n# a snapshot over 500 KB is rejected, not truncated")
+    reset(fake)
+    big_messages = [{"role": "user", "text": "x" * 600_000, "time": "2026-12-01T10:00:00+00:00"}]
+    fake.seed_chat(CHAT_1, UID_A, "Huge message", big_messages)
+    r = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a"))
+    check("600 KB single message -> 400", r.status_code == 400, r.text)
+    check("nothing was inserted", fake.insert_calls == 0, fake.insert_calls)
+
+
+def test_active_share_limit(client, fake):
+    print("\n# the 50-active-shares-per-user ceiling blocks a 51st NEW share (but not a repeat of an existing one)")
+    reset(fake)
+    now = "2026-12-01T10:00:00+00:00"
+    for i in range(50):
+        sid = f"seed-{i}"
+        fake.shares[sid] = {
+            "id": sid, "user_id": UID_A, "chat_id": f"99999999-0000-4000-8000-{i:012d}",
+            "title": "t", "snapshot": {"title": "t", "messages": []},
+            "created_at": now, "updated_at": now, "revoked_at": None, "view_count": 0,
+        }
+    r = client.post("/shares", json={"chat_id": CHAT_2}, headers=auth("token-a"))
+    check("51st distinct share -> 400 (limit)", r.status_code == 400, r.text)
+
+    fake.shares["seed-0"]["revoked_at"] = now  # one of the 50 is unshared -> room for one more
+    r2 = client.post("/shares", json={"chat_id": CHAT_2}, headers=auth("token-a"))
+    check("after unsharing one, a new share succeeds", r2.status_code == 200, r2.text)
+
+
+def test_update_keeps_id_replaces_snapshot(client, fake):
+    print("\n# update replaces the snapshot with the chat's CURRENT messages, same id")
+    reset(fake)
+    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    share_id = created["id"]
+
+    fake.chats[CHAT_1]["messages"] = fake.chats[CHAT_1]["messages"] + [
+        {"role": "ai", "text": "a brand new message sent after sharing", "time": "2026-12-05T10:00:00+00:00"}
+    ]
+    other = client.post(f"/shares/{share_id}/update", headers=auth("token-b"))
+    check("a non-owner cannot update someone else's share", other.status_code == 404, other.text)
+
+    r = client.post(f"/shares/{share_id}/update", headers=auth("token-a"))
+    check("owner update succeeds", r.status_code == 200, r.text)
+    check("id is unchanged", r.json()["id"] == share_id, r.json())
+    check("updated_at advanced past created_at", r.json()["updated_at"] >= created["updated_at"], (r.json(), created))
+    check("stored snapshot now has 4 messages, including the new one",
+          len(fake.shares[share_id]["snapshot"]["messages"]) == 4
+          and fake.shares[share_id]["snapshot"]["messages"][-1]["text"] == "a brand new message sent after sharing",
+          fake.shares[share_id]["snapshot"])
+
+
+def test_unshare_then_public_404(client, fake):
+    print("\n# DELETE revokes; the public link then 404s identically to an unknown id")
+    reset(fake)
+    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    share_id = created["id"]
+
+    before = client.get(f"/public/shares/{share_id}")
+    check("public link works before unsharing", before.status_code == 200, before.text)
+
+    other_delete = client.delete(f"/shares/{share_id}", headers=auth("token-b"))
+    check("a non-owner cannot delete someone else's share", other_delete.status_code == 404, other_delete.text)
+
+    r = client.delete(f"/shares/{share_id}", headers=auth("token-a"))
+    check("owner delete (unshare) succeeds", r.status_code == 200, r.text)
+
+    after = client.get(f"/public/shares/{share_id}")
+    unknown = client.get("/public/shares/totally-unknown-id")
+    check("revoked share's public link -> 404", after.status_code == 404, after.text)
+    check("unknown id -> 404, same status as a revoked one", unknown.status_code == after.status_code, (unknown.status_code, after.status_code))
+    check("both 404 bodies are identical (no distinguishable 'revoked' vs 'never existed')", after.json() == unknown.json(), (after.json(), unknown.json()))
+
+
+def test_public_response_shape_and_caching(client, fake):
+    print("\n# public response carries ONLY title/messages/created_at/updated_at, and never caches")
+    reset(fake)
+    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    r = client.get(f"/public/shares/{created['id']}")
+    check("200 OK", r.status_code == 200, r.text)
+    data = r.json()
+    check("response has exactly title/messages/created_at/updated_at, nothing else",
+          set(data.keys()) == {"title", "messages", "created_at", "updated_at"}, data)
+    check("no user_id/chat_id/view_count/email leaks anywhere in the body", "user_id" not in json.dumps(data) and "chat_id" not in json.dumps(data) and "view_count" not in json.dumps(data), data)
+    check("Cache-Control: no-store is set", r.headers.get("cache-control") == "no-store", dict(r.headers))
+
+    r404 = client.get("/public/shares/unknown-id")
+    check("a 404 also sets Cache-Control: no-store", r404.headers.get("cache-control") == "no-store", dict(r404.headers))
+
+
+def test_view_count_increments(client, fake):
+    print("\n# each public view increments view_count (via the atomic RPC, never a stale read-then-write)")
+    reset(fake)
+    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    share_id = created["id"]
+    check("view_count starts at 0", fake.shares[share_id]["view_count"] == 0, fake.shares[share_id])
+    for _ in range(3):
+        client.get(f"/public/shares/{share_id}")
+    check("view_count is 3 after 3 views", fake.shares[share_id]["view_count"] == 3, fake.shares[share_id])
+    check("the RPC (not a direct PATCH race) is what's doing the incrementing", fake.view_rpc_calls == 3, fake.view_rpc_calls)
+
+
+def test_list_shares(client, fake):
+    print("\n# GET /shares lists only the caller's own ACTIVE shares, with the right fields")
+    reset(fake)
+    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    client.post("/shares", json={"chat_id": CHAT_2}, headers=auth("token-a"))
+    client.delete(f"/shares/{created['id']}", headers=auth("token-a"))
+
+    r = client.get("/shares", headers=auth("token-a"))
+    check("200 OK", r.status_code == 200, r.text)
+    shares = r.json()["shares"]
+    check("only the still-active share is listed (the unshared one is excluded)", len(shares) == 1 and shares[0]["chat_id"] == CHAT_2, shares)
+    check("each row has exactly id/chat_id/title/created_at/updated_at/view_count",
+          set(shares[0].keys()) == {"id", "chat_id", "title", "created_at", "updated_at", "view_count"}, shares[0])
+
+    rb = client.get("/shares", headers=auth("token-b"))
+    check("user B's own (empty) share list never sees A's shares", rb.json()["shares"] == [], rb.json())
+
+
+def test_rate_limit_spec(client):
+    print("\n# POST /shares has its own real rate limit (10/hour, by account)")
+    found = {}
+    for route in server.app.routes:
+        if not getattr(route, "dependant", None):
+            continue
+        for dep in route.dependant.dependencies:
+            spec = getattr(dep.call, "rate_limit_spec", None)
+            if spec:
+                for method in route.methods:
+                    found[(method, route.path)] = spec
+    create_spec = found.get(("POST", "/shares"))
+    public_spec = found.get(("GET", "/public/shares/{share_id}"))
+    check("POST /shares: 10/hour, keyed by account", create_spec == (10, 3600, "account"), create_spec)
+    check("GET /public/shares/{id}: rate-limited by IP (logged-out traffic has no account)", public_spec is not None and public_spec[2] == "ip", public_spec)
+
+
+def test_share_html_static():
+    print("\n# share.html is noindex,nofollow, has no input box, and renders via the path rewrite")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "share.html")
+    with open(path, encoding="utf-8") as f:
+        content = f.read()
+    check("share.html exists and is non-empty", len(content) > 0)
+    check('has <meta name="robots" content="noindex,nofollow">', 'name="robots" content="noindex,nofollow"' in content, content[:200])
+    check("has no <input> element (read-only page, no reply box)", "<input" not in content.lower())
+    check("reads the share id from window.location.pathname (works under the /share/:id rewrite)", "location.pathname" in content)
+
+
+if __name__ == "__main__":
+    fake = FakeSupabase()
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
+    tc = TestClient(server.app)
+    server._rate_buckets.clear()
+    server._rate_windows.clear()
+
+    test_unauthenticated(tc)
+    test_create_snapshot_fields(tc, fake)
+    test_ownership_enforced(tc, fake)
+    test_invalid_chat_id(tc, fake)
+    test_create_idempotent(tc, fake)
+    test_message_count_cap(tc, fake)
+    test_snapshot_byte_cap(tc, fake)
+    test_active_share_limit(tc, fake)
+    test_update_keeps_id_replaces_snapshot(tc, fake)
+    test_unshare_then_public_404(tc, fake)
+    test_public_response_shape_and_caching(tc, fake)
+    test_view_count_increments(tc, fake)
+    test_list_shares(tc, fake)
+    test_rate_limit_spec(tc)
+    test_share_html_static()
+
+    print(f"\nTOTAL: {len(_passed)} passed, {len(_failed)} failed")
+    sys.exit(1 if _failed else 0)

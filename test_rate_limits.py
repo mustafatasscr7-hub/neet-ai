@@ -189,6 +189,11 @@ def test_route_table():
         ("POST", "/admin/ncert-content/chapter/create"): (40, 300, "ip"),
         ("POST", "/admin/ncert-content/apply"): (10, 300, "ip"),
         ("POST", "/admin/ncert-content/section"): (20, 300, "ip"),
+        ("POST", "/shares"): (10, 3600, "account"),
+        ("POST", "/shares/{share_id}/update"): (30, 3600, "account"),
+        ("GET", "/shares"): (60, 3600, "account"),
+        ("DELETE", "/shares/{share_id}"): (30, 3600, "account"),
+        ("GET", "/public/shares/{share_id}"): (60, 60, "ip"),
     }
     found = {}
     for route in server.app.routes:

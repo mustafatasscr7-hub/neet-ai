@@ -1,4 +1,7 @@
 {
+  "rewrites": [
+    { "source": "/share/:id", "destination": "/share.html" }
+  ],
   "headers": [
     {
       "source": "/:path((?!chat\\.html$).*)",

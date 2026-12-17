@@ -476,6 +476,11 @@
        wherever its results are shown (server.py _lookup_session_location). */
     .sessions-attribution { margin-top: 8px; font-size: 11px; color: #666; }
     .sessions-attribution a { color: inherit; text-decoration: underline; }
+    /* Shared links table (Settings > Account) reuses the Active Sessions grid/card styling above
+       wholesale, except its own last column needs room for two actions (Copy + Unshare) instead
+       of Active Sessions' single "Log out" -- everything else (colors, light-mode overrides,
+       the <620px label/value card breakpoint) stays exactly shared, not duplicated. */
+    .shared-links-table .sessions-row { grid-template-columns: minmax(196px, 2.2fr) 86px 86px 62px 150px; }
 
     /* Below ~620px there's no honest way to keep 5 columns readable, so the table becomes a
        stack of label/value cards instead -- same data, no cramped truncation. */
@@ -8155,7 +8160,7 @@ function plainTextFromMarkdown(text) {
             } else if (action === 'pin') {
               await togglePinConversation(currentId);
             } else if (action === 'share') {
-              alert('Share feature coming soon!');
+              await openShareDialog(currentId);
             }
           });
         });
@@ -8253,7 +8258,7 @@ function plainTextFromMarkdown(text) {
           } else if (action === 'pin') {
             await togglePinConversation(id);
           } else if (action === 'share') {
-            alert('Share feature coming soon!');
+            await openShareDialog(id);
           }
         });
       });
@@ -10560,6 +10565,156 @@ function plainTextFromMarkdown(text) {
       };
     }
 
+    // ---------- Share dialog (chat menu > Share) ----------
+    // server.py's POST/GET /shares/... return a path ("/share/<id>"), never an absolute URL --
+    // this API is reached from production, every Vercel preview branch AND localhost (see its
+    // CORS comment), so there's no one "real" origin for it to hardcode. The browser calling it
+    // already knows which of those it's on.
+    function shareFullUrl(path) {
+      return window.location.origin + path;
+    }
+
+    // Looked up fresh from GET /shares every time the dialog opens (rather than cached on
+    // `conv`) -- it's the one source of truth both this dialog and the Settings > Account
+    // "Shared links" list read from, so unsharing in one place is always reflected in the other
+    // without needing to keep two caches in sync.
+    async function openShareDialog(id) {
+      const conv = conversations.find(c => c.id === id || c.supabaseId === id);
+      const chatId = conv && conv.supabaseId;
+      const title = (conv && conv.title) || displayableTitle(document.getElementById('chatTitleText')?.textContent);
+      const { data: { session } } = await client.auth.getSession();
+      if (!session) { alert('Log in to share this chat.'); return; }
+      if (!chatId) { alert('Send a message first, then try sharing again.'); return; }
+
+      const existing = document.getElementById('shareModal');
+      if (existing) existing.remove();
+      const modal = document.createElement('div');
+      modal.id = 'shareModal';
+      modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.75);z-index:2000;display:flex;align-items:center;justify-content:center;';
+      modal.onclick = function(e) { if (e.target === modal) modal.remove(); };
+      const box = document.createElement('div');
+      box.id = 'shareModalBox';
+      box.style.cssText = 'background:#1a1a1a;border:1px solid #2a2a2a;border-radius:12px;padding:24px;max-width:420px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,0.5);font-family:Inter,sans-serif;';
+      box.innerHTML = '<h3 style="margin:0 0 16px;font-size:16px;font-weight:600;color:#ececec;">Share chat</h3><div id="shareModalBody" style="font-size:13px;color:#888;">Loading...</div>';
+      modal.appendChild(box);
+      document.body.appendChild(modal);
+
+      let share = null;
+      try {
+        const res = await fetch(`${API_BASE}/shares`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) share = (data.shares || []).find(s => s.chat_id === chatId) || null;
+      } catch (e) { /* treated as "not shared yet" below -- Make Public still works from there */ }
+      if (document.getElementById('shareModal') !== modal) return; // dialog was closed mid-fetch
+      renderShareDialogBody(chatId, title, session, share);
+    }
+
+    function shareDialogButtonStyle(primary) {
+      return primary
+        ? 'padding:8px 16px;border-radius:8px;border:none;background:#4f8ef7;color:white;cursor:pointer;font-size:13px;font-weight:600;font-family:Inter,sans-serif;'
+        : 'padding:8px 16px;border-radius:8px;border:1px solid #3a3a3a;background:transparent;color:#ececec;cursor:pointer;font-size:13px;font-family:Inter,sans-serif;';
+    }
+
+    function renderShareDialogBody(chatId, title, session, share) {
+      const body = document.getElementById('shareModalBody');
+      if (!body) return;
+
+      if (!share) {
+        body.innerHTML = `
+          <p style="margin:0 0 20px;line-height:1.6;color:#999;">
+            Create a public link anyone can use to view a copy of "${escapeHtml(title)}" up to now.
+            Attachments are not included, and messages you send after sharing stay private until
+            you update the link. You can turn this off anytime.
+          </p>
+          <div style="display:flex;justify-content:flex-end;gap:10px;">
+            <button id="shareCancelBtn" style="${shareDialogButtonStyle(false)}">Cancel</button>
+            <button id="shareMakePublicBtn" style="${shareDialogButtonStyle(true)}">Make public</button>
+          </div>
+        `;
+        document.getElementById('shareCancelBtn').onclick = () => document.getElementById('shareModal')?.remove();
+        document.getElementById('shareMakePublicBtn').onclick = async function() {
+          this.disabled = true;
+          this.textContent = 'Creating...';
+          try {
+            const res = await fetch(`${API_BASE}/shares`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
+              body: JSON.stringify({ chat_id: chatId })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              body.innerHTML = `<p style="color:#ef4444;margin:0 0 16px;">${escapeHtml(data.detail || "Couldn't share this chat. Please try again.")}</p>`;
+              return;
+            }
+            renderShareDialogBody(chatId, title, session, { id: data.id, chat_id: chatId, title, created_at: data.created_at, updated_at: data.updated_at, view_count: 0 });
+          } catch (e) {
+            body.innerHTML = `<p style="color:#ef4444;margin:0 0 16px;">Couldn't share this chat. Please try again.</p>`;
+          }
+        };
+        return;
+      }
+
+      const url = shareFullUrl(share.url || `/share/${share.id}`);
+      body.innerHTML = `
+        <p style="margin:0 0 14px;line-height:1.6;color:#999;">Anyone with this link can view a copy of this chat as shared ${formatSessionTime(share.updated_at || share.created_at)}.</p>
+        <div style="display:flex;gap:8px;margin-bottom:18px;">
+          <input id="shareUrlInput" type="text" readonly value="${escapeHtml(url)}" style="flex:1;min-width:0;padding:8px 10px;border-radius:8px;border:1px solid #2a2a2a;background:#111;color:#ececec;font-size:12px;font-family:Inter,sans-serif;" onclick="this.select()">
+          <button id="shareCopyBtn" style="${shareDialogButtonStyle(false)};flex-shrink:0;">Copy</button>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+          <button id="shareMakePrivateBtn" style="padding:8px 14px;border-radius:8px;border:1px solid #ef444460;background:transparent;color:#ef4444;cursor:pointer;font-size:13px;font-family:Inter,sans-serif;">Make private</button>
+          <button id="shareUpdateBtn" style="${shareDialogButtonStyle(false)}">Update shared chat</button>
+        </div>
+      `;
+      document.getElementById('shareCopyBtn').onclick = function() {
+        navigator.clipboard.writeText(url).then(() => {
+          const old = this.textContent;
+          this.textContent = 'Copied';
+          setTimeout(() => { if (this) this.textContent = old; }, 1500);
+        });
+      };
+      document.getElementById('shareUpdateBtn').onclick = async function() {
+        this.disabled = true;
+        this.textContent = 'Updating...';
+        try {
+          const res = await fetch(`${API_BASE}/shares/${share.id}/update`, {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${session.access_token}` }
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            alert(data.detail || "Couldn't update the shared link. Please try again.");
+            this.disabled = false;
+            this.textContent = 'Update shared chat';
+            return;
+          }
+          renderShareDialogBody(chatId, title, session, { ...share, updated_at: data.updated_at });
+        } catch (e) {
+          alert("Couldn't update the shared link. Please try again.");
+          this.disabled = false;
+          this.textContent = 'Update shared chat';
+        }
+      };
+      document.getElementById('shareMakePrivateBtn').onclick = async function() {
+        const ok = await showConfirmModal('This will disable the public link. Anyone who has it will no longer be able to view this chat.', { confirmLabel: 'Make private', danger: true });
+        if (!ok) return;
+        try {
+          const res = await fetch(`${API_BASE}/shares/${share.id}`, {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${session.access_token}` }
+          });
+          if (!res.ok && res.status !== 404) {
+            alert("Couldn't make this chat private. Please try again.");
+            return;
+          }
+        } catch (e) {
+          alert("Couldn't make this chat private. Please try again.");
+          return;
+        }
+        renderShareDialogBody(chatId, title, session, null);
+      };
+    }
+
     // ---------- Active Sessions list (Settings > Account) ----------
     // Reads the same active_sessions rows the device-limit feature writes; a manual "Log out"
     // here just sets kicked_at directly (no grace period -- this is an explicit, immediate
@@ -12008,6 +12163,79 @@ function plainTextFromMarkdown(text) {
       renderActiveSessions();
     }
 
+    // ---------- Shared links list (Settings > Account) ----------
+    // Reads the exact same GET /shares the Share dialog itself checks before deciding whether a
+    // chat is already public -- this list and that dialog are kept in sync by always asking the
+    // server fresh, not by sharing a client-side cache between them.
+    async function renderSharedLinks() {
+      const container = document.getElementById('sharedLinksContainer');
+      if (!container) return;
+      const { data: { session } } = await client.auth.getSession();
+      if (!session) return;
+      try {
+        const res = await fetch(`${API_BASE}/shares`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
+        const data = await res.json().catch(() => ({}));
+        const shares = data.shares || [];
+        if (document.getElementById('sharedLinksContainer') !== container) return; // settings tab changed mid-fetch
+
+        if (shares.length === 0) {
+          container.innerHTML = `<div style="font-size:13px;color:#555;padding:16px 0;">No shared links yet.</div>`;
+          return;
+        }
+
+        container.innerHTML = `
+          <div class="sessions-table shared-links-table">
+            <div class="sessions-row sessions-head">
+              <div>Title</div><div>Created</div><div>Updated</div><div>Views</div><div></div>
+            </div>
+            ${shares.map(s => `
+              <div class="sessions-row">
+                <div class="sessions-device-cell">
+                  <span class="sessions-device-name" title="${escapeHtml(s.title || 'Untitled chat')}">${escapeHtml(s.title || 'Untitled chat')}</span>
+                </div>
+                <div class="sessions-cell muted sessions-meta" data-label="Created">${formatSessionTime(s.created_at)}</div>
+                <div class="sessions-cell muted sessions-meta" data-label="Updated">${formatSessionTime(s.updated_at)}</div>
+                <div class="sessions-cell muted sessions-meta" data-label="Views">${s.view_count || 0}</div>
+                <div style="display:flex;gap:6px;">
+                  <button class="sessions-logout-btn" onclick="copySharedLinkFromSettings('${s.id}', this)">Copy</button>
+                  <button class="sessions-logout-btn" onclick="unshareFromSettings('${s.id}', this)">Unshare</button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      } catch (e) {
+        container.innerHTML = `<div style="font-size:13px;color:#555;padding:16px 0;">Couldn't load shared links.</div>`;
+      }
+    }
+
+    function copySharedLinkFromSettings(shareId, btn) {
+      navigator.clipboard.writeText(shareFullUrl(`/share/${shareId}`)).then(() => {
+        if (!btn) return;
+        const old = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = old; }, 1500);
+      });
+    }
+
+    async function unshareFromSettings(shareId, btn) {
+      const ok = await showConfirmModal('Unshare this chat? The link will stop working immediately.', { confirmLabel: 'Unshare', danger: true });
+      if (!ok) return;
+      const { data: { session } } = await client.auth.getSession();
+      if (!session) return;
+      if (btn) { btn.disabled = true; }
+      try {
+        const res = await fetch(`${API_BASE}/shares/${shareId}`, {
+          method: 'DELETE',
+          headers: { 'Authorization': `Bearer ${session.access_token}` }
+        });
+        if (!res.ok && res.status !== 404) throw new Error('unshare failed');
+      } catch (e) {
+        alert("Couldn't unshare this chat. Please try again.");
+      }
+      renderSharedLinks();
+    }
+
     // ---------- Usage tab (Settings > Usage) ----------
 
     function formatUsageDuration(totalSeconds) {
@@ -12651,11 +12879,19 @@ function openSettings() {
               <div style="font-size:13px;color:#555;padding:16px 0;">Loading…</div>
             </div>
           </div>
+
+          <div style="margin-bottom:32px;">
+            <h3 style="font-size:13px;font-weight:600;color:#888;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:16px;">Shared links</h3>
+            <div id="sharedLinksContainer">
+              <div style="font-size:13px;color:#555;padding:16px 0;">Loading…</div>
+            </div>
+          </div>
         `;
         applyTranslations();
         renderPhoneLinkStatus();
         initDisplayNameSaveState();
         renderActiveSessions();
+        renderSharedLinks();
         renderReferralSection();
       } else if (section === 'plan') {
         const pro = isPro();
