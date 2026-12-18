@@ -115,36 +115,58 @@
           /^safari-extension:\/\//i,
           /^extension:\/\//i,
         ],
+        // Both callbacks below run on every breadcrumb/event the SDK ever sees, so a throw
+        // inside one isn't just a missed scrub: the SDK's own try/catch around the callback
+        // call counts it as a "callback_error" drop and discards the breadcrumb/event outright,
+        // with nothing surfacing to our own code or the console. Each is wrapped in its own
+        // try/catch so a scrub bug degrades to stripping the variable data instead of losing
+        // the event, and beforeSend in particular must always return the event object itself --
+        // returning null/undefined there (not just throwing) is what tells the SDK to drop it.
         beforeBreadcrumb: function (breadcrumb) {
-          if (!breadcrumb) return breadcrumb;
-          if (breadcrumb.category === "console" || breadcrumb.category === "fetch" || breadcrumb.category === "xhr") return null;
-          if (breadcrumb.data) breadcrumb.data = scrub(breadcrumb.data);
-          if (breadcrumb.message) breadcrumb.message = scrubString(breadcrumb.message);
-          return breadcrumb;
+          try {
+            if (!breadcrumb) return breadcrumb;
+            if (breadcrumb.category === "console" || breadcrumb.category === "fetch" || breadcrumb.category === "xhr") return null;
+            if (breadcrumb.data) breadcrumb.data = scrub(breadcrumb.data);
+            if (breadcrumb.message) breadcrumb.message = scrubString(breadcrumb.message);
+            return breadcrumb;
+          } catch (e) {
+            try { delete breadcrumb.data; } catch (e2) {}
+            try { delete breadcrumb.message; } catch (e2) {}
+            return breadcrumb;
+          }
         },
         beforeSend: function (event) {
-          if (event.request) {
-            delete event.request.data;
-            delete event.request.cookies;
-            delete event.request.headers;
-            delete event.request.query_string;
-            if (event.request.url) event.request.url = stripUrl(event.request.url);
+          try {
+            if (event.request) {
+              delete event.request.data;
+              delete event.request.cookies;
+              delete event.request.headers;
+              delete event.request.query_string;
+              if (event.request.url) event.request.url = stripUrl(event.request.url);
+            }
+            if (event.extra) event.extra = scrub(event.extra);
+            if (event.contexts) event.contexts = scrub(event.contexts);
+            if (event.message) event.message = scrubString(event.message);
+            if (event.exception && event.exception.values) {
+              event.exception.values.forEach(function (v) {
+                if (v && v.value) v.value = scrubString(v.value);
+              });
+            }
+            if (event.breadcrumbs && event.breadcrumbs.values) {
+              event.breadcrumbs.values.forEach(function (b) {
+                if (b.data) b.data = scrub(b.data);
+                if (b.message) b.message = scrubString(b.message);
+              });
+            }
+            return event;
+          } catch (e) {
+            try { delete event.request; } catch (e2) {}
+            try { delete event.user; } catch (e2) {}
+            try { delete event.extra; } catch (e2) {}
+            try { delete event.contexts; } catch (e2) {}
+            try { delete event.breadcrumbs; } catch (e2) {}
+            return event;
           }
-          if (event.extra) event.extra = scrub(event.extra);
-          if (event.contexts) event.contexts = scrub(event.contexts);
-          if (event.message) event.message = scrubString(event.message);
-          if (event.exception && event.exception.values) {
-            event.exception.values.forEach(function (v) {
-              if (v && v.value) v.value = scrubString(v.value);
-            });
-          }
-          if (event.breadcrumbs && event.breadcrumbs.values) {
-            event.breadcrumbs.values.forEach(function (b) {
-              if (b.data) b.data = scrub(b.data);
-              if (b.message) b.message = scrubString(b.message);
-            });
-          }
-          return event;
         },
       });
 
