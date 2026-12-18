@@ -322,9 +322,31 @@ def test_student_paths(client, fake, hidden):
 NON_STUDENT_HELPERS = {"_admin_count", "_pyq_dup_corpus", "_pyq_count", "_embed_pyq_row_background", "fetch_page",
                        "report_question",  # report_question only PATCHes is_active=false
                        "_pyq_fix_cycle_columns_exist",  # 1-row probe read, never serves students
-                       "_patch_pyq_batched", "_delete_pyq_batched"}  # batched write helpers, only ever called
+                       "_patch_pyq_batched", "_delete_pyq_batched",  # batched write helpers, only ever called
                                                                      # from an already-gated admin_/contractor_ route
+                       # Auto-approve sweep (admin-only, fires after a contractor upload or a
+                       # reject/delete/restore -- verified via each one's own docstring, not
+                       # just by name): reads/patches pending rows for duplicate-check and
+                       # auto-approval bookkeeping, never returns question content to a student.
+                       "_pyq_auto_columns_exist", "_auto_dup_corpus", "_auto_check_and_patch_rows",
+                       "process",  # nested in _auto_check_and_patch_rows, same admin-only sweep
+                       "_recheck_duplicate_flagged_rows",
+                       # Mock-exam admin tooling (mock-exams-status/publish/delete-check, the
+                       # Mock Question Add page, admin-mocktest-upload's position picker): ids,
+                       # positions, counts and review_status only, behind verify_admin/
+                       # verify_admin_or_contractor_pdf at every call site -- never question text.
+                       "_pyq_mock_rows", "_mock_delete_preview", "_delete_unshared_mock_diagrams",
+                       "_mock_question_add_row",
+                       # Processed PDFs admin popup: aggregate counts (and, via the nested
+                       # sampled_uploader, one uploader_name) only, never a row's question text.
+                       "_processed_pdf_counts", "sampled_uploader"}
 KEY_GUARDS = {"verify_admin", "verify_admin_or_contractor_pdf", "verify_contractor_pdf_review"}
+# _fetch_fixed_mock serves a published fixed mock's questions to students, so it isn't a
+# NON_STUDENT_HELPERS case -- but it can't spread PYQ_STUDENT_VISIBLE directly (that dict hardcodes
+# source="eq.pyq", and this reads source="eq.mock" rows), so it writes out the same review_status/
+# is_active values by hand instead. Recognized here as an equivalent filter rather than silencing
+# the guard for it, so a function that genuinely drops either check is still caught.
+_EQUIVALENT_STUDENT_FILTER = ('"review_status": "eq.approved"', '"is_active": "eq.true"')
 
 
 def test_static_guard():
@@ -348,7 +370,7 @@ def test_static_guard():
                 problems.append(f"{node.name}: admin/contractor-named but not behind a key")
         elif node.name in NON_STUDENT_HELPERS:
             continue
-        elif "PYQ_STUDENT_VISIBLE" not in seg:
+        elif "PYQ_STUDENT_VISIBLE" not in seg and not all(token in seg for token in _EQUIVALENT_STUDENT_FILTER):
             problems.append(f"{node.name}: reads pyq without PYQ_STUDENT_VISIBLE")
     check(f"all {seen} functions that touch pyq are classified and filtered", not problems, problems)
 
