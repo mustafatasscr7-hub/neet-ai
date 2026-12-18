@@ -21,6 +21,9 @@ Checks:
 11. The read-only view now lives inside chat.html itself (/share/:id rewrites to chat.html, not
     a separate share.html), with root-absolute asset paths and its own noindex injected at
     runtime rather than baked into the static <head> (static-file checks, no server needed).
+12. A 'people' share: a verified but non-invited viewer gets 403 no_access; a logged-out or
+    unverifiable-token viewer gets 401 login_required, so chat.html can tell "sign in" and "you
+    need access" apart.
 
 Run with: python test_chat_shares.py
 """
@@ -556,7 +559,7 @@ def test_invite_crud_and_caps(client, fake):
 
 
 def test_people_share_access_control(client, fake):
-    print("\n# only the owner or an invited, VERIFIED email can read a 'people' share -- everyone else 404s")
+    print("\n# only the owner or an invited, VERIFIED email can read a 'people' share")
     reset(fake)
     share_id = client.post("/shares", json={"chat_id": CHAT_1, "visibility": "people"}, headers=auth("token-a")).json()["id"]
     client.post(f"/shares/{share_id}/invites", json={"email": EMAILS[UID_C]}, headers=auth("token-a"))
@@ -570,15 +573,14 @@ def test_people_share_access_control(client, fake):
     check("an invitee is never flagged as owner and never gets chat_id", "is_owner" not in invitee.json() and "chat_id" not in invitee.json(), invitee.json())
 
     non_invitee = client.get(f"/public/shares/{share_id}", headers=auth("token-b"))
-    check("a logged-in but non-invited user -> 404 (not 401 -- never confirms the share exists)", non_invitee.status_code == 404, non_invitee.text)
+    check("a logged-in but non-invited user -> 403 no_access", non_invitee.status_code == 403 and non_invitee.json().get("detail") == "no_access", non_invitee.text)
 
     logged_out = client.get(f"/public/shares/{share_id}")
-    check("logged out entirely -> the SAME 404", logged_out.status_code == 404, logged_out.text)
+    check("logged out entirely -> 401 login_required", logged_out.status_code == 401 and logged_out.json().get("detail") == "login_required", logged_out.text)
 
     garbage = client.get(f"/public/shares/{share_id}", headers=auth("not-a-real-token"))
-    check("an invalid/unverifiable token behaves like logged out -- still 404, never 401", garbage.status_code == 404, garbage.text)
+    check("an invalid/unverifiable token behaves like logged out -- 401 login_required", garbage.status_code == 401 and garbage.json().get("detail") == "login_required", garbage.text)
 
-    check("non-invited and logged-out get byte-identical bodies (no hint either way)", non_invitee.json() == logged_out.json(), (non_invitee.json(), logged_out.json()))
     check("no invite list, emails or user_id anywhere in a successful response", "invite" not in json.dumps(invitee.json()).lower() and EMAILS[UID_A] not in json.dumps(owner.json()) and "user_id" not in json.dumps(owner.json()), (owner.json(), invitee.json()))
 
 
@@ -594,7 +596,7 @@ def test_remove_invite_cuts_access_immediately(client, fake):
     client.delete(f"/shares/{share_id}/invites/{EMAILS[UID_C]}", headers=auth("token-a"))
 
     after = client.get(f"/public/shares/{share_id}", headers=auth("token-c"))
-    check("the exact same request now 404s, right away", after.status_code == 404, after.text)
+    check("the exact same request now 403s no_access, right away", after.status_code == 403 and after.json().get("detail") == "no_access", after.text)
     check("the share itself is still active (public link / owner view unaffected)", client.get(f"/public/shares/{share_id}", headers=auth("token-a")).status_code == 200)
 
 
@@ -682,9 +684,12 @@ def test_share_mode_in_chat_html_static():
     check("popover becomes a bottom sheet with a light backdrop below 620px",
           "@media (max-width: 620px)" in chat_html and ".share-popover-backdrop.visible { display: block; }" in chat_html)
 
-    # Three-way visibility: Private/Specific people/Public, each with its own exact label text.
-    check("visibility dropdown offers Private/Specific people/Public with the exact labels",
-          "Private - only you" in chat_html and "Specific people - only invited emails" in chat_html and "Public - anyone with the link" in chat_html)
+    # Three-way visibility: Private/Specific people/Public, each with its own muted one-line
+    # description; the closed dropdown shows just the selected title.
+    check("visibility dropdown offers Private/Specific people/Public titles with a muted description each",
+          "Private" in chat_html and "Specific people" in chat_html and "Public" in chat_html
+          and "Only you can see this chat" in chat_html and "Only the emails you invite" in chat_html
+          and "Anyone with the link can view a read-only copy" in chat_html)
     check("same-value visibility selection is a deliberate no-op", "if (value === currentMode) return;" in chat_html)
     check("share dialog shows the exact required note", "Anyone with access can read a copy of this chat up to now. Attachments are not included. Do not share anything you would not post publicly." in chat_html)
 
@@ -709,6 +714,18 @@ def test_share_mode_in_chat_html_static():
     check('invited viewer sees "This chat was shared with you." + "Go to your chats"', "This chat was shared with you." in chat_html and "Go to your chats" in chat_html)
     check("share mode never shows the composer/input box in any of its states",
           "document.getElementById('inputArea').style.display = 'none';" in chat_html)
+
+    # Share view ('people' mode): a signed-in but non-invited viewer (403 no_access) sees "You
+    # need access" naming their own signed-in email, with Switch account / Go to your chats.
+    check('a signed-in non-invited viewer sees "You need access" naming their signed-in email',
+          "You need access" in chat_html and 'id="shareNeedsAccessEmail"' in chat_html
+          and "Ask the owner to invite this email, or switch account." in chat_html)
+    check('"You need access" offers Switch account and Go to your chats',
+          'id="shareNeedsAccessSwitchBtn">Switch account' in chat_html and 'id="shareNeedsAccessChatsBtn">Go to your chats' in chat_html)
+    check("Switch account signs out before returning to login with the same ?redirect=",
+          "function showShareNeedsAccess" in chat_html and "await client.auth.signOut();" in chat_html)
+    check("initShareMode treats a 403 no_access response as showShareNeedsAccess, not showShareUnavailable",
+          "if (data.detail === 'no_access') { showShareNeedsAccess(session.user.email); return; }" in chat_html)
 
     with open(os.path.join(base, "login.html"), encoding="utf-8") as f:
         login_html = f.read()

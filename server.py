@@ -9559,13 +9559,14 @@ async def get_public_share(share_id: str, _: None = Depends(rate_limit(60, 60, b
         visibility = row.get("visibility") or "public"
 
         # A 'people' share: the owner always gets in (checked first, so a self-view never needs
-        # to be on the invite list); anyone else needs a verified account email that's actually
-        # on the invite list. No token, an unverifiable token, or a verified email that just
-        # isn't invited all take the SAME path as an unknown id -- a plain 404, never a 401 that
-        # would confirm a people-restricted share exists at this id at all.
+        # to be on the invite list). Anyone else is told to sign in (401 login_required) if they
+        # have no verified email at all, or that they lack access (403 no_access) once they're
+        # signed in but not on the invite list -- chat.html uses these to tell "sign in" and "you
+        # need access" apart. This does confirm a people-restricted share exists at this id, but
+        # never who owns it or who else (if anyone) is invited.
         if visibility == "people" and not is_owner:
             if not verified_email:
-                raise HTTPException(status_code=404, detail="Not found", headers=no_store)
+                raise HTTPException(status_code=401, detail="login_required", headers=no_store)
             invite_resp = await async_client.get(
                 f"{SUPABASE_URL}/rest/v1/chat_share_invites", headers=ADMIN_HEADERS,
                 params={"share_id": f"eq.{share_id}", "email": f"eq.{verified_email}", "select": "id", "limit": 1}
@@ -9573,7 +9574,7 @@ async def get_public_share(share_id: str, _: None = Depends(rate_limit(60, 60, b
             if invite_resp.status_code >= 400:
                 raise RuntimeError(f"invite check: {invite_resp.status_code} {invite_resp.text[:200]}")
             if not invite_resp.json():
-                raise HTTPException(status_code=404, detail="Not found", headers=no_store)
+                raise HTTPException(status_code=403, detail="no_access", headers=no_store)
 
         snapshot = row.get("snapshot") or {}
         try:

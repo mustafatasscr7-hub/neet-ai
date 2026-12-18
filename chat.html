@@ -1627,11 +1627,25 @@
 
     /* The visibility dropdown reuses .settings-dropdown/.dropdown-trigger/.dropdown-menu/
        .dropdown-option as-is (see renderSharePopover's own comment) -- this just gives it room
-       to be the popover's full width instead of the Settings tab's fixed min-width pill. */
+       to be the popover's full width instead of the Settings tab's fixed min-width pill. It also
+       patches a gap in the shared .dropdown-option rule: being a <button>, it never set its own
+       background, so every option fell back to the browser's default light grey button face
+       under its muted text -- unreadable on this dark card. Fixed here, scoped to this dropdown
+       only, so the Settings tab's own Theme/Font/Language dropdowns (same shared classes) are
+       untouched. */
     .share-visibility-dropdown { position: relative; }
     .share-visibility-dropdown .dropdown-trigger { width: 100%; min-width: 0; }
-    .share-visibility-dropdown .dropdown-menu { left: 0; right: 0; width: auto; }
-    .share-visibility-dropdown .dropdown-option { width: 100%; border: none; text-align: left; font-family: inherit; }
+    .share-visibility-dropdown .dropdown-menu { left: 0; right: 0; width: auto; background: #242424; }
+    .share-visibility-dropdown .dropdown-option { width: 100%; border: none; text-align: left; font-family: inherit; background: transparent; color: #ececec; }
+    .share-visibility-dropdown .dropdown-option:hover { background: #303030; }
+    .share-visibility-dropdown .dropdown-option.selected { color: #4f8ef7; }
+    body.light-mode .share-visibility-dropdown .dropdown-menu { background: #ffffff !important; }
+
+    .share-visibility-option-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .share-visibility-option-title { font-weight: 500; }
+    .share-visibility-option-desc { font-size: 11.5px; font-weight: 400; color: #888; line-height: 1.3; }
+    .share-visibility-dropdown .dropdown-option.selected .share-visibility-option-desc { color: #8fb0e8; }
+    body.light-mode .share-visibility-option-desc { color: #8a8a94 !important; }
 
     @media (max-width: 620px) {
       .share-popover-backdrop.visible { display: block; }
@@ -1664,6 +1678,15 @@
     .share-unavailable-logo { width: 40px; height: 40px; opacity: 0.85; }
     .share-unavailable h2 { font-size: 18px; font-weight: 600; color: #ececec; margin: 0; }
     body.light-mode .share-unavailable h2 { color: #0d0d0d !important; }
+    .share-needs-access-text { font-size: 13px; line-height: 1.5; color: #888; max-width: 420px; margin: 0; }
+    .share-needs-access-text strong { color: #ececec; font-weight: 600; }
+    body.light-mode .share-needs-access-text { color: #6b6b75 !important; }
+    body.light-mode .share-needs-access-text strong { color: #0d0d0d !important; }
+    .share-needs-access-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+    .share-needs-access-secondary { background: transparent; border: 1px solid #333; color: #ececec; }
+    .share-needs-access-secondary:hover { filter: none; background: #1e1e1e; }
+    body.light-mode .share-needs-access-secondary { border-color: #d5d5dd !important; color: #0d0d0d !important; }
+    body.light-mode .share-needs-access-secondary:hover { background: #f0f0f3 !important; }
     .input-wrapper { max-width: 820px; margin: 0 auto; background: #111111; border: 1px solid #2a2a2a; border-radius: 14px; display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; transition: border-color 0.2s; }
     .input-row { display: flex; align-items: flex-end; gap: 8px; width: 100%; }
     @keyframes inputShake { 10%, 90% { transform: translateX(-1px); } 20%, 80% { transform: translateX(2px); } 30%, 50%, 70% { transform: translateX(-4px); } 40%, 60% { transform: translateX(4px); } }
@@ -2483,6 +2506,20 @@
       <img src="/assets/logo.svg" alt="NEET-AI" class="share-unavailable-logo" onerror="this.outerHTML='<span class=&quot;share-unavailable-logo&quot; style=&quot;display:flex;align-items:center;justify-content:center;border-radius:10px;background:#4f8ef7;color:#fff;font-weight:700;font-size:16px;&quot;>N</span>'" />
       <h2>Sign in with the email this chat was shared with</h2>
       <button type="button" class="share-footer-btn" id="shareSignInBtn">Log in</button>
+    </div>
+
+    <!-- Shown instead of #shareUnavailable when the viewer is signed in but their verified
+         email isn't on this people-share's invite list (server returns 403 no_access, see GET
+         /public/shares/{id}) -- distinct from #shareSignInPrompt (which is for logged-out
+         viewers) because here we already know exactly who's signed in and can say so. -->
+    <div class="share-unavailable" id="shareNeedsAccess" style="display:none;">
+      <img src="/assets/logo.svg" alt="NEET-AI" class="share-unavailable-logo" onerror="this.outerHTML='<span class=&quot;share-unavailable-logo&quot; style=&quot;display:flex;align-items:center;justify-content:center;border-radius:10px;background:#4f8ef7;color:#fff;font-weight:700;font-size:16px;&quot;>N</span>'" />
+      <h2>You need access</h2>
+      <p class="share-needs-access-text">You are signed in as <strong id="shareNeedsAccessEmail"></strong>. Ask the owner to invite this email, or switch account.</p>
+      <div class="share-needs-access-actions">
+        <button type="button" class="share-footer-btn share-needs-access-secondary" id="shareNeedsAccessSwitchBtn">Switch account</button>
+        <button type="button" class="share-footer-btn" id="shareNeedsAccessChatsBtn">Go to your chats</button>
+      </div>
     </div>
   </div>
 
@@ -10804,9 +10841,9 @@ function plainTextFromMarkdown(text) {
 
     const SHARE_DIALOG_NOTE = 'Anyone with access can read a copy of this chat up to now. Attachments are not included. Do not share anything you would not post publicly.';
     const SHARE_VISIBILITY_OPTIONS = [
-      { value: 'private', label: 'Private - only you' },
-      { value: 'people', label: 'Specific people - only invited emails' },
-      { value: 'public', label: 'Public - anyone with the link' },
+      { value: 'private', title: 'Private', description: 'Only you can see this chat' },
+      { value: 'people', title: 'Specific people', description: 'Only the emails you invite' },
+      { value: 'public', title: 'Public', description: 'Anyone with the link can view a read-only copy' },
     ];
 
     // 429 is RATE_LIMIT_DETAIL server-side -- generic, technical wording shared across the
@@ -10970,17 +11007,22 @@ function plainTextFromMarkdown(text) {
       const body = document.getElementById('sharePopoverBody');
       if (!s || !body) return;
       const mode = s.share ? s.share.visibility : 'private';
-      const currentLabel = (SHARE_VISIBILITY_OPTIONS.find(o => o.value === mode) || SHARE_VISIBILITY_OPTIONS[0]).label;
+      const current = SHARE_VISIBILITY_OPTIONS.find(o => o.value === mode) || SHARE_VISIBILITY_OPTIONS[0];
       body.innerHTML = `
         <div class="settings-dropdown share-visibility-dropdown" id="shareVisibilityDropdown">
           <button type="button" class="dropdown-trigger" onclick="event.stopPropagation(); toggleShareVisibilityDropdown()">
-            <span class="dropdown-option-label"><span>${escapeHtml(currentLabel)}</span></span>
+            <span class="dropdown-option-label"><span>${escapeHtml(current.title)}</span></span>
             <svg class="dropdown-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
           <div class="dropdown-menu" role="listbox">
             ${SHARE_VISIBILITY_OPTIONS.map(o => `
               <button type="button" class="dropdown-option${o.value === mode ? ' selected' : ''}" role="option" aria-selected="${o.value === mode}" onclick="event.stopPropagation(); chooseShareVisibility('${o.value}')">
-                <span class="dropdown-option-label"><span>${escapeHtml(o.label)}</span></span>
+                <span class="dropdown-option-label">
+                  <span class="share-visibility-option-text">
+                    <span class="share-visibility-option-title">${escapeHtml(o.title)}</span>
+                    <span class="share-visibility-option-desc">${escapeHtml(o.description)}</span>
+                  </span>
+                </span>
                 ${o.value === mode ? '<span class="dropdown-check">✓</span>' : ''}
               </button>
             `).join('')}
@@ -12912,6 +12954,7 @@ function plainTextFromMarkdown(text) {
       document.getElementById('shareFooterBar').style.display = 'none';
       document.getElementById('shareUnavailable').style.display = 'none';
       document.getElementById('shareSignInPrompt').style.display = 'none';
+      document.getElementById('shareNeedsAccess').style.display = 'none';
       document.getElementById('shareLoadingSkeleton').style.display = 'flex';
     }
 
@@ -12920,6 +12963,7 @@ function plainTextFromMarkdown(text) {
       document.getElementById('shareFooterBar').style.display = 'none';
       document.getElementById('inputArea').style.display = 'none';
       document.getElementById('shareSignInPrompt').style.display = 'none';
+      document.getElementById('shareNeedsAccess').style.display = 'none';
       document.getElementById('shareUnavailable').style.display = 'flex';
     }
 
@@ -12933,9 +12977,29 @@ function plainTextFromMarkdown(text) {
       document.getElementById('shareFooterBar').style.display = 'none';
       document.getElementById('inputArea').style.display = 'none';
       document.getElementById('shareUnavailable').style.display = 'none';
+      document.getElementById('shareNeedsAccess').style.display = 'none';
       const btn = document.getElementById('shareSignInBtn');
       btn.onclick = () => { window.location.href = '/login.html?redirect=' + encodeURIComponent(window.location.pathname); };
       document.getElementById('shareSignInPrompt').style.display = 'flex';
+    }
+
+    // Shown when GET /public/shares/{id} returns 403 no_access: the viewer is signed in (unlike
+    // #shareSignInPrompt, which is for logged-out viewers) but their verified email just isn't on
+    // this people-share's invite list. "Switch account" signs out and sends them back through
+    // login with the same ?redirect= so they land back on this exact share URL afterwards.
+    function showShareNeedsAccess(email) {
+      document.getElementById('shareLoadingSkeleton').style.display = 'none';
+      document.getElementById('shareFooterBar').style.display = 'none';
+      document.getElementById('inputArea').style.display = 'none';
+      document.getElementById('shareUnavailable').style.display = 'none';
+      document.getElementById('shareSignInPrompt').style.display = 'none';
+      document.getElementById('shareNeedsAccessEmail').textContent = email || '';
+      document.getElementById('shareNeedsAccessSwitchBtn').onclick = async () => {
+        await client.auth.signOut();
+        window.location.href = '/login.html?redirect=' + encodeURIComponent(window.location.pathname);
+      };
+      document.getElementById('shareNeedsAccessChatsBtn').onclick = () => { window.location.href = '/chat.html'; };
+      document.getElementById('shareNeedsAccess').style.display = 'flex';
     }
 
     function updateShareHeaderTitle(title, updatedAtIso) {
@@ -13037,12 +13101,18 @@ function plainTextFromMarkdown(text) {
         if (session) headers['Authorization'] = 'Bearer ' + session.access_token;
         const res = await fetch(`${API_BASE}/public/shares/${encodeURIComponent(SHARE_ID)}`, { headers });
         if (!res.ok) {
-          // Logged out: offer sign-in as the next step rather than flatly saying "not
-          // available" -- a people-share and a genuinely unknown one are indistinguishable from
-          // this 404 alone (by design), so this is shown for ANY logged-out failure, never a
-          // confirmation that this particular link is (or isn't) restricted. Logged in (with
-          // the wrong email, or it's just gone): the plain unavailable state, no hints either.
-          if (!session) { showShareSignInPrompt(); } else { showShareUnavailable(); }
+          // Logged out and this is a people-share: the server says so with 401 login_required,
+          // so the sign-in prompt is shown -- same prompt a logged-out stranger on an unknown/
+          // revoked link (plain 404) also gets, since there's nothing more useful to tell them.
+          // Logged in but not on the invite list: the server says so with 403 no_access, so we
+          // can name the signed-in email and offer switching account. Anything else (unknown or
+          // revoked id): the plain unavailable state, no hints either.
+          if (!session) { showShareSignInPrompt(); return; }
+          if (res.status === 403) {
+            const data = await res.json().catch(() => ({}));
+            if (data.detail === 'no_access') { showShareNeedsAccess(session.user.email); return; }
+          }
+          showShareUnavailable();
           return;
         }
         const data = await res.json();
