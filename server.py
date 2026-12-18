@@ -37,6 +37,8 @@ from dotenv import load_dotenv
 import os
 import sys
 import sentry_sdk
+from sentry_sdk.integrations.fastapi import FastApiIntegration
+from sentry_sdk.integrations.starlette import StarletteIntegration
 # Windows' default console codepage (cp1252) can't encode plenty of real content this app
 # handles -- Greek unit prefixes like μF, Hindi/Devanagari answers, etc. -- and an unhandled
 # UnicodeEncodeError from a bare print() crashes the request that triggered it. Only matters
@@ -48,20 +50,106 @@ if hasattr(sys.stdout, "reconfigure"):
 load_dotenv()
 
 # Free-tier Sentry project -- captures every unhandled exception across every endpoint
-# automatically (stack trace, request path/method, timing) via the FastAPI/Starlette
-# integrations sentry-sdk auto-enables once it detects both installed, no per-endpoint code
-# needed for this baseline. dsn=None (SENTRY_DSN unset, e.g. local dev) makes every SDK call a
+# automatically (stack trace, request path/method, timing) via the explicit FastAPI/Starlette
+# integrations below. dsn=None (SENTRY_DSN unset, e.g. local dev) makes every SDK call a
 # documented no-op -- confirmed directly, not assumed -- so this is safe to leave in place
-# everywhere, including a machine with no Sentry project configured at all. traces_sample_rate=0
-# deliberately disables performance-transaction tracing (a separate, more limited quota on the
-# free tier from error events) -- this integration is about knowing when something breaks, not
-# profiling latency, which this codebase already does its own way (see the OpenAI warm-up timing
-# above). send_default_pii=False keeps student-identifying request data (cookies, IPs, request
-# bodies containing doubt text) out of events by default, since this is a minor-skewing
-# education product -- an event still carries enough (endpoint, stack trace, the tags/context set
-# explicitly by _alert_all_providers_down below) to actually debug from.
+# everywhere, including a machine with no Sentry project configured at all. traces_sample_rate
+# matches the browser side's (sentry-init.js): 5% of transactions, small enough to stay inside
+# the free-tier performance quota while still giving a representative latency sample.
+# send_default_pii=False and include_local_variables=False keep student-identifying data (cookies,
+# IPs, request bodies containing doubt text, local variable values from a traceback) out of events
+# by default -- before_send below strips what the SDK would otherwise still attach (request body/
+# headers/cookies/query string) and redacts anything that still looks like an email, a bearer/JWT
+# token, an API key or a handful of named fields (message/text/content/answer/question/prompt/
+# password) wherever it shows up in extra data, contexts or breadcrumbs. Both integrations' default
+# failed_request_status_codes (500-599 only) already means a routine HTTPException -- 401/403/404/
+# 422/429, all raised deliberately all over this file -- is never reported as an error event; only
+# a real 5xx or an unhandled exception is. An event still carries enough (endpoint, stack trace, the
+# tags/context set explicitly by _alert_all_providers_down below) to actually debug from.
 SENTRY_DSN = os.getenv("SENTRY_DSN")
-sentry_sdk.init(dsn=SENTRY_DSN, traces_sample_rate=0.0, send_default_pii=False)
+# Railway sets both for every deploy; both are None for a local run, which is fine (environment
+# then falls back to "production" -- matching the browser side -- and a missing release just means
+# Sentry groups events without a release tag instead of per-commit).
+_SENTRY_ENVIRONMENT = os.getenv("RAILWAY_ENVIRONMENT") or "production"
+_SENTRY_RELEASE = os.getenv("RAILWAY_GIT_COMMIT_SHA") or None
+
+_SENTRY_REDACT_FIELDS = {"message", "text", "content", "answer", "question", "prompt", "password"}
+_SENTRY_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_SENTRY_TOKEN_RE = re.compile(r"\bBearer\s+\S+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_SENTRY_APIKEY_RE = re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{10,}\b|\bAIza[0-9A-Za-z_-]{20,}\b")
+
+def _sentry_scrub(value):
+    """Recursively redacts emails/tokens/API keys in strings and drops named sensitive fields
+    (chat/doubt text, passwords) wherever they appear in a Sentry event's extra/context/breadcrumb
+    data -- defense in depth on top of send_default_pii=False and the request-data strip in
+    _sentry_before_send below, since this app's own scope.set_context/set_extra calls are the one
+    place a future change could accidentally attach something sensitive."""
+    if isinstance(value, dict):
+        return {
+            k: "[redacted]" if isinstance(k, str) and k.lower() in _SENTRY_REDACT_FIELDS else _sentry_scrub(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_sentry_scrub(v) for v in value]
+    if isinstance(value, str):
+        value = _SENTRY_EMAIL_RE.sub("[redacted-email]", value)
+        value = _SENTRY_TOKEN_RE.sub("[redacted-token]", value)
+        value = _SENTRY_APIKEY_RE.sub("[redacted-key]", value)
+        return value
+    return value
+
+def _sentry_before_send(event, hint):
+    """Strips the request body/headers/cookies/query string the SDK would otherwise attach to
+    every event, then runs the extra/contexts/breadcrumbs through _sentry_scrub. Never raises --
+    sentry_sdk treats a before_send exception as "drop the event", so a bug here would silently
+    lose error visibility instead of crashing the request that triggered it; matching the fail-open
+    shape this file already uses for SENTRY_DSN/Telegram, that's reported, not hidden."""
+    try:
+        request = event.get("request")
+        if request:
+            request.pop("data", None)
+            request.pop("cookies", None)
+            request.pop("headers", None)
+            request.pop("query_string", None)
+            url = request.get("url")
+            if isinstance(url, str) and "?" in url:
+                request["url"] = url.split("?", 1)[0]
+        if "extra" in event:
+            event["extra"] = _sentry_scrub(event["extra"])
+        if "contexts" in event:
+            event["contexts"] = _sentry_scrub(event["contexts"])
+        for value in event.get("exception", {}).get("values", []):
+            if isinstance(value.get("value"), str):
+                value["value"] = _sentry_scrub(value["value"])
+        # "message" is itself one of the named sensitive fields (a breadcrumb's message is
+        # arbitrary free text -- console/network breadcrumbs are disabled client-side, but a
+        # future server-side breadcrumb could still carry one), so it's fully redacted rather than
+        # just regex-scrubbed like the context/extra string values above.
+        for crumb in event.get("breadcrumbs", {}).get("values", []):
+            if isinstance(crumb.get("message"), str):
+                crumb["message"] = "[redacted]"
+            if isinstance(crumb.get("data"), dict):
+                crumb["data"] = _sentry_scrub(crumb["data"])
+        if isinstance(event.get("message"), str):
+            event["message"] = "[redacted]"
+        logentry = event.get("logentry")
+        if isinstance(logentry, dict) and isinstance(logentry.get("message"), str):
+            logentry["message"] = "[redacted]"
+        return event
+    except Exception as scrub_err:
+        print(f"SENTRY BEFORE_SEND FAILED (event dropped, non-fatal): {scrub_err}", flush=True)
+        return None
+
+sentry_sdk.init(
+    dsn=SENTRY_DSN,
+    environment=_SENTRY_ENVIRONMENT,
+    release=_SENTRY_RELEASE,
+    traces_sample_rate=0.05,
+    send_default_pii=False,
+    include_local_variables=False,
+    before_send=_sentry_before_send,
+    integrations=[StarletteIntegration(), FastApiIntegration()],
+)
 
 # Reused across every request instead of opening a fresh connection per call. httpx's
 # connection pool keeps the underlying TCP/TLS connection to Supabase warm between calls --
@@ -10988,6 +11076,14 @@ def _admin_count(params):
 @app.post("/admin/verify")
 async def admin_verify(_: None = Depends(verify_admin)):
     return {"ok": True}
+
+# Manual end-to-end check that a real event reaches the Sentry project, nothing more -- raises
+# unconditionally so the unhandled-exception path (the one every other endpoint relies on for its
+# own error reporting) is what's actually being exercised, not a separate capture_exception call.
+# Admin-gated since it's meant to be hit by hand, not by anything automated.
+@app.get("/admin/sentry-test")
+async def admin_sentry_test(_: None = Depends(verify_admin)):
+    raise RuntimeError("Sentry test exception (admin-triggered via GET /admin/sentry-test, not a real failure)")
 
 # Called only from admin_set_user_plan below, only on a student's genuine first-ever transition
 # into a paid plan. Looks for a pending referral where this student is the referred party, and

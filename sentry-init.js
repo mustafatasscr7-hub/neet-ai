@@ -1,0 +1,233 @@
+// Shared Sentry setup for every page (user-facing, admin and contractor). Loaded right after
+// sentry-bundle.min.js (a vendored, pinned copy of Sentry's own CDN bundle -- vendored instead of
+// pointed at browser.sentry-cdn.com because that host isn't in vercel.json's script-src allowlist,
+// and vendoring also means the SDK itself never depends on a third-party CDN being reachable; only
+// the actual event upload, to the DSN's own ingest host, is external, and that's allowlisted in
+// connect-src below).
+//
+// window.Sentry is undefined if sentry-bundle.min.js didn't load for any reason (CSP block, ad
+// blocker, offline first load before the service worker/cache has it). Every helper below checks
+// for that and no-ops instead of throwing, and this file is loaded before anything else touches
+// the page, so a missing Sentry never breaks or delays the rest of the site.
+(function () {
+  "use strict";
+
+  // Bumped by hand to the commit actually being deployed (see the repo's own release process) --
+  // there's no build step here to inject it automatically. Falls back to no release tag rather
+  // than a stale one if this ever drifts, which only affects how Sentry groups events by deploy,
+  // nothing user-facing.
+  var RELEASE = "fd1ef7016745bfe3c0d955202d0b9b4c164bfbb5"; // pragma: allowlist secret -- a git commit sha, not a credential
+
+  var DSN = "https://7092525c27d5abde0daaed70a71bc553@o4512124002762752.ingest.de.sentry.io/4512624702586960";
+  var API_ORIGIN = "https://neet-ai-production.up.railway.app";
+
+  // Any field with one of these names is dropped outright wherever it shows up in extra/context/
+  // breadcrumb data -- these are exactly the shapes a doubt, an answer or a login field take
+  // across this app's own payloads, so no actual chat/account content ever reaches an event even
+  // if some future call site attaches one of these as a tag or extra by mistake.
+  var SENSITIVE_KEYS = ["message", "text", "content", "answer", "question", "prompt", "password"];
+  var EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+  var PHONE_RE = /(?:\+?\d[\d\s-]{7,}\d)/g;
+  var TOKEN_RE = /Bearer\s+[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+
+  function scrubString(s) {
+    return String(s)
+      .replace(TOKEN_RE, "[redacted-token]")
+      .replace(EMAIL_RE, "[redacted-email]")
+      .replace(PHONE_RE, "[redacted-phone]");
+  }
+
+  function scrub(value) {
+    if (value == null) return value;
+    if (Array.isArray(value)) return value.map(scrub);
+    if (typeof value === "object") {
+      var out = {};
+      for (var k in value) {
+        if (!Object.prototype.hasOwnProperty.call(value, k)) continue;
+        out[k] = SENSITIVE_KEYS.indexOf(k.toLowerCase()) !== -1 ? "[redacted]" : scrub(value[k]);
+      }
+      return out;
+    }
+    if (typeof value === "string") return scrubString(value);
+    return value;
+  }
+
+  function stripUrl(url) {
+    if (typeof url !== "string") return url;
+    return url.split("?")[0];
+  }
+
+  // Deterministic but one-way enough that the raw id never travels as-is -- this isn't a security
+  // boundary (user ids aren't secret), it's just what "anonymous hash" means for Sentry's "user"
+  // field: identifies the same student across events without the id being readable at a glance in
+  // the Sentry UI, and with no email/name/phone ever attached alongside it.
+  function hashId(id) {
+    var h = 0;
+    for (var i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0;
+    return "u" + Math.abs(h).toString(36);
+  }
+
+  function pageName() {
+    var path = window.location.pathname;
+    if (/^\/share\//.test(path)) return "share";
+    var file = path.split("/").pop();
+    return (file || "index").replace(/\.html$/, "") || "index";
+  }
+
+  function knownPlan() {
+    try { return localStorage.getItem("lastKnownPlan") || undefined; } catch (e) { return undefined; }
+  }
+
+  var SHARE_MODE = /^\/share\//.test(window.location.pathname);
+
+  var HAS_SENTRY = !!window.Sentry;
+
+  if (HAS_SENTRY) {
+    try {
+      Sentry.init({
+        dsn: DSN,
+        environment: "production",
+        release: RELEASE || undefined,
+        sendDefaultPii: false,
+        tracesSampleRate: 0.05,
+        // bundle.tracing.min.js (the variant loaded here) never ships Replay or Feedback code at
+        // all, so there's nothing to disable there; this only turns off the one default
+        // integration that *is* present and does capture page activity (console calls, raw fetch/
+        // xhr events) -- kept to dom clicks and history navigation, which carry no request/response
+        // content.
+        integrations: function (defaults) {
+          return defaults
+            .filter(function (i) { return i.name !== "Breadcrumbs"; })
+            .concat([Sentry.breadcrumbsIntegration({ console: false, fetch: false, xhr: false, dom: true, history: true, sentry: true })]);
+        },
+        ignoreErrors: [
+          /ResizeObserver loop/i,
+          /Failed to fetch/i,
+          /NetworkError when attempting to fetch resource/i,
+          /Load failed/i,
+          /The user aborted a request/i,
+          /AbortError/i,
+          "Script error.",
+        ],
+        denyUrls: [
+          /^chrome-extension:\/\//i,
+          /^moz-extension:\/\//i,
+          /^safari-extension:\/\//i,
+          /^extension:\/\//i,
+        ],
+        beforeBreadcrumb: function (breadcrumb) {
+          if (!breadcrumb) return breadcrumb;
+          if (breadcrumb.category === "console" || breadcrumb.category === "fetch" || breadcrumb.category === "xhr") return null;
+          if (breadcrumb.data) breadcrumb.data = scrub(breadcrumb.data);
+          if (breadcrumb.message) breadcrumb.message = scrubString(breadcrumb.message);
+          return breadcrumb;
+        },
+        beforeSend: function (event) {
+          if (event.request) {
+            delete event.request.data;
+            delete event.request.cookies;
+            delete event.request.headers;
+            delete event.request.query_string;
+            if (event.request.url) event.request.url = stripUrl(event.request.url);
+          }
+          if (event.extra) event.extra = scrub(event.extra);
+          if (event.contexts) event.contexts = scrub(event.contexts);
+          if (event.message) event.message = scrubString(event.message);
+          if (event.exception && event.exception.values) {
+            event.exception.values.forEach(function (v) {
+              if (v && v.value) v.value = scrubString(v.value);
+            });
+          }
+          if (event.breadcrumbs && event.breadcrumbs.values) {
+            event.breadcrumbs.values.forEach(function (b) {
+              if (b.data) b.data = scrub(b.data);
+              if (b.message) b.message = scrubString(b.message);
+            });
+          }
+          return event;
+        },
+      });
+
+      Sentry.setTag("page", pageName());
+      var plan = knownPlan();
+      if (plan) Sentry.setTag("plan", plan);
+      if (SHARE_MODE) Sentry.setTag("share_mode", "true");
+    } catch (e) { /* must never break the page */ }
+  }
+
+  // Called from each page's own auth code once a real session is known (see chat.html's
+  // client.auth.getSession() handler) -- never automatic, since sentry-init.js runs before any
+  // page has looked up its session.
+  window.__sentrySetUser = function (userId) {
+    if (!HAS_SENTRY || !userId) return;
+    try { Sentry.setUser({ id: hashId(String(userId)) }); } catch (e) {}
+  };
+
+  window.__sentryTest = function () {
+    if (!HAS_SENTRY) { console.warn("Sentry is not loaded on this page."); return; }
+    try { Sentry.captureException(new Error("Sentry test exception (manual trigger via window.__sentryTest())")); } catch (e) {}
+  };
+
+  // Failed API call: status + endpoint path only, never the response body or the request that
+  // caused it. Fired by the fetch wrapper below for every non-2xx response from the API origin,
+  // so no page needs its own call site for this.
+  window.__sentryCaptureApiError = function (endpoint, status) {
+    if (!HAS_SENTRY) return;
+    try {
+      Sentry.withScope(function (scope) {
+        scope.setTag("endpoint", endpoint);
+        scope.setTag("status", String(status));
+        scope.setLevel("warning");
+        Sentry.captureMessage("API call failed: " + endpoint);
+      });
+    } catch (e) {}
+  };
+
+  // Sync/share failures that are today caught and swallowed silently (retried next tick, or just
+  // left stale) -- area names the feature (e.g. "chat_sync", "share_list"), never any chat/share
+  // content. err is whatever the catch block already has; only its message/name travel, same as
+  // any other captured exception.
+  window.__sentryCaptureHandled = function (err, area) {
+    if (!HAS_SENTRY) return;
+    try {
+      Sentry.withScope(function (scope) {
+        if (area) scope.setTag("area", area);
+        scope.setLevel("warning");
+        Sentry.captureException(err instanceof Error ? err : new Error(String(err)));
+      });
+    } catch (e) {}
+  };
+
+  // Math/diagram rendering crash -- rendererName only (e.g. "katex"), never the formula or
+  // question text that was being rendered.
+  window.__sentryCaptureRenderer = function (rendererName, err) {
+    if (!HAS_SENTRY) return;
+    try {
+      Sentry.withScope(function (scope) {
+        scope.setTag("renderer", rendererName);
+        scope.setLevel("warning");
+        Sentry.captureException(err instanceof Error ? err : new Error("Renderer crash: " + rendererName));
+      });
+    } catch (e) {}
+  };
+
+  // Generic failed-API-call capture, independent of any particular page's own fetch call sites.
+  // Composes fine with api-device.js's own fetch wrap (loaded after this on the pages that have
+  // it) -- each wrapper closes over whatever window.fetch already was when it ran and reassigns
+  // it, so it doesn't matter which one wraps first.
+  if (typeof window.fetch === "function") {
+    var nativeFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      var url = typeof input === "string" ? input : (input && input.url) || "";
+      var isApi = url.indexOf(API_ORIGIN + "/") === 0;
+      var result = nativeFetch(input, init);
+      if (isApi) {
+        result = result.then(function (res) {
+          if (!res.ok) window.__sentryCaptureApiError(stripUrl(url.slice(API_ORIGIN.length)), res.status);
+          return res;
+        });
+      }
+      return result;
+    };
+  }
+})();
