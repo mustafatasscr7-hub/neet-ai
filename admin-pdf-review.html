@@ -110,6 +110,8 @@
   .nf-badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #4f8ef720; color: #4f8ef7; }
   .nf-note { font-size: 12px; line-height: 1.5; padding: 10px 12px; border-radius: 8px; background: #4f8ef714; border: 1px solid #4f8ef750; color: #ececec; margin: 10px 0 12px; white-space: pre-wrap; }
   .nf-note b { color: #4f8ef7; }
+  .nf-fix-count { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #4f8ef720; color: #4f8ef7; margin-top: 8px; }
+  .nf-fix-count-strong { background: #4f8ef7; color: #0d0d0d; }
   .nf-mock-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: #111; border: 1px solid #1e1e1e; border-radius: 8px; padding: 10px 14px; margin-bottom: 8px; cursor: pointer; font-size: 13px; }
   .nf-mock-row:hover { border-color: #4f8ef750; }
   .nf-mock-row-counts { font-size: 11px; color: #888; }
@@ -4069,6 +4071,7 @@
           <span class="q-number">${mockQNumberLabel(r.mock_position)}</span>
           <span class="nf-badge">Needs fix</span>
         </div>
+        ${r.fix_count ? `<div class="nf-fix-count${r.fix_count >= 2 ? ' nf-fix-count-strong' : ''}">Sent for fix ${r.fix_count} time${r.fix_count === 1 ? '' : 's'}</div>` : ''}
         <div class="nf-note"><b>Reviewer's note:</b> ${escapeHtml(r.review_note || '(no note)')}</div>
         <div class="q-meta-grid" style="margin-bottom:10px;">
           <div class="q-field"><label>Subject</label>

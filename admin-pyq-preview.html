@@ -197,6 +197,11 @@
     .q-upload-meta { color: #555; }
     .q-uploader-tag { color: #555; font-style: italic; }
     .q-manual-mock-tag { color: #4f8ef7; font-weight: 600; }
+    /* Resubmitted-after-fix badge -- blue accent, same formula as q-manual-mock-tag/q-auto-badge. */
+    .q-resubmit-badge { font-size: 11px; padding: 3px 9px; border-radius: 20px; font-weight: 600; background: #4f8ef720; color: #4f8ef7; margin-right: 6px; }
+    .q-resubmit-note { background: #4f8ef712; border-color: #4f8ef740; color: #93c5fd; }
+    .q-resubmit-note b { color: #4f8ef7; }
+    .q-needsfix-info { margin-top: 8px; font-size: 11px; color: #888; }
     .q-warn { font-size: 11px; padding: 3px 9px; border-radius: 20px; font-weight: 600; background: #f59e0b1c; color: #f5b445; text-decoration: none; }
     a.q-warn:hover { text-decoration: underline; }
 
@@ -1576,7 +1581,10 @@
       const batchId = document.getElementById('filterBatch').value;
       const uploadedDate = document.getElementById('filterUploadedDate').value;
       const language = document.getElementById('filterLanguage').value;
-      if (reviewStatus) params.set('review_status', reviewStatus);
+      // 'resubmitted' is a pseudo review_status -- a real pending row with resubmitted_at set,
+      // not its own status column value -- so it maps to the resubmitted=true filter instead.
+      if (reviewStatus === 'resubmitted') params.set('resubmitted', 'true');
+      else if (reviewStatus) params.set('review_status', reviewStatus);
       if (uploaderName) params.set('uploader_name', uploaderName);
       if (batchId) params.set('batch_id', batchId);
       if (uploadedDate) params.set('uploaded_date', uploadedDate);
@@ -2012,6 +2020,7 @@
     }
 
     async function reviewApprove(id, btnEl) {
+      const originalLabel = btnEl.textContent;
       btnEl.disabled = true;
       btnEl.textContent = 'Approving...';
       const result = await postReview([id], 'approved');
@@ -2019,7 +2028,7 @@
       if (result.error) {
         alert('Approve failed: ' + result.error);
         btnEl.disabled = false;
-        btnEl.textContent = 'Approve for students';
+        btnEl.textContent = originalLabel;
         return;
       }
       applyReviewResult(result.updated);
@@ -2563,7 +2572,7 @@
     // server.py and subjectForPosition in mock-question-add.js (same fixed layout, duplicated
     // client-side the same way those two already duplicate it rather than share it over a call).
     const MOCK_POSITION_RANGES = { Physics: [1, 45], Chemistry: [46, 90], Biology: [91, 180] };
-    const MOCK_SCOPE_STATUS_LABELS = { '': 'All', approved: 'Approved', pending: 'Pending', needs_fix: 'Needs fix', rejected: 'Rejected' };
+    const MOCK_SCOPE_STATUS_LABELS = { '': 'All', approved: 'Approved', pending: 'Pending', needs_fix: 'Needs fix', rejected: 'Rejected', resubmitted: 'Resubmitted' };
 
     // Four small counts (mock_name + optional subject, one per review_status) for the scoped
     // status buttons -- no new backend endpoint, /admin/pyq-search already supports every filter
@@ -2630,7 +2639,21 @@
       return data.total || 0;
     }
 
-    // Re-fetches the four scoped status counts only when the mock/subject scope actually
+    // Resubmitted-after-fix count -- questions.resubmitted_at not null (always still pending too,
+    // so this doesn't add to the "All" total, it's a separate cut across the same rows). Returns
+    // 0 pre-migration: the server short-circuits rather than erroring on the unknown column.
+    async function fetchMockScopeResubmittedTotal(mockName, subject) {
+      const params = new URLSearchParams({ mock_name: mockName, resubmitted: 'true', page: '1' });
+      if (subject) params.set('subject', subject);
+      const res = await fetch(`${API_BASE}/admin/pyq-search?${params.toString()}`, { headers: authHeaders() });
+      if (res.status === 401) throw new Error('unauthorized');
+      if (!res.ok) throw new Error(await describeHttpError(res));
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      return data.total || 0;
+    }
+
+    // Re-fetches the five scoped status counts only when the mock/subject scope actually
     // changed (or `force`, after an approve/reject/add/delete changes the underlying numbers
     // without changing the scope itself) -- called from loadResults() on every list refresh, so
     // paging/searching within the same scope stays a single cheap re-render.
@@ -2647,10 +2670,11 @@
       mockScopeCountsKey = key;
       mockScopeCountsError = null;
       try {
-        const [pending, approved, needs_fix, rejected] = await Promise.all(
-          ['pending', 'approved', 'needs_fix', 'rejected'].map(s => fetchMockScopeStatusTotal(mockName, subject, s))
-        );
-        mockScopeCounts = { pending, approved, needs_fix, rejected };
+        const [pending, approved, needs_fix, rejected, resubmitted] = await Promise.all([
+          ...['pending', 'approved', 'needs_fix', 'rejected'].map(s => fetchMockScopeStatusTotal(mockName, subject, s)),
+          fetchMockScopeResubmittedTotal(mockName, subject),
+        ]);
+        mockScopeCounts = { pending, approved, needs_fix, rejected, resubmitted };
       } catch (e) {
         if (e.message === 'unauthorized') return logout();
         mockScopeCounts = null;
@@ -2716,7 +2740,8 @@
         const pill = (value, label, count) =>
           `<span class="status-pill${status === value ? ' active' : ''}" onclick="setMockScopeStatus('${value}')">${escapeHtml(label)} <span class="status-pill-num">${count}</span></span>`;
         row.innerHTML = pill('', 'All', all) + pill('approved', 'Approved', c.approved) + pill('pending', 'Pending', c.pending)
-          + pill('needs_fix', 'Needs fix', c.needs_fix) + pill('rejected', 'Rejected', c.rejected);
+          + pill('needs_fix', 'Needs fix', c.needs_fix) + pill('rejected', 'Rejected', c.rejected)
+          + pill('resubmitted', 'Resubmitted', c.resubmitted || 0);
       }
 
       const gaps = mockScopeMissingPositions(mockName, subject);
@@ -2918,8 +2943,31 @@
         return `<div class="q-review-note q-reject-note"><b>Rejected${when ? ' · ' + escapeHtml(when) : ''}:</b> ${escapeHtml(q.reject_reason)}</div>`;
       }
       if (!q.review_note || q.review_status === 'approved') return '';
+      // Resubmitted pending rows get the richer resubmitBadgeHtml() block instead (badge + time +
+      // fix count + this same note), so this generic line is skipped there to avoid showing the
+      // note twice.
+      if (q.review_status === 'pending' && q.resubmitted_at) return '';
       const label = q.review_status === 'pending' ? 'Fixed by contractor -- your note was:' : 'Sent back:';
       return `<div class="q-review-note"><b>${label}</b> ${escapeHtml(q.review_note)}</div>`;
+    }
+
+    // Blue "Resubmitted after fix" block for a pending row that just came back from a contractor
+    // (or admin) fix -- resubmitted_at is cleared the next time admin approves/rejects/sends it
+    // back again, so this only ever shows while a decision is genuinely still outstanding.
+    function resubmitBadgeHtml(q) {
+      if (q.review_status !== 'pending' || !q.resubmitted_at) return '';
+      const when = new Date(q.resubmitted_at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+      const times = q.fix_count || 1;
+      const noteLine = q.review_note ? `<br><b>Earlier note:</b> ${escapeHtml(q.review_note)}` : '';
+      return `<div class="q-review-note q-resubmit-note"><span class="q-resubmit-badge">Resubmitted after fix</span>${escapeHtml(when)} &middot; Sent for fix ${times} time${times === 1 ? '' : 's'}${noteLine}</div>`;
+    }
+
+    // Small informational line on a needs_fix card -- tells admin this one is already sitting in
+    // the contractor's (or their own admin-pdf-review.html) queue, not something to act on again.
+    function needsFixInfoHtml(q) {
+      if (q.review_status !== 'needs_fix') return '';
+      const times = q.fix_count || 1;
+      return `<div class="q-needsfix-info">Sent for fix ${times} time${times === 1 ? '' : 's'} &middot; Waiting for contractor</div>`;
     }
 
     function rejectBoxHtml(q) {
@@ -3634,6 +3682,8 @@
           ${q.diagram_url ? `<img class="q-diagram-img" src="${escapeHtml(q.diagram_url)}">` : ''}
           <div class="q-options">${opts}</div>
           ${reviewNoteHtml(q)}
+          ${resubmitBadgeHtml(q)}
+          ${needsFixInfoHtml(q)}
           <div class="q-admin-bar">
             <span class="q-admin-id">${escapeHtml(q.id)}</span>
             ${!minimalActions && q.source === 'mock' && q.mock_position != null ? `
@@ -3644,11 +3694,12 @@
             ${reviewWarningsHtml(q)}
             ${autoReasonChipsHtml(q)}
             ${minimalActions || q.review_status === 'rejected' ? '' : `<button class="q-edit-btn" onclick="startEdit('${q.id}')">Edit</button>`}
-            ${waiting ? `<button class="q-approve-btn" onclick="reviewApprove('${q.id}', this)">Approve for students</button>` : ''}
+            ${waiting ? `<button class="q-approve-btn" onclick="reviewApprove('${q.id}', this)">${q.resubmitted_at ? 'Approve fixed question' : 'Approve for students'}</button>` : ''}
             ${reviewMode && !waiting ? `<button class="q-approve-btn" onclick="approveQuestion('${q.id}', this)">Approve</button>` : ''}
+            ${reviewActions && q.review_status === 'rejected' ? `<button class="q-approve-btn" onclick="reviewApprove('${q.id}', this)">Approve</button>` : ''}
             ${reviewActions && q.review_status === 'rejected' ? `<button class="q-approve-btn" onclick="restoreQuestion('${q.id}', this)">Restore</button>` : ''}
             ${reviewActions && q.review_status === 'approved' && q.auto_approved ? `<button class="q-edit-btn" onclick="unapproveQuestion('${q.id}', this)">Unapprove</button>` : ''}
-            ${reviewActions && q.review_status && q.review_status !== 'rejected' && !noteOpenIds.has(q.id) && !rejectOpenIds.has(q.id) ? `<button class="q-fix-btn" onclick="openNeedsFix('${q.id}')">Needs fix</button>` : ''}
+            ${reviewActions && q.review_status && !noteOpenIds.has(q.id) && !rejectOpenIds.has(q.id) ? `<button class="q-fix-btn" onclick="openNeedsFix('${q.id}')">${(q.review_status === 'rejected' || q.resubmitted_at) ? 'Send back for fix' : 'Needs fix'}</button>` : ''}
             ${reviewActions && q.review_status !== 'rejected' && !noteOpenIds.has(q.id) && !rejectOpenIds.has(q.id) ? `<button class="q-reject-btn" onclick="openReject('${q.id}')">Reject (error)</button>` : ''}
             ${dupSelect && q.review_status !== 'rejected' && !dupRejectOpenIds.has(q.id) ? `<button class="q-reject-btn" onclick="openDupReject('${q.id}')">Reject (duplicate)</button>` : ''}
             ${minimalActions || q.review_status === 'rejected' ? '' : `<button class="q-delete-btn" onclick="deleteQuestion('${q.id}', this)">Delete</button>`}

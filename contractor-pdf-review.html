@@ -160,6 +160,10 @@
   .fix-badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #f9731620; color: #fb923c; margin-bottom: 10px; }
   .fix-note { font-size: 12px; line-height: 1.5; padding: 10px 12px; border-radius: 8px; background: #f9731614; border: 1px solid #f9731650; color: #fdba74; margin-bottom: 12px; white-space: pre-wrap; }
   .fix-note b { color: #fb923c; }
+  .fix-count-badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #4f8ef720; color: #4f8ef7; margin-bottom: 10px; margin-left: 6px; }
+  .fix-count-badge-strong { background: #4f8ef7; color: #0d0d0d; }
+  .fix-resubmitted-badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #4f8ef7; color: #0d0d0d; margin-bottom: 10px; }
+  .fix-waiting-chip { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #4f8ef720; color: #4f8ef7; margin-left: 8px; }
   /* Rejected by admin -- read-only, same block shell as a fix card, red family like the gate error. */
   .rejected-note { font-size: 12px; line-height: 1.5; padding: 10px 12px; border-radius: 8px; background: #ef444414; border: 1px solid #ef444450; color: #f87171; margin-bottom: 12px; white-space: pre-wrap; }
   .rejected-note b { color: #ef4444; }
@@ -2523,6 +2527,7 @@
   const FIX_IMAGE_FIELDS = [['diagram_url', 'Question image'], ['option_a_diagram_url', 'Option A image'],
     ['option_b_diagram_url', 'Option B image'], ['option_c_diagram_url', 'Option C image'], ['option_d_diagram_url', 'Option D image']];
   let fixListPendingCount = 0; // from the server, kept around so insert/remove/save can rebuild the summary line without refetching
+  let fixListResubmittedCount = 0; // pending rows this contractor has fixed and sent back, still awaiting an admin decision
 
   // Unsaved "Add question above/below" cards on the Needs fix queue -- client-only pseudo-rows,
   // never a real DB row until saveUnsavedFixCard succeeds. mockUnsavedFixCards is the durable
@@ -2587,10 +2592,11 @@
   }
 
   function renderFixListSummaryLine() {
-    const realCount = fixRows.filter(r => !r._unsaved).length;
+    const realCount = fixRows.filter(r => !r._unsaved && !r._justResubmitted).length;
     const unsavedSuffix = mockUnsavedFixCards.length ? ` · ${mockUnsavedFixCards.length} unsaved` : '';
-    document.getElementById('fixListSummary').textContent =
-      `${realCount} to fix · ${fixListPendingCount} of your uploads waiting for review${unsavedSuffix}`;
+    const waitingChip = fixListResubmittedCount ? `<span class="fix-waiting-chip">Waiting for review ${fixListResubmittedCount}</span>` : '';
+    document.getElementById('fixListSummary').innerHTML =
+      `${realCount} to fix &middot; ${fixListPendingCount} of your uploads waiting for review${unsavedSuffix}${waitingChip}`;
   }
 
   function mqaFixDraftKey(mockName) { return MQA_UNSAVED_FIX_PREFIX + encodeURIComponent(mockName); }
@@ -2734,6 +2740,7 @@
       fixImages = {};
       fixRows.forEach(r => { if (!r._unsaved) fixImages[r.id] = Object.fromEntries(FIX_IMAGE_FIELDS.map(([f]) => [f, r[f] || null])); });
       fixListPendingCount = data.pending_count;
+      fixListResubmittedCount = data.resubmitted_count || 0;
       populateMockFilter('fixListMockFilter', fixRows);
       renderFixList();
     } catch (e) {
@@ -2743,10 +2750,11 @@
 
   function updateFixButton() {
     const btn = document.getElementById('fixListBtn');
-    // A _justAdded row (insertAddedFixRow) is pending, not needs_fix, and an _unsaved card isn't
-    // a real row at all yet -- neither should inflate the badge that's supposed to tell the
-    // contractor how many real fixes are outstanding.
-    const realCount = fixRows.filter(r => !r._justAdded && !r._unsaved).length;
+    // A _justAdded row (insertAddedFixRow) is pending, not needs_fix, an _unsaved card isn't a
+    // real row at all yet, and a _justResubmitted card was just sent back (also pending now) --
+    // none of the three should inflate the badge that's supposed to tell the contractor how many
+    // real fixes are outstanding.
+    const realCount = fixRows.filter(r => !r._justAdded && !r._unsaved && !r._justResubmitted).length;
     btn.textContent = realCount ? `Needs fix (${realCount})` : 'Needs fix';
     btn.classList.toggle('has-fixes', realCount > 0);
   }
@@ -2904,8 +2912,22 @@
       </div>`;
   }
 
+  // A card that was just resubmitted (saveFix succeeded) stays in the list in this read-only
+  // shape instead of vanishing, so the contractor sees confirmation of what they just sent back
+  // rather than the row abruptly disappearing. It leaves for good the next time the Needs fix
+  // list is reopened (loadFixList() re-fetches needs_fix rows only, and this one no longer is).
+  function resubmittedFixCardHtml(r) {
+    return `
+      <div class="q-block" id="fix-card-${r.id}">
+        ${r.source === 'mock' ? `<div style="font-size:11px;color:#888;margin-bottom:6px;">Mock: ${escapeHtml(r.mock_name || '')}${r.mock_position != null ? ' · position ' + r.mock_position : ''}</div>` : ''}
+        <span class="fix-resubmitted-badge">Resubmitted - waiting for review</span>
+        <div class="q-text" style="margin-top:6px;">${escapeHtml(r.question || '')}</div>
+      </div>`;
+  }
+
   function fixCardHtml(r) {
     if (r._unsaved) return unsavedFixCardHtml(r);
+    if (r._justResubmitted) return resubmittedFixCardHtml(r);
     const textField = (field, label, rows) => `
       <div class="q-field">
         <div class="q-field-label-row"><label>${label}</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
@@ -2913,11 +2935,13 @@
         <div class="math-preview" id="fix-${field}-${r.id}-preview"></div>
       </div>`;
     const answer = String(r.correct_answer || '').trim().toUpperCase();
+    const fixCount = r.fix_count || 0;
     return `
       <div class="q-block" id="fix-card-${r.id}">
         ${r.source === 'mock' ? `<div style="font-size:11px;color:#888;margin-bottom:6px;">Mock: ${escapeHtml(r.mock_name || '')}${r.mock_position != null ? ' · position ' + r.mock_position : ''}</div>` : ''}
         ${r._justAdded ? '<div class="q-just-added-note">Shown because it was just added -- it is pending, not actually needs_fix. This note clears once you reopen the Needs fix list.</div>' : `
         <span class="fix-badge">Needs fix</span>
+        ${fixCount ? `<span class="fix-count-badge${fixCount >= 2 ? ' fix-count-badge-strong' : ''}">Sent for fix ${fixCount} time${fixCount === 1 ? '' : 's'}</span>` : ''}
         <div class="fix-note"><b>Reviewer's note:</b> ${escapeHtml(r.review_note || '(no note)')}</div>`}
         <div class="q-meta-grid" style="grid-template-columns: 1fr 1fr 90px 90px; margin-bottom:10px;">
           <div class="q-field"><label>Subject</label>
@@ -3053,11 +3077,15 @@
         btnEl.textContent = 'Save fix & send for review';
         return;
       }
-      fixRows = fixRows.filter(r => r.id !== id);
+      // Stays in fixRows, marked resubmitted, instead of being removed -- so the contractor sees
+      // confirmation of what they just sent back rather than the card abruptly vanishing. It's
+      // gone for good the next time the list is actually reopened (loadFixList() only ever
+      // fetches needs_fix rows, and this one no longer is).
+      const row = fixRows.find(r => r.id === id);
+      if (row) { row._justResubmitted = true; row.question = fields.question; }
       delete fixImages[id];
+      fixListResubmittedCount += 1;
       renderFixList();
-      const summary = document.getElementById('fixListSummary');
-      summary.textContent = `Sent for review. ${fixRows.length} left to fix.`;
     } catch (e) {
       msgEl.textContent = 'Save failed — check connection.';
       msgEl.className = 'q-dup-warning block';

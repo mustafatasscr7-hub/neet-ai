@@ -11263,6 +11263,8 @@ async def _pyq_full_select_fields() -> str:
     )
     if await _pyq_auto_columns_exist():
         fields += ",auto_pass,auto_reasons,auto_approved,auto_sampled"
+    if await _pyq_fix_cycle_columns_exist():
+        fields += ",fix_count,resubmitted_at,last_fix_at"
     return fields
 
 @app.get("/admin/pyq-search")
@@ -11284,6 +11286,7 @@ async def admin_pyq_search(
     warnings: bool = False,
     auto_pass: str = None,
     language: str = None,
+    resubmitted: str = None,
     page: int = 1,
     sort_by: str = "id",
     sort_dir: str = "asc",
@@ -11291,6 +11294,13 @@ async def admin_pyq_search(
     _: None = Depends(verify_admin)
 ):
     try:
+        # Mock-review "Resubmitted" pill -- questions.resubmitted_at is not null, i.e. a
+        # contractor (or admin) fix landed back on this row and it's waiting for a decision
+        # again. Short-circuits to an empty, zero-total result pre-migration rather than letting
+        # PostgREST 400 on the unknown column -- the pill then correctly reads 0 until
+        # pyq_fix_cycle.sql has run.
+        if resubmitted == "true" and not await _pyq_fix_cycle_columns_exist():
+            return {"rows": [], "total": 0, "page": page, "page_size": 50}
         page = max(1, page)
         page_size = 50
         offset = (page - 1) * page_size
@@ -11326,6 +11336,8 @@ async def admin_pyq_search(
             params["auto_pass"] = f"eq.{auto_pass}"
         if language in ("en", "hi"):
             params["language"] = f"eq.{language}"
+        if resubmitted == "true":
+            params["resubmitted_at"] = "not.is.null"
         if reviewed in ("true", "false"):
             params["reviewed"] = f"eq.{reviewed}"
         if review_status in PYQ_REVIEW_STATUSES:
@@ -11815,6 +11827,30 @@ class PyqReviewRequest(BaseModel):
     status: str  # "approved" or "needs_fix"
     note: Optional[str] = None
 
+# ---------- Fix-cycle tracking (pyq_fix_cycle.sql) ----------
+# fix_count/resubmitted_at/last_fix_at on the pyq table (shared by pyq and mock rows) -- see
+# pyq_fix_cycle.sql's own header for what each column means. Every call site below must degrade
+# gracefully until that SQL has run: _pyq_fix_cycle_columns_exist() gates whether these columns
+# are touched at all, so approve/needs-fix/reject/fix keep working exactly as before on a
+# pre-migration database instead of 400ing on an unknown column.
+_PYQ_FIX_CYCLE_COLUMNS_STATE = {"exists": False}
+
+async def _pyq_fix_cycle_columns_exist() -> bool:
+    """Whether pyq_fix_cycle.sql has been run yet. Cached once true (a migration is never
+    un-run); re-checked on every call otherwise so the feature starts working the moment it's
+    applied, with no restart needed -- same pattern as _pyq_auto_columns_exist."""
+    if _PYQ_FIX_CYCLE_COLUMNS_STATE["exists"]:
+        return True
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+            params={"select": "id,fix_count,resubmitted_at,last_fix_at", "limit": 1}
+        )
+        _PYQ_FIX_CYCLE_COLUMNS_STATE["exists"] = resp.status_code < 400
+    except Exception:
+        pass
+    return _PYQ_FIX_CYCLE_COLUMNS_STATE["exists"]
+
 @app.post("/admin/pyq-review")
 async def admin_pyq_review(body: PyqReviewRequest, _: None = Depends(verify_admin)):
     if body.status not in ("approved", "needs_fix"):
@@ -11836,10 +11872,45 @@ async def admin_pyq_review(body: PyqReviewRequest, _: None = Depends(verify_admi
     if body.status == "approved":
         fields["reviewed"] = True
     try:
+        fix_cycle_on = await _pyq_fix_cycle_columns_exist()
+        select_cols = "id,review_status,review_note,reviewed_at,reviewed"
+        if fix_cycle_on:
+            select_cols += ",fix_count,resubmitted_at"
+        if fix_cycle_on and body.status == "needs_fix":
+            # fix_count increments per-row, so a bulk PATCH with one literal value can't do it --
+            # read each row's current count first, then PATCH one at a time. Real usage is one id
+            # per click (the "Needs fix" button), so this is rarely more than a single extra
+            # round trip; a GET failure just falls each row back to treating its count as 0.
+            counts = {}
+            try:
+                count_resp = await async_client.get(
+                    f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+                    params={"id": f"in.({','.join(ids)})", "select": "id,fix_count"}
+                )
+                if count_resp.status_code < 400:
+                    counts = {r["id"]: (r.get("fix_count") or 0) for r in count_resp.json()}
+            except Exception:
+                pass
+            updated = []
+            for i in ids:
+                row_fields = {**fields, "fix_count": counts.get(i, 0) + 1, "resubmitted_at": None}
+                resp = await async_client.patch(
+                    f"{SUPABASE_URL}/rest/v1/pyq",
+                    headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+                    params={"id": f"eq.{i}", "select": select_cols},
+                    json=row_fields
+                )
+                if resp.status_code >= 400:
+                    return {"error": resp.text}
+                updated.extend(resp.json())
+            _invalidate_processed_pdfs_cache()
+            return {"updated": updated}
+        if fix_cycle_on and body.status == "approved":
+            fields["resubmitted_at"] = None
         resp = await async_client.patch(
             f"{SUPABASE_URL}/rest/v1/pyq",
             headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
-            params={"id": f"in.({','.join(ids)})", "select": "id,review_status,review_note,reviewed_at,reviewed"},
+            params={"id": f"in.({','.join(ids)})", "select": select_cols},
             json=fields
         )
         if resp.status_code >= 400:
@@ -11875,6 +11946,8 @@ async def admin_pyq_reject(body: PyqRejectRequest, _: None = Depends(verify_admi
         # Review Queue (reviewed=false) too, instead of leaving a rejected row stuck in it.
         "reviewed": True,
     }
+    if await _pyq_fix_cycle_columns_exist():
+        fields["resubmitted_at"] = None
     try:
         # If pyq_reject.sql hasn't been run yet, the check constraint rejects 'rejected' (or the
         # columns don't exist) and PostgREST answers with a 400 -- surfaced here as a plain error,
@@ -11916,6 +11989,8 @@ async def admin_pyq_unreject(body: PyqUnrejectRequest, _: None = Depends(verify_
     if not _UUID_RE.match(body.id or ""):
         return {"error": "Invalid question id"}
     fields = {"review_status": "pending", "reject_reason": None, "rejected_at": None}
+    if await _pyq_fix_cycle_columns_exist():
+        fields["resubmitted_at"] = None
     try:
         resp = await async_client.patch(
             f"{SUPABASE_URL}/rest/v1/pyq",
@@ -12889,6 +12964,14 @@ CONTRACTOR_FIXABLE_FIELDS = ("subject", "chapter", "class", "year", "question", 
                              "option_d", "correct_answer", "has_diagram", "diagram_url", "option_a_diagram_url",
                              "option_b_diagram_url", "option_c_diagram_url", "option_d_diagram_url")
 
+async def _contractor_fix_columns() -> str:
+    """CONTRACTOR_FIX_COLUMNS plus fix_count/resubmitted_at/last_fix_at once pyq_fix_cycle.sql has
+    run -- selecting a column that doesn't exist yet 400s the whole request, so these three are
+    only ever asked for once _pyq_fix_cycle_columns_exist() confirms they're there."""
+    if await _pyq_fix_cycle_columns_exist():
+        return CONTRACTOR_FIX_COLUMNS + ",fix_count,resubmitted_at,last_fix_at"
+    return CONTRACTOR_FIX_COLUMNS
+
 # Shared by both contractor list endpoints below -- "pyq" (the default) keeps every existing
 # caller's behavior byte-for-byte unchanged, "mock" scopes to mock-exam rows instead
 # (mock_exam_columns.sql). Never trusted beyond this allowlist.
@@ -12899,15 +12982,24 @@ def _contractor_source_param(source: str) -> str:
 async def contractor_pyq_needs_fix(source: str = "pyq", _: None = Depends(verify_contractor_pdf_review)):
     try:
         source = _contractor_source_param(source)
+        fix_cycle_on = await _pyq_fix_cycle_columns_exist()
+        select_cols = CONTRACTOR_FIX_COLUMNS + (",fix_count,resubmitted_at,last_fix_at" if fix_cycle_on else "")
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
             params={"review_status": "eq.needs_fix", "source": f"eq.{source}",
-                    "select": CONTRACTOR_FIX_COLUMNS, "order": "reviewed_at.desc", "limit": 500}
+                    "select": select_cols, "order": "reviewed_at.desc", "limit": 500}
         )
         if resp.status_code >= 400:
             return {"error": resp.text}
         pending = await _pyq_count({"uploaded_by": "eq.contractor", "review_status": "eq.pending", "source": f"eq.{source}"})
-        return {"rows": resp.json(), "pending_count": pending}
+        # "Waiting for review" -- narrower than pending_count above: only rows the contractor has
+        # actually sent back after a fix, not every pending row (a brand-new upload not yet
+        # reviewed at all is also "pending" but was never a fix cycle). 0 pre-migration.
+        resubmitted = await _pyq_count({
+            "uploaded_by": "eq.contractor", "review_status": "eq.pending", "source": f"eq.{source}",
+            "resubmitted_at": "not.is.null"
+        }) if fix_cycle_on else 0
+        return {"rows": resp.json(), "pending_count": pending, "resubmitted_count": resubmitted}
     except Exception as e:
         print(f"CONTRACTOR PYQ NEEDS FIX ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
@@ -13001,6 +13093,13 @@ async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, source: str = 
         return {"error": "Question can't be empty"}
     # Back in the admin's queue. review_note stays so the admin sees what was asked for.
     fields["review_status"] = "pending"
+    select_cols = "id,question,chapter,option_a,option_b,option_c,option_d,review_status"
+    fix_cycle_on = await _pyq_fix_cycle_columns_exist()
+    if fix_cycle_on:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        fields["resubmitted_at"] = now_iso
+        fields["last_fix_at"] = now_iso
+        select_cols += ",fix_count,resubmitted_at,last_fix_at"
     try:
         # The filter makes this a no-op unless the row is still marked needs_fix for the caller's
         # own source (mock callers can never touch a pyq row or vice versa) -- an approved row
@@ -13009,7 +13108,7 @@ async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, source: str = 
             f"{SUPABASE_URL}/rest/v1/pyq",
             headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
             params={"id": f"eq.{pyq_id}", "review_status": "eq.needs_fix", "source": f"eq.{source}",
-                    "select": "id,question,chapter,option_a,option_b,option_c,option_d,review_status"},
+                    "select": select_cols},
             json=fields
         )
         if resp.status_code >= 400:
@@ -13047,10 +13146,11 @@ async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, source: str = 
 @app.get("/admin/mock-needs-fix")
 async def admin_mock_needs_fix(_: None = Depends(verify_admin)):
     try:
+        select_cols = await _contractor_fix_columns()
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
             params={"review_status": "eq.needs_fix", "source": "eq.mock",
-                    "select": CONTRACTOR_FIX_COLUMNS, "order": "mock_name,mock_position", "limit": 1000}
+                    "select": select_cols, "order": "mock_name,mock_position", "limit": 1000}
         )
         if resp.status_code >= 400:
             return {"error": resp.text}
@@ -13092,12 +13192,19 @@ async def admin_mock_needs_fix_update(pyq_id: str, body: ContractorPyqFix, _: No
     if "question" in fields and not (fields["question"] or "").strip():
         return {"error": "Question can't be empty"}
     fields["review_status"] = "pending"
+    select_cols = "id,question,chapter,option_a,option_b,option_c,option_d,review_status"
+    fix_cycle_on = await _pyq_fix_cycle_columns_exist()
+    if fix_cycle_on:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        fields["resubmitted_at"] = now_iso
+        fields["last_fix_at"] = now_iso
+        select_cols += ",fix_count,resubmitted_at,last_fix_at"
     try:
         resp = await async_client.patch(
             f"{SUPABASE_URL}/rest/v1/pyq",
             headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
             params={"id": f"eq.{pyq_id}", "review_status": "eq.needs_fix", "source": "eq.mock",
-                    "select": "id,question,chapter,option_a,option_b,option_c,option_d,review_status"},
+                    "select": select_cols},
             json=fields
         )
         if resp.status_code >= 400:
