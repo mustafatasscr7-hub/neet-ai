@@ -168,6 +168,13 @@
 
     /* Admin-only extras -- not part of pyqbank.html's own styling */
     .q-admin-bar { display: flex; align-items: center; gap: 8px; margin-top: 14px; padding-top: 14px; border-top: 1px dashed #2a2a2a; flex-wrap: wrap; }
+    /* flex-wrap alone isn't enough on every engine: a flex item's default min-width is "auto",
+       which should mean "never shrink below content" -- but several browsers don't apply that
+       default to replaced/form elements like <button>, so one can still get squeezed narrower
+       than its own text once a row is tight, clipping it instead of wrapping to the next line.
+       flex-shrink:0 makes every action button keep its full content width no matter what, so a
+       button that doesn't fit the current line always wraps whole, never shrinks and clips. */
+    .q-admin-bar > button { flex-shrink: 0; }
     .q-admin-id { font-size: 10px; color: #444; font-family: monospace; }
     .q-flag { font-size: 11px; padding: 3px 9px; border-radius: 20px; font-weight: 600; background: #ef444420; color: #ef4444; }
     .q-inactive-flag { font-size: 11px; padding: 3px 9px; border-radius: 20px; font-weight: 600; background: #66666620; color: #888; }
@@ -601,6 +608,12 @@
           <option value="needs_fix">Needs fix</option>
           <option value="approved">Approved</option>
           <option value="rejected">Rejected</option>
+          <!-- Pseudo-status, not a real review_status value -- a pending row with resubmitted_at
+               set (see loadResults()'s own resubmitted=true mapping). Without this <option>, a
+               <select> silently discards any assigned value it has no matching option for and
+               falls back to "" (All) -- which was the Resubmitted chip's actual bug: the chip's
+               own onclick set this value correctly, the browser just threw it away right after. -->
+          <option value="resubmitted">Resubmitted</option>
         </select>
         <select id="filterUploadedBy" onchange="onFilterChange()" title="Uploader name">
           <option value="">Anyone</option>
