@@ -353,9 +353,21 @@
     const urlReferralCode = new URLSearchParams(window.location.search).get('ref') || ''
     let isSignUp = !!urlReferralCode
 
+    // Where to land after a successful login -- defaults to the normal chat.html, but a share
+    // page's own "Log in" button (see chat.html's showShareSignInPrompt) sends a visitor back
+    // to the exact /share/<id> URL they started from via ?redirect=, instead of ./chat.html.
+    // Only ever a same-origin relative path: must start with exactly one '/' (never '//', a
+    // protocol-relative URL) and never contain '://' -- a crafted ?redirect= can't send a
+    // student's session to an attacker-controlled domain after a real login.
+    function safeRedirectTarget() {
+      const raw = new URLSearchParams(window.location.search).get('redirect')
+      if (raw && /^\/(?!\/)\S*$/.test(raw) && !raw.includes('://')) return raw
+      return './chat.html'
+    }
+
     // Check if already logged in
     client.auth.getSession().then(({ data: { session } }) => {
-      if (session) window.location.href = './chat.html'
+      if (session) window.location.href = safeRedirectTarget()
     })
 
     function updateFormText() {
@@ -416,7 +428,7 @@
       } else {
         const { error } = await client.auth.signInWithPassword({ email, password })
         if (error) { showError(t('login','invalidCredentials')) }
-        else { window.location.href = './chat.html' }
+        else { window.location.href = safeRedirectTarget() }
       }
     })
 
@@ -515,7 +527,7 @@
       verifyBtn.disabled = false
 
       if (error) { showError(t('login', 'invalidOtp')); return }
-      window.location.href = './chat.html'
+      window.location.href = safeRedirectTarget()
     })
 
     document.getElementById('phoneNumberInput').addEventListener('keydown', (e) => {

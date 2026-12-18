@@ -50,7 +50,9 @@ def check(label, condition, detail=""):
 
 UID_A = "aaaaaaaa-0000-4000-8000-00000000000a"
 UID_B = "bbbbbbbb-0000-4000-8000-00000000000b"
-TOKENS = {"token-a": UID_A, "token-b": UID_B}
+UID_C = "cccccccc-0000-4000-8000-00000000000c"
+TOKENS = {"token-a": UID_A, "token-b": UID_B, "token-c": UID_C}
+EMAILS = {UID_A: "owner@example.com", UID_B: "other@example.com", UID_C: "invitee@example.com"}
 CHAT_1 = "11111111-1111-4111-8111-111111111111"
 CHAT_2 = "22222222-2222-4222-8222-222222222222"
 CHAT_B = "33333333-3333-4333-8333-333333333333"
@@ -85,6 +87,7 @@ class FakeSupabase:
     def __init__(self):
         self.chats = {}
         self.shares = {}
+        self.invites = []  # list of {share_id, email, created_at} -- no real id needed for tests
         self.insert_calls = 0
         self.view_rpc_calls = 0
 
@@ -116,7 +119,7 @@ class FakeSupabase:
         if path == "/auth/v1/user":
             authz = request.headers.get("authorization", "")
             uid = TOKENS.get(authz[7:]) if authz.lower().startswith("bearer ") else None
-            return httpx.Response(200, json={"id": uid}) if uid else httpx.Response(401, json={})
+            return httpx.Response(200, json={"id": uid, "email": EMAILS.get(uid)}) if uid else httpx.Response(401, json={})
 
         if path == "/rest/v1/chats" and method == "GET":
             return httpx.Response(200, json=[c for c in self.chats.values() if self._match(c, params)])
@@ -146,6 +149,23 @@ class FakeSupabase:
                     s.update(body)
                 return httpx.Response(200, json=matches, headers={"content-range": f"0-0/{len(matches)}"})
 
+        if path == "/rest/v1/chat_share_invites":
+            if method == "GET":
+                matches = [i for i in self.invites if self._match(i, params)]
+                headers = {}
+                if "count=exact" in request.headers.get("prefer", ""):
+                    headers["content-range"] = f"0-0/{len(matches)}"
+                return httpx.Response(200, json=matches, headers=headers)
+            if method == "POST":
+                body = json.loads(request.content)
+                row = {"share_id": body["share_id"], "email": body["email"], "created_at": "2026-12-18T00:00:00+00:00"}
+                self.invites.append(row)
+                return httpx.Response(201, json=[row])
+            if method == "DELETE":
+                matches = [i for i in self.invites if self._match(i, params)]
+                self.invites = [i for i in self.invites if i not in matches]
+                return httpx.Response(200, json=matches)
+
         if path == "/rest/v1/rpc/increment_share_view_count" and method == "POST":
             body = json.loads(request.content)
             sid = body.get("p_share_id")
@@ -174,6 +194,7 @@ class FakeSupabase:
 def reset(fake):
     fake.chats.clear()
     fake.shares.clear()
+    fake.invites.clear()
     fake.insert_calls = 0
     fake.view_rpc_calls = 0
     fake.seed_chat(CHAT_1, UID_A, "My doubt chat", make_messages(3))
@@ -203,7 +224,8 @@ def test_create_snapshot_fields(client, fake):
     r = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a"))
     check("201-ish create succeeds", r.status_code == 200, r.text)
     data = r.json()
-    check("response has id/url/created_at/updated_at", set(data.keys()) == {"id", "url", "created_at", "updated_at"}, data)
+    check("response has id/url/created_at/updated_at/visibility", set(data.keys()) == {"id", "url", "created_at", "updated_at", "visibility"}, data)
+    check("default visibility is public", data["visibility"] == "public", data)
     check("url is a relative /share/<id> path (no hardcoded origin)", data["url"] == f"/share/{data['id']}", data["url"])
 
     row = fake.shares[data["id"]]
@@ -310,17 +332,19 @@ def test_update_keeps_id_replaces_snapshot(client, fake):
 def test_unshare_then_public_404(client, fake):
     print("\n# DELETE revokes; the public link then 404s identically to an unknown id")
     reset(fake)
-    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    created = client.post("/shares", json={"chat_id": CHAT_1, "visibility": "people"}, headers=auth("token-a")).json()
     share_id = created["id"]
+    client.post(f"/shares/{share_id}/invites", json={"email": EMAILS[UID_C]}, headers=auth("token-a"))
 
-    before = client.get(f"/public/shares/{share_id}")
-    check("public link works before unsharing", before.status_code == 200, before.text)
+    before = client.get(f"/public/shares/{share_id}", headers=auth("token-c"))
+    check("the invited viewer can read it before unsharing", before.status_code == 200, before.text)
 
     other_delete = client.delete(f"/shares/{share_id}", headers=auth("token-b"))
     check("a non-owner cannot delete someone else's share", other_delete.status_code == 404, other_delete.text)
 
     r = client.delete(f"/shares/{share_id}", headers=auth("token-a"))
     check("owner delete (unshare) succeeds", r.status_code == 200, r.text)
+    check("unsharing also removed the invite", not [i for i in fake.invites if i["share_id"] == share_id], fake.invites)
 
     after = client.get(f"/public/shares/{share_id}")
     unknown = client.get("/public/shares/totally-unknown-id")
@@ -336,8 +360,9 @@ def test_public_response_shape_and_caching(client, fake):
     r = client.get(f"/public/shares/{created['id']}")
     check("200 OK", r.status_code == 200, r.text)
     data = r.json()
-    check("response has exactly title/messages/created_at/updated_at, nothing else",
-          set(data.keys()) == {"title", "messages", "created_at", "updated_at"}, data)
+    check("response has exactly title/messages/created_at/updated_at/visibility, nothing else",
+          set(data.keys()) == {"title", "messages", "created_at", "updated_at", "visibility"}, data)
+    check("visibility is public (the default)", data["visibility"] == "public", data)
     check("no user_id/chat_id/view_count/email leaks anywhere in the body", "user_id" not in json.dumps(data) and "chat_id" not in json.dumps(data) and "view_count" not in json.dumps(data), data)
     check("Cache-Control: no-store is set", r.headers.get("cache-control") == "no-store", dict(r.headers))
 
@@ -368,9 +393,10 @@ def test_list_shares(client, fake):
     check("200 OK", r.status_code == 200, r.text)
     shares = r.json()["shares"]
     check("only the still-active share is listed (the unshared one is excluded)", len(shares) == 1 and shares[0]["chat_id"] == CHAT_2, shares)
-    check("each row has exactly id/chat_id/title/created_at/updated_at/view_count/message_count",
-          set(shares[0].keys()) == {"id", "chat_id", "title", "created_at", "updated_at", "view_count", "message_count"}, shares[0])
+    check("each row has exactly id/chat_id/title/created_at/updated_at/view_count/message_count/visibility/invite_count",
+          set(shares[0].keys()) == {"id", "chat_id", "title", "created_at", "updated_at", "view_count", "message_count", "visibility", "invite_count"}, shares[0])
     check("message_count matches the snapshot (CHAT_2 has 2 messages)", shares[0]["message_count"] == 2, shares[0])
+    check("a public share's invite_count is 0", shares[0]["invite_count"] == 0, shares[0])
 
     rb = client.get("/shares", headers=auth("token-b"))
     check("user B's own (empty) share list never sees A's shares", rb.json()["shares"] == [], rb.json())
@@ -379,11 +405,12 @@ def test_list_shares(client, fake):
 def test_single_delete_revokes_share(client, fake):
     print("\n# deleting a single chat revokes its share and blanks the snapshot; public link 404s")
     reset(fake)
-    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    created = client.post("/shares", json={"chat_id": CHAT_1, "visibility": "people"}, headers=auth("token-a")).json()
     share_id = created["id"]
+    client.post(f"/shares/{share_id}/invites", json={"email": EMAILS[UID_C]}, headers=auth("token-a"))
 
-    before = client.get(f"/public/shares/{share_id}")
-    check("public link works before the chat is deleted", before.status_code == 200, before.text)
+    before = client.get(f"/public/shares/{share_id}", headers=auth("token-c"))
+    check("the invited viewer can read it before the chat is deleted", before.status_code == 200, before.text)
 
     r = client.post("/chats/delete", json={"chat_ids": [CHAT_1]}, headers=auth("token-a"))
     check("delete succeeds", r.status_code == 200, r.text)
@@ -391,6 +418,7 @@ def test_single_delete_revokes_share(client, fake):
     check("the chat row is actually gone", CHAT_1 not in fake.chats, fake.chats)
     check("the share row itself still exists but is revoked", fake.shares[share_id]["revoked_at"] is not None, fake.shares[share_id])
     check("the snapshot content was blanked, not just the chat", fake.shares[share_id]["snapshot"] == {}, fake.shares[share_id])
+    check("deleting the chat also removed its invite", not [i for i in fake.invites if i["share_id"] == share_id], fake.invites)
 
     after = client.get(f"/public/shares/{share_id}")
     check("public link now 404s, same as any revoked share", after.status_code == 404, after.text)
@@ -426,12 +454,14 @@ def test_delete_ownership_enforced(client, fake):
 def test_account_delete_revokes_shares(client, fake):
     print("\n# deleting your account revokes every one of your shares too; public link 404s")
     reset(fake)
-    created = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a")).json()
+    created = client.post("/shares", json={"chat_id": CHAT_1, "visibility": "people"}, headers=auth("token-a")).json()
     share_id = created["id"]
+    client.post(f"/shares/{share_id}/invites", json={"email": EMAILS[UID_C]}, headers=auth("token-a"))
 
     r = client.post("/account/delete", json={"confirm": "DELETE"}, headers=auth("token-a"))
     check("account delete succeeds", r.status_code == 200, r.text)
     check("the share is revoked as part of account deletion", fake.shares[share_id]["revoked_at"] is not None, fake.shares[share_id])
+    check("account deletion also removed its invite", not [i for i in fake.invites if i["share_id"] == share_id], fake.invites)
 
     after = client.get(f"/public/shares/{share_id}")
     check("public link 404s once the account (and its shares) are gone", after.status_code == 404, after.text)
@@ -450,8 +480,122 @@ def test_rate_limit_spec(client):
                     found[(method, route.path)] = spec
     create_spec = found.get(("POST", "/shares"))
     public_spec = found.get(("GET", "/public/shares/{share_id}"))
+    invite_spec = found.get(("POST", "/shares/{share_id}/invites"))
     check("POST /shares: 10/hour, keyed by account", create_spec == (10, 3600, "account"), create_spec)
     check("GET /public/shares/{id}: rate-limited by IP (logged-out traffic has no account)", public_spec is not None and public_spec[2] == "ip", public_spec)
+    check("POST /shares/{id}/invites: 30/hour, keyed by account", invite_spec == (30, 3600, "account"), invite_spec)
+
+
+def test_visibility_create_and_switch(client, fake):
+    print("\n# visibility is chosen at creation and can be switched later; same link either way")
+    reset(fake)
+    r = client.post("/shares", json={"chat_id": CHAT_1, "visibility": "people"}, headers=auth("token-a"))
+    check("create with visibility=people succeeds", r.status_code == 200, r.text)
+    data = r.json()
+    check("stored visibility is people", data["visibility"] == "people" and fake.shares[data["id"]]["visibility"] == "people", data)
+    share_id = data["id"]
+
+    r2 = client.post("/shares", json={"chat_id": CHAT_1, "visibility": "public"}, headers=auth("token-a"))
+    check("re-opening an already-shared chat returns the SAME link, not reset to public", r2.json()["id"] == share_id and r2.json()["visibility"] == "people", r2.json())
+
+    bad = client.post("/shares", json={"chat_id": CHAT_2, "visibility": "nonsense"}, headers=auth("token-a"))
+    check("an invalid visibility value is rejected", bad.status_code == 400, bad.text)
+
+    p1 = client.patch(f"/shares/{share_id}", json={"visibility": "public"}, headers=auth("token-a"))
+    check("switching to public succeeds", p1.status_code == 200 and p1.json()["visibility"] == "public", p1.text)
+    check("same link, same id -- just the mode changed", fake.shares[share_id]["id"] == share_id, fake.shares[share_id])
+
+    p2 = client.patch(f"/shares/{share_id}", json={"visibility": "people"}, headers=auth("token-a"))
+    check("switching back to people succeeds", p2.status_code == 200 and p2.json()["visibility"] == "people", p2.text)
+
+    other = client.patch(f"/shares/{share_id}", json={"visibility": "public"}, headers=auth("token-b"))
+    check("a non-owner cannot switch someone else's share", other.status_code == 404, other.text)
+
+    bad_value = client.patch(f"/shares/{share_id}", json={"visibility": "secret"}, headers=auth("token-a"))
+    check("an invalid value on PATCH is also rejected", bad_value.status_code == 400, bad_value.text)
+
+
+def test_invite_crud_and_caps(client, fake):
+    print("\n# invite create/list/remove, the 20-per-share cap, duplicate/self/invalid-email rejection")
+    reset(fake)
+    share_id = client.post("/shares", json={"chat_id": CHAT_1, "visibility": "people"}, headers=auth("token-a")).json()["id"]
+
+    bad_email = client.post(f"/shares/{share_id}/invites", json={"email": "not-an-email"}, headers=auth("token-a"))
+    check("an invalid email format is rejected", bad_email.status_code == 400, bad_email.text)
+
+    self_invite = client.post(f"/shares/{share_id}/invites", json={"email": EMAILS[UID_A]}, headers=auth("token-a"))
+    check("inviting yourself is rejected", self_invite.status_code == 400, self_invite.text)
+
+    r = client.post(f"/shares/{share_id}/invites", json={"email": "  " + EMAILS[UID_C].upper() + "  "}, headers=auth("token-a"))
+    check("invite succeeds, email trimmed+lowercased", r.status_code == 200 and r.json()["email"] == EMAILS[UID_C], r.text)
+
+    dup = client.post(f"/shares/{share_id}/invites", json={"email": EMAILS[UID_C]}, headers=auth("token-a"))
+    check("inviting the same person twice is rejected", dup.status_code == 400, dup.text)
+
+    other = client.post(f"/shares/{share_id}/invites", json={"email": "someone@example.com"}, headers=auth("token-b"))
+    check("a non-owner can't invite anyone to someone else's share", other.status_code == 404, other.text)
+
+    listed = client.get(f"/shares/{share_id}/invites", headers=auth("token-a"))
+    check("GET invites lists exactly the one invite", listed.json()["invites"] and len(listed.json()["invites"]) == 1 and listed.json()["invites"][0]["email"] == EMAILS[UID_C], listed.json())
+
+    shares_list = client.get("/shares", headers=auth("token-a")).json()["shares"]
+    check("GET /shares reports invite_count=1 for this people share (Settings 'Mode' column)",
+          next(s for s in shares_list if s["id"] == share_id)["invite_count"] == 1, shares_list)
+
+    for i in range(19):
+        client.post(f"/shares/{share_id}/invites", json={"email": f"person{i}@example.com"}, headers=auth("token-a"))
+    check("20 invitees now on this share", len(fake.invites) == 20, len(fake.invites))
+    capped = client.post(f"/shares/{share_id}/invites", json={"email": "one-too-many@example.com"}, headers=auth("token-a"))
+    check("the 21st invite is rejected (20-per-share cap)", capped.status_code == 400, capped.text)
+
+    removed = client.delete(f"/shares/{share_id}/invites/{EMAILS[UID_C]}", headers=auth("token-a"))
+    check("removing an invite succeeds", removed.status_code == 200, removed.text)
+    check("19 invitees left", len(fake.invites) == 19, len(fake.invites))
+    missing = client.delete(f"/shares/{share_id}/invites/not-invited@example.com", headers=auth("token-a"))
+    check("removing someone who was never invited -> 404", missing.status_code == 404, missing.text)
+
+
+def test_people_share_access_control(client, fake):
+    print("\n# only the owner or an invited, VERIFIED email can read a 'people' share -- everyone else 404s")
+    reset(fake)
+    share_id = client.post("/shares", json={"chat_id": CHAT_1, "visibility": "people"}, headers=auth("token-a")).json()["id"]
+    client.post(f"/shares/{share_id}/invites", json={"email": EMAILS[UID_C]}, headers=auth("token-a"))
+
+    owner = client.get(f"/public/shares/{share_id}", headers=auth("token-a"))
+    check("owner can always read their own people-share", owner.status_code == 200 and owner.json().get("is_owner") is True, owner.text)
+
+    invitee = client.get(f"/public/shares/{share_id}", headers=auth("token-c"))
+    check("the invited, verified email can read it", invitee.status_code == 200, invitee.text)
+    check("visibility is disclosed to a successful viewer (for the 'shared with you' bar)", invitee.json().get("visibility") == "people", invitee.json())
+    check("an invitee is never flagged as owner and never gets chat_id", "is_owner" not in invitee.json() and "chat_id" not in invitee.json(), invitee.json())
+
+    non_invitee = client.get(f"/public/shares/{share_id}", headers=auth("token-b"))
+    check("a logged-in but non-invited user -> 404 (not 401 -- never confirms the share exists)", non_invitee.status_code == 404, non_invitee.text)
+
+    logged_out = client.get(f"/public/shares/{share_id}")
+    check("logged out entirely -> the SAME 404", logged_out.status_code == 404, logged_out.text)
+
+    garbage = client.get(f"/public/shares/{share_id}", headers=auth("not-a-real-token"))
+    check("an invalid/unverifiable token behaves like logged out -- still 404, never 401", garbage.status_code == 404, garbage.text)
+
+    check("non-invited and logged-out get byte-identical bodies (no hint either way)", non_invitee.json() == logged_out.json(), (non_invitee.json(), logged_out.json()))
+    check("no invite list, emails or user_id anywhere in a successful response", "invite" not in json.dumps(invitee.json()).lower() and EMAILS[UID_A] not in json.dumps(owner.json()) and "user_id" not in json.dumps(owner.json()), (owner.json(), invitee.json()))
+
+
+def test_remove_invite_cuts_access_immediately(client, fake):
+    print("\n# removing an invite cuts off that person's access right away, nothing else needed")
+    reset(fake)
+    share_id = client.post("/shares", json={"chat_id": CHAT_1, "visibility": "people"}, headers=auth("token-a")).json()["id"]
+    client.post(f"/shares/{share_id}/invites", json={"email": EMAILS[UID_C]}, headers=auth("token-a"))
+
+    before = client.get(f"/public/shares/{share_id}", headers=auth("token-c"))
+    check("invitee can read it before being removed", before.status_code == 200, before.text)
+
+    client.delete(f"/shares/{share_id}/invites/{EMAILS[UID_C]}", headers=auth("token-a"))
+
+    after = client.get(f"/public/shares/{share_id}", headers=auth("token-c"))
+    check("the exact same request now 404s, right away", after.status_code == 404, after.text)
+    check("the share itself is still active (public link / owner view unaffected)", client.get(f"/public/shares/{share_id}", headers=auth("token-a")).status_code == 200)
 
 
 def test_public_owner_fields(client, fake):
@@ -513,7 +657,7 @@ def test_share_mode_in_chat_html_static():
     # A real top-level Share button in the header, not just inside the "..." menu -- with a
     # compact (icon-only, no label text) form for narrow screens.
     check('header has a standalone #headerShareBtn, not just the chat-menu "Share" option', 'id="headerShareBtn"' in chat_html)
-    check("header Share button opens the same dialog as the chat menu's Share option", 'onclick="openShareDialog(currentId)"' in chat_html)
+    check("header Share button opens the same popover as the chat menu's Share option", 'onclick="toggleShareDialog(currentId, this)"' in chat_html and "openShareDialog(currentId)" in chat_html)
     check("mobile breakpoint hides the Share button's text label (icon-only)", '.header-share-label { display: none; }' in chat_html)
 
     # Share mode: a muted time + hover copy icon per message (read-only otherwise -- no retry/
@@ -527,9 +671,49 @@ def test_share_mode_in_chat_html_static():
     check('empty state reads exactly "No shared chats yet"', 'No shared chats yet' in chat_html)
     check("each row's title is a clickable link to its /share/<id> page", 'class="sessions-device-name" href=' in chat_html)
 
-    # Share dialog: Public/Private selector and the exact required disclaimer note.
-    check("share dialog has a Private/Public visibility selector", 'id="shareVisPrivateBtn"' in chat_html and 'id="shareVisPublicBtn"' in chat_html)
-    check("share dialog shows the exact required note", "Anyone with the link can read a copy of this chat up to now. Attachments are not included. Do not share anything you would not post publicly." in chat_html)
+    # Share popover: a small anchored popover, not a full-screen centered modal -- no overlay
+    # on desktop (closeSharePopover/shareOutsideClickHandler instead), Escape closes it, and
+    # switching chats closes it too.
+    check("no full-screen modal overlay left (the old #shareModal is gone)", 'id="shareModal"' not in chat_html)
+    check("share popover has no fixed full-viewport overlay backdrop by default", '.share-popover-backdrop { display: none;' in chat_html)
+    check("popover closes on outside click, Escape, and switching chats",
+          "shareOutsideClickHandler" in chat_html and "function shareEscHandler" in chat_html
+          and "closeSharePopover();" in chat_html)
+    check("popover becomes a bottom sheet with a light backdrop below 620px",
+          "@media (max-width: 620px)" in chat_html and ".share-popover-backdrop.visible { display: block; }" in chat_html)
+
+    # Three-way visibility: Private/Specific people/Public, each with its own exact label text.
+    check("visibility dropdown offers Private/Specific people/Public with the exact labels",
+          "Private - only you" in chat_html and "Specific people - only invited emails" in chat_html and "Public - anyone with the link" in chat_html)
+    check("same-value visibility selection is a deliberate no-op", "if (value === currentMode) return;" in chat_html)
+    check("share dialog shows the exact required note", "Anyone with access can read a copy of this chat up to now. Attachments are not included. Do not share anything you would not post publicly." in chat_html)
+
+    # Specific people: email input + Invite, "People with access" list, owner shown first.
+    check("Specific people mode has an email input and Invite button", 'id="shareInviteEmailInput"' in chat_html and 'id="shareInviteBtn"' in chat_html)
+    check('no email sender exists, so the popover says to send the link yourself', 'Send this link to the people you invited' in chat_html)
+    check('"People with access" list exists and lists the owner first as "You (owner)"',
+          "People with access" in chat_html and "You (owner)" in chat_html)
+    check("each invited person has a Remove button", "share-people-remove-btn" in chat_html)
+
+    # Copy link / Copied, last-updated + Update shared chat, and the newer-messages notice.
+    check('Copy link button becomes "Copied" for 2 seconds', "Copy link" in chat_html and "'Copied'" in chat_html and "2000);" in chat_html)
+    check('"Update shared chat" and a last-updated line are both present', "Update shared chat" in chat_html and "Last updated" in chat_html)
+    check('the "newer messages than the shared copy" notice is present', "newer messages than the shared copy" in chat_html)
+
+    # Share view ('people' mode): logged-out sign-in prompt (with a safe, same-origin ?redirect=
+    # back to this exact share URL), and the "shared with you" bar for an invited viewer -- no
+    # composer/input box anywhere in share mode regardless of mode.
+    check('logged-out "people" share viewer sees a sign-in prompt with the exact required text',
+          'Sign in with the email this chat was shared with' in chat_html and "function showShareSignInPrompt" in chat_html)
+    check("the sign-in button returns to this exact share URL after login", "/login.html?redirect=" in chat_html and "window.location.pathname" in chat_html)
+    check('invited viewer sees "This chat was shared with you." + "Go to your chats"', "This chat was shared with you." in chat_html and "Go to your chats" in chat_html)
+    check("share mode never shows the composer/input box in any of its states",
+          "document.getElementById('inputArea').style.display = 'none';" in chat_html)
+
+    with open(os.path.join(base, "login.html"), encoding="utf-8") as f:
+        login_html = f.read()
+    check("login.html reads ?redirect= and validates it's a safe same-origin path", "function safeRedirectTarget" in login_html and "raw.includes('://')" in login_html)
+    check("login.html's own post-login redirects all go through safeRedirectTarget()", "window.location.href = safeRedirectTarget()" in login_html)
 
 
 if __name__ == "__main__":
@@ -556,6 +740,10 @@ if __name__ == "__main__":
     test_bulk_delete_revokes_shares(tc, fake)
     test_delete_ownership_enforced(tc, fake)
     test_account_delete_revokes_shares(tc, fake)
+    test_visibility_create_and_switch(tc, fake)
+    test_invite_crud_and_caps(tc, fake)
+    test_people_share_access_control(tc, fake)
+    test_remove_invite_cuts_access_immediately(tc, fake)
     test_public_owner_fields(tc, fake)
     test_rate_limit_spec(tc)
     test_share_mode_in_chat_html_static()

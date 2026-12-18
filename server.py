@@ -1876,6 +1876,31 @@ async def _get_verified_user_id(authorization: str = Header(None)) -> str:
     except Exception:
         return ""
 
+# Same verified-token lookup as _get_verified_user_id, plus the account's own email -- needed by
+# the two places that have to compare an EMAIL, not a user_id: the "specific people" public share
+# check (GET /public/shares/{id} matches the viewer's verified email against the invite list) and
+# the invite-create endpoint's "can't invite yourself" check. Both fields are "" on any missing/
+# invalid/expired token, same fail-open-to-nothing contract as _get_verified_user_id -- a caller
+# must still check for a non-empty value itself before trusting it.
+async def _get_verified_identity(authorization: str = Header(None)) -> dict:
+    empty = {"id": "", "email": ""}
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return empty
+    token = authorization[7:].strip()
+    if not token:
+        return empty
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/auth/v1/user",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {token}"},
+        )
+        if resp.status_code != 200:
+            return empty
+        data = resp.json()
+        return {"id": data.get("id") or "", "email": (data.get("email") or "").strip().lower()}
+    except Exception:
+        return empty
+
 async def get_user_plan(user_id: str) -> str:
     if not user_id:
         return "free"
@@ -9034,10 +9059,20 @@ async def chats_sync(chat_id: Optional[str] = Query(None), if_none_match: Option
 SHARE_MAX_MESSAGES = 300
 SHARE_MAX_SNAPSHOT_BYTES = 500 * 1024
 SHARE_MAX_ACTIVE_PER_USER = 50
+SHARE_MAX_INVITEES = 20
+SHARE_VISIBILITIES = ("public", "people")
 SHARE_UNAVAILABLE_DETAIL = "Sharing is temporarily unavailable. Please try again later."
+SHARE_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 class ShareCreateRequest(BaseModel):
     chat_id: str
+    visibility: str = "public"
+
+class ShareVisibilityUpdateRequest(BaseModel):
+    visibility: str
+
+class ShareInviteRequest(BaseModel):
+    email: str
 
 def _share_db_error(action: str, user_id: str, exc) -> HTTPException:
     print(f"CHAT SHARE {action} ERROR (user_id={user_id}): {type(exc).__name__}: {exc}", flush=True)
@@ -9064,19 +9099,41 @@ def _build_share_snapshot(title, messages) -> dict:
         out.append({"role": m.get("role"), "text": m.get("text") or "", "time": m.get("time")})
     return {"title": title or "Untitled chat", "messages": out}
 
-def _share_list_fields(row: dict) -> dict:
+def _share_list_fields(row: dict, invite_counts: dict = None) -> dict:
     # message_count (not the snapshot itself) lets the owner's own Share dialog tell them their
     # chat has moved on since this was last shared/updated, by comparing it against the live
     # chat's current message count -- this endpoint is owner-only (scoped to GET /shares'
     # caller's own user_id), so exposing a plain count here is fine even though the public
-    # endpoint never exposes anything about a share beyond its content.
+    # endpoint never exposes anything about a share beyond its content. invite_count (people mode
+    # only) is what the Settings "Shared chats" list shows as "N people" instead of "Public".
     snapshot = row.get("snapshot") or {}
     return {
         "id": row.get("id"), "chat_id": row.get("chat_id"), "title": row.get("title"),
         "created_at": row.get("created_at"), "updated_at": row.get("updated_at"),
         "view_count": row.get("view_count") or 0,
         "message_count": len(snapshot.get("messages") or []),
+        "visibility": row.get("visibility") or "public",
+        "invite_count": (invite_counts or {}).get(row.get("id"), 0),
     }
+
+async def _delete_invites_for_shares(share_ids: list) -> None:
+    """Best-effort cleanup used by every revoke path (_revoke_chat_shares below, and
+    DELETE /shares/{id} directly) -- a revoke never hard-deletes the chat_shares row itself (see
+    _revoke_chat_shares), so chat_share_invites' ON DELETE CASCADE never fires on its own; this is
+    what actually satisfies "revoking/deleting a chat removes its invites too." A failure here is
+    logged and swallowed, same reasoning as _revoke_chat_shares itself -- a lingering invite row
+    on an already-revoked (and therefore already 404ing) share leaks nothing on its own."""
+    if not share_ids:
+        return
+    try:
+        resp = await async_client.delete(
+            f"{SUPABASE_URL}/rest/v1/chat_share_invites", headers=ADMIN_HEADERS,
+            params={"share_id": f"in.({','.join(share_ids)})"}
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"chat_share_invites cleanup: {resp.status_code} {resp.text[:200]}")
+    except Exception as e:
+        print(f"CHAT SHARE INVITE CLEANUP ERROR (share_ids={share_ids}): {type(e).__name__}: {e}", flush=True)
 
 async def _revoke_chat_shares(filter_params: dict) -> int:
     """Soft-revokes (revoked_at set, snapshot blanked) every still-active chat_shares row
@@ -9095,13 +9152,15 @@ async def _revoke_chat_shares(filter_params: dict) -> int:
     try:
         params = {**filter_params, "revoked_at": "is.null"}
         resp = await async_client.patch(
-            f"{SUPABASE_URL}/rest/v1/chat_shares", headers={**ADMIN_HEADERS, "Prefer": "return=minimal,count=exact"},
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
             params=params,
             json={"revoked_at": datetime.now(timezone.utc).isoformat(), "snapshot": {}}
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"chat_shares revoke: {resp.status_code} {resp.text[:200]}")
-        return _account_rows_affected(resp)
+        revoked_rows = resp.json()
+        await _delete_invites_for_shares([r["id"] for r in revoked_rows if r.get("id")])
+        return len(revoked_rows)
     except Exception as e:
         print(f"CHAT SHARE REVOKE-ON-DELETE ERROR (filter={filter_params}): {type(e).__name__}: {e}", flush=True)
         return 0
@@ -9152,21 +9211,28 @@ async def create_share(req: ShareCreateRequest, _: None = Depends(rate_limit(10,
         raise HTTPException(status_code=401, detail="Not authenticated")
     if not _is_uuid(req.chat_id):
         raise HTTPException(status_code=400, detail="Invalid chat_id")
+    visibility = (req.visibility or "public").strip().lower()
+    if visibility not in SHARE_VISIBILITIES:
+        raise HTTPException(status_code=400, detail="Invalid visibility")
     try:
         # Existing active share for this chat -> return it rather than making a second one (a
-        # student re-opening the Share dialog on an already-shared chat gets the SAME link back,
-        # not a fresh id that would orphan the one they may have already sent someone).
+        # student re-opening the Share popover on an already-shared chat gets the SAME link back,
+        # not a fresh id that would orphan the one they may have already sent someone). Its
+        # existing visibility is returned as-is -- re-opening the popover must never silently
+        # flip a "people" share back to "public" just because the request body still said
+        # visibility: "public" (the popover's own default for a brand new share).
         existing_resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
             params={"chat_id": f"eq.{req.chat_id}", "user_id": f"eq.{verified_user_id}", "revoked_at": "is.null",
-                    "select": "id,created_at,updated_at", "limit": 1}
+                    "select": "id,created_at,updated_at,visibility", "limit": 1}
         )
         if existing_resp.status_code >= 400:
             raise RuntimeError(f"existing-share lookup: {existing_resp.status_code} {existing_resp.text[:200]}")
         existing_rows = existing_resp.json()
         if existing_rows:
             row = existing_rows[0]
-            return {"id": row["id"], "url": _share_url(row["id"]), "created_at": row["created_at"], "updated_at": row["updated_at"]}
+            return {"id": row["id"], "url": _share_url(row["id"]), "created_at": row["created_at"], "updated_at": row["updated_at"],
+                    "visibility": row.get("visibility") or "public"}
 
         # Ownership check + snapshot source, in one query: a chat_id the caller doesn't own
         # simply isn't found (never a distinguishable 403 that would confirm the id exists).
@@ -9200,11 +9266,12 @@ async def create_share(req: ShareCreateRequest, _: None = Depends(rate_limit(10,
         insert_resp = await async_client.post(
             f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
             json={"id": share_id, "user_id": verified_user_id, "chat_id": req.chat_id, "title": snapshot["title"],
-                  "snapshot": snapshot, "created_at": now_iso, "updated_at": now_iso, "view_count": 0}
+                  "snapshot": snapshot, "created_at": now_iso, "updated_at": now_iso, "view_count": 0,
+                  "visibility": visibility}
         )
         if insert_resp.status_code >= 400:
             raise RuntimeError(f"chat_shares insert: {insert_resp.status_code} {insert_resp.text[:200]}")
-        return {"id": share_id, "url": _share_url(share_id), "created_at": now_iso, "updated_at": now_iso}
+        return {"id": share_id, "url": _share_url(share_id), "created_at": now_iso, "updated_at": now_iso, "visibility": visibility}
     except HTTPException:
         raise
     except Exception as e:
@@ -9266,14 +9333,57 @@ async def list_shares(_: None = Depends(rate_limit(60, 3600, by="account")),
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
             params={"user_id": f"eq.{verified_user_id}", "revoked_at": "is.null",
-                    "select": "id,chat_id,title,created_at,updated_at,view_count,snapshot", "order": "updated_at.desc"}
+                    "select": "id,chat_id,title,created_at,updated_at,view_count,snapshot,visibility", "order": "updated_at.desc"}
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"chat_shares list: {resp.status_code} {resp.text[:200]}")
-        return {"shares": [_share_list_fields(r) for r in resp.json()]}
+        rows = resp.json()
+        invite_counts = {}
+        people_ids = [r["id"] for r in rows if r.get("visibility") == "people"]
+        if people_ids:
+            invites_resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/chat_share_invites", headers=ADMIN_HEADERS,
+                params={"share_id": f"in.({','.join(people_ids)})", "select": "share_id"}
+            )
+            if invites_resp.status_code < 400:
+                for inv in invites_resp.json():
+                    sid = inv.get("share_id")
+                    invite_counts[sid] = invite_counts.get(sid, 0) + 1
+            # A failed invite-count lookup isn't worth failing the whole list over -- every
+            # people-share just shows invite_count: 0 until the next successful load.
+        return {"shares": [_share_list_fields(r, invite_counts) for r in rows]}
     except Exception as e:
         print(f"CHAT SHARE LIST ERROR (user_id={verified_user_id}): {type(e).__name__}: {e}", flush=True)
         return {"shares": []}
+
+# Switches an EXISTING share's visibility between 'public' and 'people' -- the link/id never
+# changes either way, and switching to 'people' takes effect immediately with whatever invite
+# list it already has (empty, the first time). A brand new share's visibility is chosen at
+# creation (POST /shares' own visibility field) instead; this is only for flipping an existing
+# one later, same as the popover's own selector does after the fact.
+@app.patch("/shares/{share_id}")
+async def update_share_visibility(share_id: str, req: ShareVisibilityUpdateRequest, _: None = Depends(rate_limit(30, 3600, by="account")),
+                                   verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    visibility = (req.visibility or "").strip().lower()
+    if visibility not in SHARE_VISIBILITIES:
+        raise HTTPException(status_code=400, detail="Invalid visibility")
+    try:
+        resp = await async_client.patch(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
+            params={"id": f"eq.{share_id}", "user_id": f"eq.{verified_user_id}", "revoked_at": "is.null"},
+            json={"visibility": visibility}
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"chat_shares visibility update: {resp.status_code} {resp.text[:200]}")
+        if not resp.json():
+            raise HTTPException(status_code=404, detail="Shared link not found")
+        return {"id": share_id, "visibility": visibility}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _share_db_error("VISIBILITY_UPDATE", verified_user_id, e)
 
 @app.delete("/shares/{share_id}")
 async def delete_share(share_id: str, _: None = Depends(rate_limit(30, 3600, by="account")),
@@ -9291,31 +9401,151 @@ async def delete_share(share_id: str, _: None = Depends(rate_limit(30, 3600, by=
             raise RuntimeError(f"chat_shares revoke: {resp.status_code} {resp.text[:200]}")
         if not resp.json():
             raise HTTPException(status_code=404, detail="Shared link not found")
+        await _delete_invites_for_shares([share_id])
         return {"ok": True}
     except HTTPException:
         raise
     except Exception as e:
         raise _share_db_error("DELETE", verified_user_id, e)
 
+# ---- "Specific people" invite list (owner only) ----
+@app.post("/shares/{share_id}/invites")
+async def create_invite(share_id: str, req: ShareInviteRequest, _: None = Depends(rate_limit(30, 3600, by="account")),
+                         identity: dict = Depends(_get_verified_identity)):
+    verified_user_id = identity["id"]
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    email = (req.email or "").strip().lower()
+    if not SHARE_EMAIL_RE.match(email):
+        raise HTTPException(status_code=400, detail="Enter a valid email address")
+    if identity["email"] and email == identity["email"]:
+        raise HTTPException(status_code=400, detail="You can't invite yourself")
+    try:
+        share_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
+            params={"id": f"eq.{share_id}", "user_id": f"eq.{verified_user_id}", "revoked_at": "is.null",
+                    "select": "id", "limit": 1}
+        )
+        if share_resp.status_code >= 400:
+            raise RuntimeError(f"chat_shares lookup: {share_resp.status_code} {share_resp.text[:200]}")
+        if not share_resp.json():
+            raise HTTPException(status_code=404, detail="Shared link not found")
+
+        count_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_share_invites", headers={**ADMIN_HEADERS, "Prefer": "count=exact"},
+            params={"share_id": f"eq.{share_id}", "select": "id", "limit": 1}
+        )
+        if count_resp.status_code >= 400:
+            raise RuntimeError(f"invites count: {count_resp.status_code} {count_resp.text[:200]}")
+        if _account_rows_affected(count_resp) >= SHARE_MAX_INVITEES:
+            raise HTTPException(status_code=400, detail=f"You've reached the limit of {SHARE_MAX_INVITEES} people for this share.")
+
+        existing_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_share_invites", headers=ADMIN_HEADERS,
+            params={"share_id": f"eq.{share_id}", "email": f"eq.{email}", "select": "id", "limit": 1}
+        )
+        if existing_resp.status_code >= 400:
+            raise RuntimeError(f"invite lookup: {existing_resp.status_code} {existing_resp.text[:200]}")
+        if existing_resp.json():
+            raise HTTPException(status_code=400, detail="This person has already been invited")
+
+        insert_resp = await async_client.post(
+            f"{SUPABASE_URL}/rest/v1/chat_share_invites", headers=ADMIN_HEADERS,
+            json={"share_id": share_id, "email": email}
+        )
+        if insert_resp.status_code >= 400:
+            raise RuntimeError(f"invite insert: {insert_resp.status_code} {insert_resp.text[:200]}")
+        # No invite email is sent -- this deployment has no email sender (no SMTP/provider
+        # configured, and Supabase auth's own mail is for its own auth flows, not arbitrary
+        # app notifications) and adding one is explicitly out of scope here. The popover tells
+        # the owner to send the link themselves instead (see renderShareDialogBody).
+        return {"email": email}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _share_db_error("INVITE_CREATE", verified_user_id, e)
+
+@app.delete("/shares/{share_id}/invites/{email}")
+async def delete_invite(share_id: str, email: str, _: None = Depends(rate_limit(30, 3600, by="account")),
+                         verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    email = (email or "").strip().lower()
+    try:
+        share_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
+            params={"id": f"eq.{share_id}", "user_id": f"eq.{verified_user_id}", "select": "id", "limit": 1}
+        )
+        if share_resp.status_code >= 400:
+            raise RuntimeError(f"chat_shares lookup: {share_resp.status_code} {share_resp.text[:200]}")
+        if not share_resp.json():
+            raise HTTPException(status_code=404, detail="Shared link not found")
+
+        # Removing an invite cuts off access immediately -- GET /public/shares/{id} checks this
+        # table live on every request, there's nothing cached anywhere to also invalidate.
+        resp = await async_client.delete(
+            f"{SUPABASE_URL}/rest/v1/chat_share_invites", headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
+            params={"share_id": f"eq.{share_id}", "email": f"eq.{email}"}
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"invite delete: {resp.status_code} {resp.text[:200]}")
+        if not resp.json():
+            raise HTTPException(status_code=404, detail="Invite not found")
+        return {"ok": True}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _share_db_error("INVITE_DELETE", verified_user_id, e)
+
+@app.get("/shares/{share_id}/invites")
+async def list_invites(share_id: str, _: None = Depends(rate_limit(60, 3600, by="account")),
+                        verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        share_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
+            params={"id": f"eq.{share_id}", "user_id": f"eq.{verified_user_id}", "select": "id", "limit": 1}
+        )
+        if share_resp.status_code >= 400:
+            raise RuntimeError(f"chat_shares lookup: {share_resp.status_code} {share_resp.text[:200]}")
+        if not share_resp.json():
+            raise HTTPException(status_code=404, detail="Shared link not found")
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chat_share_invites", headers=ADMIN_HEADERS,
+            params={"share_id": f"eq.{share_id}", "select": "email,created_at", "order": "created_at.asc"}
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"invites list: {resp.status_code} {resp.text[:200]}")
+        return {"invites": resp.json()}
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"CHAT SHARE INVITES LIST ERROR (share_id={share_id}): {type(e).__name__}: {e}", flush=True)
+        return {"invites": []}
+
 # No rate_limit(by="account")/by="device" here -- a public shared link is read by people who were
 # never on this site before and have no device id/session of their own, so by="ip" (the admin-
 # route convention) is the only one that fits a logged-out, cross-device audience.
 #
 # The bearer token is OPTIONAL here (unlike every other /shares route): this page must render
-# with no login at all, never redirecting to one. _get_verified_user_id already returns "" for a
-# missing/invalid/expired token instead of raising, so Depends()-ing it directly is enough to
-# accept a token when one happens to be present without requiring one. It's used for exactly one
-# thing -- telling the owner's own browser apart from everyone else's, so the read-only chat.html
-# share view can show "Open original chat" only to them -- never anything else about the owner.
+# with no login at all, never redirecting to one. _get_verified_identity already returns ""/""
+# for a missing/invalid/expired token instead of raising, so Depends()-ing it directly is enough
+# to accept a token when one happens to be present without requiring one. It's used for two
+# things: telling the owner's own browser apart from everyone else's (is_owner/chat_id, exactly
+# as before), and, for a 'people' share, matching the viewer's VERIFIED email against the invite
+# list -- never a client-supplied email, which could be spoofed to read someone else's share.
 @app.get("/public/shares/{share_id}")
 async def get_public_share(share_id: str, _: None = Depends(rate_limit(60, 60, by="ip")),
-                            verified_user_id: str = Depends(_get_verified_user_id)):
+                            identity: dict = Depends(_get_verified_identity)):
+    verified_user_id = identity["id"]
+    verified_email = identity["email"]
     no_store = {"Cache-Control": "no-store"}
     try:
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
             params={"id": f"eq.{share_id}", "revoked_at": "is.null",
-                    "select": "snapshot,created_at,updated_at,user_id,chat_id", "limit": 1}
+                    "select": "snapshot,created_at,updated_at,user_id,chat_id,visibility", "limit": 1}
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"public share lookup: {resp.status_code} {resp.text[:200]}")
@@ -9325,6 +9555,26 @@ async def get_public_share(share_id: str, _: None = Depends(rate_limit(60, 60, b
             # deliberately indistinguishable -- a 404 never confirms a link ever existed.
             raise HTTPException(status_code=404, detail="Not found", headers=no_store)
         row = rows[0]
+        is_owner = bool(verified_user_id) and verified_user_id == row.get("user_id")
+        visibility = row.get("visibility") or "public"
+
+        # A 'people' share: the owner always gets in (checked first, so a self-view never needs
+        # to be on the invite list); anyone else needs a verified account email that's actually
+        # on the invite list. No token, an unverifiable token, or a verified email that just
+        # isn't invited all take the SAME path as an unknown id -- a plain 404, never a 401 that
+        # would confirm a people-restricted share exists at this id at all.
+        if visibility == "people" and not is_owner:
+            if not verified_email:
+                raise HTTPException(status_code=404, detail="Not found", headers=no_store)
+            invite_resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/chat_share_invites", headers=ADMIN_HEADERS,
+                params={"share_id": f"eq.{share_id}", "email": f"eq.{verified_email}", "select": "id", "limit": 1}
+            )
+            if invite_resp.status_code >= 400:
+                raise RuntimeError(f"invite check: {invite_resp.status_code} {invite_resp.text[:200]}")
+            if not invite_resp.json():
+                raise HTTPException(status_code=404, detail="Not found", headers=no_store)
+
         snapshot = row.get("snapshot") or {}
         try:
             await async_client.post(
@@ -9338,11 +9588,16 @@ async def get_public_share(share_id: str, _: None = Depends(rate_limit(60, 60, b
             "messages": snapshot.get("messages") or [],
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
+            # Safe to disclose to anyone who reaches this line -- they've already either passed
+            # the invite check above or it's a public share. The read-only chat.html share view
+            # uses this to pick "This chat was shared with you." vs the plain public wording.
+            "visibility": visibility,
         }
         # is_owner/chat_id are added ONLY for the verified owner's own request -- every other
-        # viewer (logged out, or logged in as someone else) gets exactly the same four fields as
-        # before, with no trace of who owns this link or which real chat it came from.
-        if verified_user_id and verified_user_id == row.get("user_id"):
+        # viewer (logged out, or logged in as someone else) gets exactly the same fields as
+        # before, with no trace of who owns this link, which real chat it came from, or who
+        # else (if anyone) it's shared with.
+        if is_owner:
             result["is_owner"] = True
             result["chat_id"] = row.get("chat_id")
         body = json.dumps(result)

@@ -195,6 +195,10 @@ def test_route_table():
         ("DELETE", "/shares/{share_id}"): (30, 3600, "account"),
         ("GET", "/public/shares/{share_id}"): (60, 60, "ip"),
         ("POST", "/chats/delete"): (60, 3600, "account"),
+        ("PATCH", "/shares/{share_id}"): (30, 3600, "account"),
+        ("POST", "/shares/{share_id}/invites"): (30, 3600, "account"),
+        ("DELETE", "/shares/{share_id}/invites/{email}"): (30, 3600, "account"),
+        ("GET", "/shares/{share_id}/invites"): (60, 3600, "account"),
     }
     found = {}
     for route in server.app.routes:

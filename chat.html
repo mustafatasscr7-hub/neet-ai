@@ -1582,6 +1582,62 @@
        under viewport-fit=cover, e.g. a PWA or a WebView. */
     .input-area { padding: 16px 24px calc(24px + env(safe-area-inset-bottom, 0px)); background: #0d0d0d; }
 
+    /* ---------------- Share popover (header Share button / chat menu / sidebar "..." > Share).
+       A small anchored popover, not a full-screen modal -- see positionSharePopoverFor. No
+       backdrop at all on desktop (outside click is handled in JS instead); below 620px this
+       becomes a bottom sheet with a light backdrop, and position is fully handled by the media
+       query below rather than positionSharePopoverFor's inline left/top. */
+    .share-popover { position: fixed; z-index: 2000; width: 360px; max-width: calc(100vw - 16px); background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.45); padding: 16px; font-family: 'Inter', sans-serif; }
+    .share-popover-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+    .share-popover-header h3 { margin: 0; font-size: 15px; font-weight: 600; color: #ececec; }
+    .share-popover-close { background: transparent; border: none; color: #666; cursor: pointer; padding: 4px; display: flex; border-radius: 6px; }
+    .share-popover-close:hover { background: #242424; color: #999; }
+    .share-popover-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.35); z-index: 1999; }
+    body.light-mode .share-popover { background: #ffffff !important; border-color: #e0e0e0 !important; }
+    body.light-mode .share-popover-header h3 { color: #0d0d0d !important; }
+    body.light-mode .share-popover-close:hover { background: #f0f0f3 !important; }
+
+    .share-popover-error { margin: 0 0 10px; font-size: 12px; line-height: 1.5; color: #ef4444; }
+    .share-popover-note { margin: 10px 0 0; font-size: 12px; line-height: 1.5; color: #666; }
+    .share-popover-hint { margin: 8px 0 0; font-size: 12px; line-height: 1.5; color: #888; }
+    .share-newer-notice { margin: 8px 0 0; font-size: 12px; line-height: 1.5; color: #f5a524; }
+    body.light-mode .share-popover-note, body.light-mode .share-popover-hint { color: #8a8a94 !important; }
+
+    .share-link-row, .share-invite-row { display: flex; gap: 8px; margin-top: 12px; }
+    .share-link-row input, .share-invite-row input { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px; border: 1px solid #2a2a2a; background: #111; color: #ececec; font-size: 12px; font-family: 'Inter', sans-serif; }
+    body.light-mode .share-link-row input, body.light-mode .share-invite-row input { background: #f7f7fa !important; border-color: #e0e0e5 !important; color: #0d0d0d !important; }
+    .share-popover-btn { flex-shrink: 0; padding: 8px 14px; border-radius: 8px; border: none; background: #4f8ef7; color: #fff; cursor: pointer; font-size: 12px; font-weight: 600; font-family: 'Inter', sans-serif; }
+    .share-popover-btn:hover { filter: brightness(1.08); }
+    .share-popover-btn:disabled { opacity: 0.6; cursor: default; }
+    .share-popover-link-btn { background: transparent; border: none; color: #4f8ef7; cursor: pointer; font-size: 12px; font-weight: 600; font-family: 'Inter', sans-serif; padding: 2px; }
+    .share-popover-link-btn:hover { text-decoration: underline; }
+    .share-popover-link-btn:disabled { opacity: 0.6; cursor: default; text-decoration: none; }
+
+    .share-people-label { margin-top: 14px; font-size: 11px; font-weight: 600; color: #888; text-transform: uppercase; letter-spacing: 0.04em; }
+    .share-people-list { margin-top: 6px; max-height: 160px; overflow-y: auto; }
+    .share-people-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 2px; font-size: 13px; color: #ececec; }
+    body.light-mode .share-people-row { color: #0d0d0d !important; }
+    .share-people-email { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .share-people-remove-btn { flex-shrink: 0; background: transparent; border: none; color: #888; cursor: pointer; font-size: 12px; padding: 2px 4px; }
+    .share-people-remove-btn:hover { color: #ef4444; }
+
+    .share-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; }
+    .share-last-updated { font-size: 11px; color: #666; }
+    body.light-mode .share-last-updated { color: #8a8a94 !important; }
+
+    /* The visibility dropdown reuses .settings-dropdown/.dropdown-trigger/.dropdown-menu/
+       .dropdown-option as-is (see renderSharePopover's own comment) -- this just gives it room
+       to be the popover's full width instead of the Settings tab's fixed min-width pill. */
+    .share-visibility-dropdown { position: relative; }
+    .share-visibility-dropdown .dropdown-trigger { width: 100%; min-width: 0; }
+    .share-visibility-dropdown .dropdown-menu { left: 0; right: 0; width: auto; }
+    .share-visibility-dropdown .dropdown-option { width: 100%; border: none; text-align: left; font-family: inherit; }
+
+    @media (max-width: 620px) {
+      .share-popover-backdrop.visible { display: block; }
+      .share-popover { left: 0; right: 0; top: auto !important; bottom: 0; width: 100%; max-width: 100%; border-radius: 16px 16px 0 0; max-height: 80vh; overflow-y: auto; box-shadow: 0 -8px 30px rgba(0,0,0,0.45); padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px)); }
+    }
+
     /* ---------------- Share mode (/share/<id>, read-only) -- footer bar, loading skeleton,
        and "not available" state. Sit where #inputArea normally does (same position in the DOM,
        same .main flex column), never alongside it -- renderSharedChat/initShareMode always
@@ -2277,7 +2333,7 @@
             <div style="font-size:10px;color:#333;margin-top:10px;text-align:center;" data-i18n="chat.neetDateFormatted">May 4, 2027</div>
           </div>
        </div>
-        <button id="headerShareBtn" class="header-share-btn" style="display:none;" onclick="openShareDialog(currentId)" title="Share" aria-label="Share">
+        <button id="headerShareBtn" class="header-share-btn" style="display:none;" onclick="toggleShareDialog(currentId, this)" title="Share" aria-label="Share">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
           <span class="header-share-label">Share</span>
         </button>
@@ -2416,6 +2472,17 @@
       <img src="/assets/logo.svg" alt="NEET-AI" class="share-unavailable-logo" onerror="this.outerHTML='<span class=&quot;share-unavailable-logo&quot; style=&quot;display:flex;align-items:center;justify-content:center;border-radius:10px;background:#4f8ef7;color:#fff;font-weight:700;font-size:16px;&quot;>N</span>'" />
       <h2>This shared chat is not available</h2>
       <button type="button" class="share-footer-btn" onclick="window.location.href='/login.html'">Try NEET-AI</button>
+    </div>
+
+    <!-- Shown instead of #shareUnavailable when a logged-out viewer's fetch fails -- a "people"
+         share and a genuinely unknown/revoked one are indistinguishable from a 404 alone (the
+         server never hints either way, see GET /public/shares/{id}), so this is shown for ANY
+         logged-out failure, not just a confirmed "people" share -- it offers signing in as the
+         next step without ever confirming this particular link is (or isn't) restricted. -->
+    <div class="share-unavailable" id="shareSignInPrompt" style="display:none;">
+      <img src="/assets/logo.svg" alt="NEET-AI" class="share-unavailable-logo" onerror="this.outerHTML='<span class=&quot;share-unavailable-logo&quot; style=&quot;display:flex;align-items:center;justify-content:center;border-radius:10px;background:#4f8ef7;color:#fff;font-weight:700;font-size:16px;&quot;>N</span>'" />
+      <h2>Sign in with the email this chat was shared with</h2>
+      <button type="button" class="share-footer-btn" id="shareSignInBtn">Log in</button>
     </div>
   </div>
 
@@ -8409,7 +8476,7 @@ function plainTextFromMarkdown(text) {
           } else if (action === 'pin') {
             await togglePinConversation(id);
           } else if (action === 'share') {
-            await openShareDialog(id);
+            await openShareDialog(id, menuBtn);
           }
         });
       });
@@ -8746,6 +8813,7 @@ function plainTextFromMarkdown(text) {
     }
 
     function loadConversationFromSupabase(chat) {
+      closeSharePopover();
       chatWindow.innerHTML = '';
       inputArea.style.display = 'block';
       const messages = chat.messages;
@@ -8763,6 +8831,7 @@ function plainTextFromMarkdown(text) {
     function loadConversation(id) {
       const conv = conversations.find(c => c.id === id || c.supabaseId === id);
       if (!conv) return;
+      closeSharePopover();
       chatWindow.innerHTML = '';
       const messages = conv.messages;
       const startIndex = Math.max(0, messages.length - CHAT_PAGE_SIZE);
@@ -8778,6 +8847,7 @@ function plainTextFromMarkdown(text) {
     }
 
     function showWelcome() {
+      closeSharePopover();
       chatWindow.innerHTML = '';
       oldestRenderedIndex = null;
       const longChatNudgeEl = document.getElementById('longChatNudge');
@@ -10718,7 +10788,12 @@ function plainTextFromMarkdown(text) {
       };
     }
 
-    // ---------- Share dialog (header Share button, chat menu > Share) ----------
+    // ---------- Share popover (header Share button, chat menu > Share, sidebar "..." > Share) ----------
+    // Claude-style: a small popover anchored under whichever button opened it, not a full-screen
+    // centered modal -- see closeSharePopover/positionSharePopoverFor for the anchoring/backdrop
+    // split between desktop (no backdrop, outside-click-to-close) and the <=620px bottom sheet
+    // (light backdrop, CSS takes over position entirely).
+    //
     // server.py's POST/GET /shares/... return a path ("/share/<id>"), never an absolute URL --
     // this API is reached from production, every Vercel preview branch AND localhost (see its
     // CORS comment), so there's no one "real" origin for it to hardcode. The browser calling it
@@ -10727,24 +10802,73 @@ function plainTextFromMarkdown(text) {
       return window.location.origin + path;
     }
 
-    const SHARE_DIALOG_NOTE = 'Anyone with the link can read a copy of this chat up to now. Attachments are not included. Do not share anything you would not post publicly.';
+    const SHARE_DIALOG_NOTE = 'Anyone with access can read a copy of this chat up to now. Attachments are not included. Do not share anything you would not post publicly.';
+    const SHARE_VISIBILITY_OPTIONS = [
+      { value: 'private', label: 'Private - only you' },
+      { value: 'people', label: 'Specific people - only invited emails' },
+      { value: 'public', label: 'Public - anyone with the link' },
+    ];
 
     // 429 is RATE_LIMIT_DETAIL server-side -- generic, technical wording shared across the
     // whole app (and not this feature's to rewrite everywhere it's used). Caps (300 messages,
-    // 500 KB, 50-shares-per-account) already come back from server.py as plain, friendly
-    // sentences, so those pass through untouched; anything else falls back to one generic line
-    // rather than ever surfacing a raw/technical server error in this dialog.
+    // 500 KB, 50-shares-per-account, 20-invitees, invalid email, self-invite, already-invited)
+    // already come back from server.py as plain, friendly sentences, so those pass through
+    // untouched; anything else falls back to one generic line rather than ever surfacing a raw/
+    // technical server error in this popover.
     function shareDialogErrorText(status, detail) {
       if (status === 429) return "You're doing that too quickly. Please wait a bit and try again.";
       if (detail && typeof detail === 'string') return detail;
       return "Couldn't share this chat. Please try again.";
     }
 
-    // Looked up fresh from GET /shares every time the dialog opens (rather than cached on
-    // `conv`) -- it's the one source of truth both this dialog and the Settings > Account
+    // Single source of truth for whichever share is currently open in the popover -- null
+    // whenever the popover itself is closed. Every render/action function below reads and
+    // mutates this in place rather than threading a dozen arguments through every call.
+    let shareDialogState = null;
+
+    function closeSharePopover() {
+      const pop = document.getElementById('sharePopover');
+      if (pop) pop.remove();
+      const backdrop = document.getElementById('sharePopoverBackdrop');
+      if (backdrop) backdrop.classList.remove('visible');
+      document.removeEventListener('click', shareOutsideClickHandler, true);
+      document.removeEventListener('keydown', shareEscHandler, true);
+      shareDialogState = null;
+    }
+
+    function shareOutsideClickHandler(e) {
+      const pop = document.getElementById('sharePopover');
+      if (!pop || pop.contains(e.target)) return;
+      closeSharePopover();
+    }
+
+    function shareEscHandler(e) {
+      if (e.key === 'Escape') closeSharePopover();
+    }
+
+    // Right-aligned under the anchor on desktop, viewport-clamped so it never runs off either
+    // edge (same idea as positionItemMenu's own clamping) -- a fixed 360px width means this can
+    // run before the popover's own content has rendered, unlike that helper. Below 620px the
+    // bottom-sheet CSS takes over position entirely (left/right/bottom:0), so this is skipped.
+    function positionSharePopoverFor(anchorEl) {
+      if (window.innerWidth <= 620) return;
+      const pop = document.getElementById('sharePopover');
+      if (!pop || !anchorEl) return;
+      const rect = anchorEl.getBoundingClientRect();
+      const width = 360;
+      let left = rect.right - width;
+      left = Math.max(8, Math.min(left, window.innerWidth - width - 8));
+      let top = rect.bottom + 8;
+      top = Math.min(top, window.innerHeight - 8);
+      pop.style.left = left + 'px';
+      pop.style.top = top + 'px';
+    }
+
+    // Looked up fresh from GET /shares every time the popover opens (rather than cached on
+    // `conv`) -- it's the one source of truth both this popover and the Settings > Account
     // "Shared chats" list read from, so unsharing in one place is always reflected in the other
     // without needing to keep two caches in sync.
-    async function openShareDialog(id) {
+    async function openShareDialog(id, anchorEl) {
       const conv = conversations.find(c => c.id === id || c.supabaseId === id);
       const chatId = conv && conv.supabaseId;
       const title = (conv && conv.title) || displayableTitle(document.getElementById('chatTitleText')?.textContent);
@@ -10756,160 +10880,322 @@ function plainTextFromMarkdown(text) {
       if (!session) { alert('Log in to share this chat.'); return; }
       if (!chatId) { alert('Send a message first, then try sharing again.'); return; }
 
-      const existing = document.getElementById('shareModal');
-      if (existing) existing.remove();
-      const modal = document.createElement('div');
-      modal.id = 'shareModal';
-      modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.75);z-index:2000;display:flex;align-items:center;justify-content:center;';
-      modal.onclick = function(e) { if (e.target === modal) modal.remove(); };
-      const box = document.createElement('div');
-      box.id = 'shareModalBox';
-      box.style.cssText = 'background:#1a1a1a;border:1px solid #2a2a2a;border-radius:12px;padding:24px;max-width:420px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,0.5);font-family:Inter,sans-serif;';
-      box.innerHTML = `
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
-          <h3 style="margin:0;font-size:16px;font-weight:600;color:#ececec;">Share chat</h3>
-          <button id="shareModalCloseBtn" type="button" title="Close" aria-label="Close" style="background:transparent;border:none;color:#666;cursor:pointer;padding:4px;display:flex;border-radius:6px;">
+      closeSharePopover();
+      shareDialogState = { chatId, title, session, share: null, liveMessageCount, invites: [] };
+
+      let backdrop = document.getElementById('sharePopoverBackdrop');
+      if (!backdrop) {
+        backdrop = document.createElement('div');
+        backdrop.id = 'sharePopoverBackdrop';
+        backdrop.className = 'share-popover-backdrop';
+        backdrop.onclick = closeSharePopover;
+        document.body.appendChild(backdrop);
+      }
+      backdrop.classList.add('visible');
+      const pop = document.createElement('div');
+      pop.id = 'sharePopover';
+      pop.className = 'share-popover';
+      pop.setAttribute('role', 'dialog');
+      pop.setAttribute('aria-label', 'Share chat');
+      pop.innerHTML = `
+        <div class="share-popover-header">
+          <h3>Share chat</h3>
+          <button type="button" id="sharePopoverCloseBtn" class="share-popover-close" title="Close" aria-label="Close">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
-        <div id="shareModalBody" style="font-size:13px;color:#888;">Loading...</div>
+        <div id="sharePopoverBody" style="font-size:13px;color:#888;">Loading...</div>
       `;
-      modal.appendChild(box);
-      document.body.appendChild(modal);
-      document.getElementById('shareModalCloseBtn').onclick = () => modal.remove();
+      document.body.appendChild(pop);
+      document.getElementById('sharePopoverCloseBtn').onclick = closeSharePopover;
+      positionSharePopoverFor(anchorEl || document.getElementById('headerShareBtn'));
+      // capture: true so this runs even if something inside the popover's own content later
+      // calls stopPropagation (the visibility dropdown's own options already do, to keep a
+      // dropdown click from also being read as "outside the popover").
+      document.addEventListener('click', shareOutsideClickHandler, true);
+      document.addEventListener('keydown', shareEscHandler, true);
 
-      let share = null;
       try {
         const res = await fetch(`${API_BASE}/shares`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
         const data = await res.json().catch(() => ({}));
-        if (res.ok) share = (data.shares || []).find(s => s.chat_id === chatId) || null;
-      } catch (e) { /* treated as "not shared yet" below -- the Public option still works from there */ }
-      if (document.getElementById('shareModal') !== modal) return; // dialog was closed mid-fetch
-      renderShareDialogBody(chatId, title, session, share, liveMessageCount);
+        if (!shareDialogState) return; // popover was closed mid-fetch
+        const share = res.ok ? (data.shares || []).find(s => s.chat_id === chatId) || null : null;
+        shareDialogState.share = share;
+        if (share && share.visibility === 'people') await refreshShareInvites();
+      } catch (e) { /* treated as "not shared yet" below -- the Public/Specific people options still work from there */ }
+      if (!shareDialogState) return;
+      renderSharePopover();
     }
 
-    function shareDialogButtonStyle(primary) {
-      return primary
-        ? 'padding:8px 16px;border-radius:8px;border:none;background:#4f8ef7;color:white;cursor:pointer;font-size:13px;font-weight:600;font-family:Inter,sans-serif;'
-        : 'padding:8px 16px;border-radius:8px;border:1px solid #3a3a3a;background:transparent;color:#ececec;cursor:pointer;font-size:13px;font-family:Inter,sans-serif;';
+    function toggleShareDialog(id, anchorEl) {
+      if (shareDialogState && document.getElementById('sharePopover')) { closeSharePopover(); return; }
+      openShareDialog(id, anchorEl);
     }
 
-    // isPublic/isPublicOption together pick one of three looks: the currently-selected option
-    // (filled, blue if it's "Public" -- the live/visible state, plain white/grey if "Private"),
-    // or the unselected option (flat, muted, still clickable to switch).
-    function shareVisibilityBtnStyle(selected, isPublicOption) {
-      if (!selected) return 'flex:1;padding:7px 14px;border-radius:7px;border:1px solid transparent;background:transparent;color:#888;cursor:pointer;font-size:12px;font-weight:500;font-family:Inter,sans-serif;';
-      return isPublicOption
-        ? 'flex:1;padding:7px 14px;border-radius:7px;border:1px solid #4f8ef730;background:#4f8ef71f;color:#4f8ef7;cursor:pointer;font-size:12px;font-weight:600;font-family:Inter,sans-serif;'
-        : 'flex:1;padding:7px 14px;border-radius:7px;border:1px solid transparent;background:#2a2a2a;color:#ececec;cursor:pointer;font-size:12px;font-weight:600;font-family:Inter,sans-serif;';
+    async function refreshShareInvites() {
+      const s = shareDialogState;
+      if (!s || !s.share) return;
+      try {
+        const res = await fetch(`${API_BASE}/shares/${s.share.id}/invites`, { headers: { 'Authorization': `Bearer ${s.session.access_token}` } });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) s.invites = data.invites || [];
+      } catch (e) { /* the list is a nice-to-have on open -- a failed fetch just leaves it empty */ }
     }
 
-    function renderShareDialogBody(chatId, title, session, share, liveMessageCount) {
-      const body = document.getElementById('shareModalBody');
-      if (!body) return;
-      const isPublic = !!share;
+    function showSharePopoverError(text) {
+      const el = document.getElementById('sharePopoverError');
+      if (el) el.innerHTML = `<p class="share-popover-error">${escapeHtml(text)}</p>`;
+    }
+    function clearSharePopoverError() {
+      const el = document.getElementById('sharePopoverError');
+      if (el) el.innerHTML = '';
+    }
 
-      // The Private/Public selector is the one thing that never gets wiped by an error message
-      // below it (errors only ever replace #shareDialogContent) -- switching visibility must
-      // stay possible even right after a failed attempt.
+    // The visibility dropdown reuses the exact same .settings-dropdown/.dropdown-trigger/
+    // .dropdown-menu/.dropdown-option classes (and their existing light-mode overrides) the
+    // Settings tab's Theme/Font Size/Language dropdowns already use -- same look for free, and
+    // the SAME global outside-click/Escape listeners (document-level, keyed off those class
+    // names, not a specific container) already close it automatically. Its own toggle/choose
+    // logic is separate from SETTINGS_DROPDOWNS on purpose: choosing an option here makes a real
+    // network call and re-renders the whole popover body, neither of which that generic registry
+    // (built for instant, synchronous settings like theme/font) is set up to do.
+    function toggleShareVisibilityDropdown() {
+      const el = document.getElementById('shareVisibilityDropdown');
+      if (!el) return;
+      el.classList.toggle('open');
+    }
+
+    function renderSharePopover() {
+      const s = shareDialogState;
+      const body = document.getElementById('sharePopoverBody');
+      if (!s || !body) return;
+      const mode = s.share ? s.share.visibility : 'private';
+      const currentLabel = (SHARE_VISIBILITY_OPTIONS.find(o => o.value === mode) || SHARE_VISIBILITY_OPTIONS[0]).label;
       body.innerHTML = `
-        <div style="display:flex;gap:4px;background:#111;border:1px solid #2a2a2a;border-radius:9px;padding:3px;margin-bottom:16px;">
-          <button id="shareVisPrivateBtn" type="button" style="${shareVisibilityBtnStyle(!isPublic, false)}">Private</button>
-          <button id="shareVisPublicBtn" type="button" style="${shareVisibilityBtnStyle(isPublic, true)}">Public</button>
+        <div class="settings-dropdown share-visibility-dropdown" id="shareVisibilityDropdown">
+          <button type="button" class="dropdown-trigger" onclick="event.stopPropagation(); toggleShareVisibilityDropdown()">
+            <span class="dropdown-option-label"><span>${escapeHtml(currentLabel)}</span></span>
+            <svg class="dropdown-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div class="dropdown-menu" role="listbox">
+            ${SHARE_VISIBILITY_OPTIONS.map(o => `
+              <button type="button" class="dropdown-option${o.value === mode ? ' selected' : ''}" role="option" aria-selected="${o.value === mode}" onclick="event.stopPropagation(); chooseShareVisibility('${o.value}')">
+                <span class="dropdown-option-label"><span>${escapeHtml(o.label)}</span></span>
+                ${o.value === mode ? '<span class="dropdown-check">✓</span>' : ''}
+              </button>
+            `).join('')}
+          </div>
         </div>
-        <div id="shareDialogContent"></div>
+        <div id="sharePopoverError"></div>
+        <div id="sharePopoverModeContent"></div>
       `;
-      const content = document.getElementById('shareDialogContent');
+      renderSharePopoverModeContent();
+    }
 
-      document.getElementById('shareVisPublicBtn').onclick = async function() {
-        if (isPublic) return;
-        this.disabled = true;
-        try {
-          const res = await fetch(`${API_BASE}/shares`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
-            body: JSON.stringify({ chat_id: chatId })
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            content.innerHTML = `<p style="color:#ef4444;margin:0;">${escapeHtml(shareDialogErrorText(res.status, data.detail))}</p>`;
-            this.disabled = false;
-            return;
-          }
-          renderShareDialogBody(chatId, title, session, { id: data.id, chat_id: chatId, title, created_at: data.created_at, updated_at: data.updated_at, view_count: 0, message_count: liveMessageCount || 0 }, liveMessageCount);
-        } catch (e) {
-          content.innerHTML = `<p style="color:#ef4444;margin:0;">Couldn't share this chat. Please try again.</p>`;
-          this.disabled = false;
-        }
-      };
-      document.getElementById('shareVisPrivateBtn').onclick = async function() {
-        if (!isPublic) return;
-        const ok = await showConfirmModal('This will disable the public link. Anyone who has it will no longer be able to view this chat.', { confirmLabel: 'Make private', danger: true });
-        if (!ok) return;
-        try {
-          const res = await fetch(`${API_BASE}/shares/${share.id}`, {
-            method: 'DELETE',
-            headers: { 'Authorization': `Bearer ${session.access_token}` }
-          });
-          if (!res.ok && res.status !== 404) {
-            content.innerHTML = `<p style="color:#ef4444;margin:0;">${escapeHtml(shareDialogErrorText(res.status, null))}</p>`;
-            return;
-          }
-        } catch (e) {
-          content.innerHTML = `<p style="color:#ef4444;margin:0;">Couldn't make this chat private. Please try again.</p>`;
-          return;
-        }
-        renderShareDialogBody(chatId, title, session, null, liveMessageCount);
-      };
+    function renderSharePopoverModeContent() {
+      const s = shareDialogState;
+      const el = document.getElementById('sharePopoverModeContent');
+      if (!s || !el) return;
 
-      if (!share) {
-        content.innerHTML = `<p style="margin:0;line-height:1.6;color:#999;">${escapeHtml(SHARE_DIALOG_NOTE)}</p>`;
+      if (!s.share) {
+        el.innerHTML = `<p class="share-popover-note">${escapeHtml(SHARE_DIALOG_NOTE)}</p>`;
         return;
       }
 
-      const url = shareFullUrl(share.url || `/share/${share.id}`);
-      const hasNewerMessages = typeof liveMessageCount === 'number' && typeof share.message_count === 'number' && liveMessageCount > share.message_count;
-      content.innerHTML = `
-        <p style="margin:0 0 10px;line-height:1.6;color:#999;">Anyone with this link can view a copy of this chat as shared ${formatSessionTime(share.updated_at || share.created_at)}.</p>
-        ${hasNewerMessages ? '<p style="margin:0 0 10px;line-height:1.5;color:#f5a524;font-size:12px;">This chat has new messages since it was last shared. Update the link to include them.</p>' : ''}
-        <div style="display:flex;gap:8px;margin-bottom:14px;">
-          <input id="shareUrlInput" type="text" readonly value="${escapeHtml(url)}" style="flex:1;min-width:0;padding:8px 10px;border-radius:8px;border:1px solid #2a2a2a;background:#111;color:#ececec;font-size:12px;font-family:Inter,sans-serif;" onclick="this.select()">
-          <button id="shareCopyBtn" style="${shareDialogButtonStyle(false)};flex-shrink:0;">Copy link</button>
+      const url = shareFullUrl(s.share.url || `/share/${s.share.id}`);
+      const hasNewerMessages = typeof s.liveMessageCount === 'number' && typeof s.share.message_count === 'number' && s.liveMessageCount > s.share.message_count;
+      let html = `
+        <div class="share-link-row">
+          <input id="shareUrlInput" type="text" readonly value="${escapeHtml(url)}" onclick="this.select()">
+          <button type="button" id="shareCopyBtn" class="share-popover-btn">Copy link</button>
         </div>
-        <div style="display:flex;justify-content:flex-end;margin-bottom:14px;">
-          <button id="shareUpdateBtn" style="${shareDialogButtonStyle(false)}">Update shared chat</button>
-        </div>
-        <p style="margin:0;line-height:1.5;color:#666;font-size:12px;">${escapeHtml(SHARE_DIALOG_NOTE)}</p>
       `;
+      if (s.share.visibility === 'people') {
+        // No invite email is sent (see POST /shares/{id}/invites on the server -- this
+        // deployment has no email sender configured, and adding one is out of scope here), so
+        // the owner has to pass the link along themselves -- same Copy link button right above.
+        html += `<p class="share-popover-hint">Send this link to the people you invited</p>`;
+        html += `
+          <div class="share-invite-row">
+            <input id="shareInviteEmailInput" type="email" placeholder="Email address" autocomplete="off" aria-label="Email address to invite">
+            <button type="button" id="shareInviteBtn" class="share-popover-btn">Invite</button>
+          </div>
+          <div class="share-people-label">People with access</div>
+          <div id="sharePeopleList" class="share-people-list">${renderSharePeopleListHtml()}</div>
+        `;
+      }
+      html += `
+        <div class="share-meta-row">
+          <span class="share-last-updated">Last updated ${formatSessionTime(s.share.updated_at || s.share.created_at)}</span>
+          <button type="button" id="shareUpdateBtn" class="share-popover-link-btn">Update shared chat</button>
+        </div>
+      `;
+      if (hasNewerMessages) {
+        html += `<p class="share-newer-notice">This chat has newer messages than the shared copy.</p>`;
+      }
+      html += `<p class="share-popover-note">${escapeHtml(SHARE_DIALOG_NOTE)}</p>`;
+      el.innerHTML = html;
+
       document.getElementById('shareCopyBtn').onclick = function() {
         navigator.clipboard.writeText(url).then(() => {
           const old = this.textContent;
           this.textContent = 'Copied';
-          setTimeout(() => { if (this) this.textContent = old; }, 1500);
+          setTimeout(() => { if (this) this.textContent = old; }, 2000);
         });
       };
-      document.getElementById('shareUpdateBtn').onclick = async function() {
-        this.disabled = true;
-        this.textContent = 'Updating...';
-        try {
-          const res = await fetch(`${API_BASE}/shares/${share.id}/update`, {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${session.access_token}` }
+      document.getElementById('shareUpdateBtn').onclick = shareUpdateSnapshot;
+      if (s.share.visibility === 'people') {
+        document.getElementById('shareInviteBtn').onclick = submitShareInvite;
+        document.getElementById('shareInviteEmailInput').addEventListener('keydown', function(e) {
+          if (e.key === 'Enter') { e.preventDefault(); submitShareInvite(); }
+        });
+        document.querySelectorAll('#sharePeopleList .share-people-remove-btn').forEach(btn => {
+          btn.onclick = function() { removeShareInvite(this.dataset.email); };
+        });
+      }
+    }
+
+    // Owner is always listed first and is never removable (there's nothing to invite/revoke --
+    // they ARE the share). escapeHtml on the email here isn't defense against this app's own
+    // server (already lowercased/validated server-side) so much as a second, independent layer
+    // against a share that somehow stored something odd -- this renders straight into innerHTML.
+    function renderSharePeopleListHtml() {
+      const s = shareDialogState;
+      const ownerRow = `<div class="share-people-row"><span class="share-people-email">You (owner)</span></div>`;
+      const inviteRows = (s.invites || []).map(inv => `
+        <div class="share-people-row">
+          <span class="share-people-email">${escapeHtml(inv.email)}</span>
+          <button type="button" class="share-people-remove-btn" data-email="${escapeHtml(inv.email)}">Remove</button>
+        </div>
+      `).join('');
+      return ownerRow + inviteRows;
+    }
+
+    // The 3x3 transition matrix: no share yet -> people/public creates one (POST /shares);
+    // people <-> public on an existing share switches it in place (PATCH /shares/{id}, same
+    // link); anything -> private revokes it (DELETE /shares/{id}). Selecting the mode that's
+    // already active is a deliberate no-op -- no request, no re-render, matching Claude's own
+    // dropdown behavior for "you picked what's already selected."
+    async function chooseShareVisibility(value) {
+      document.querySelectorAll('.settings-dropdown.open').forEach(d => d.classList.remove('open'));
+      const s = shareDialogState;
+      if (!s) return;
+      const currentMode = s.share ? s.share.visibility : 'private';
+      if (value === currentMode) return;
+
+      clearSharePopoverError();
+      try {
+        if (value === 'private') {
+          if (s.share) {
+            const res = await fetch(`${API_BASE}/shares/${s.share.id}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${s.session.access_token}` } });
+            if (!res.ok && res.status !== 404) {
+              const data = await res.json().catch(() => ({}));
+              showSharePopoverError(shareDialogErrorText(res.status, data.detail));
+              return;
+            }
+          }
+          s.share = null;
+          s.invites = [];
+        } else if (!s.share) {
+          const res = await fetch(`${API_BASE}/shares`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${s.session.access_token}` },
+            body: JSON.stringify({ chat_id: s.chatId, visibility: value })
           });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            content.insertAdjacentHTML('beforeend', `<p style="color:#ef4444;margin:10px 0 0;">${escapeHtml(shareDialogErrorText(res.status, data.detail))}</p>`);
-            this.disabled = false;
-            this.textContent = 'Update shared chat';
-            return;
-          }
-          renderShareDialogBody(chatId, title, session, { ...share, updated_at: data.updated_at, message_count: liveMessageCount != null ? liveMessageCount : share.message_count }, liveMessageCount);
-        } catch (e) {
-          content.insertAdjacentHTML('beforeend', `<p style="color:#ef4444;margin:10px 0 0;">Couldn't update the shared link. Please try again.</p>`);
-          this.disabled = false;
-          this.textContent = 'Update shared chat';
+          if (!res.ok) { showSharePopoverError(shareDialogErrorText(res.status, data.detail)); return; }
+          s.share = { id: data.id, chat_id: s.chatId, title: s.title, created_at: data.created_at, updated_at: data.updated_at, view_count: 0, message_count: s.liveMessageCount || 0, visibility: data.visibility };
+          s.invites = [];
+        } else {
+          const res = await fetch(`${API_BASE}/shares/${s.share.id}`, {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${s.session.access_token}` },
+            body: JSON.stringify({ visibility: value })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) { showSharePopoverError(shareDialogErrorText(res.status, data.detail)); return; }
+          s.share.visibility = data.visibility;
+          if (value === 'people') await refreshShareInvites();
         }
-      };
+        if (shareDialogState === s) renderSharePopover();
+      } catch (e) {
+        showSharePopoverError("Couldn't update sharing. Please try again.");
+      }
+    }
+
+    async function submitShareInvite() {
+      const s = shareDialogState;
+      if (!s || !s.share) return;
+      const input = document.getElementById('shareInviteEmailInput');
+      const email = (input.value || '').trim();
+      if (!email) return;
+      clearSharePopoverError();
+      const btn = document.getElementById('shareInviteBtn');
+      btn.disabled = true;
+      try {
+        const res = await fetch(`${API_BASE}/shares/${s.share.id}/invites`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${s.session.access_token}` },
+          body: JSON.stringify({ email })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { showSharePopoverError(shareDialogErrorText(res.status, data.detail)); return; }
+        s.invites = s.invites || [];
+        s.invites.push({ email: data.email, created_at: new Date().toISOString() });
+        input.value = '';
+        renderSharePopoverModeContent();
+      } catch (e) {
+        showSharePopoverError("Couldn't send that invite. Please try again.");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function removeShareInvite(email) {
+      const s = shareDialogState;
+      if (!s || !s.share) return;
+      clearSharePopoverError();
+      try {
+        const res = await fetch(`${API_BASE}/shares/${s.share.id}/invites/${encodeURIComponent(email)}`, {
+          method: 'DELETE', headers: { 'Authorization': `Bearer ${s.session.access_token}` }
+        });
+        if (!res.ok && res.status !== 404) {
+          const data = await res.json().catch(() => ({}));
+          showSharePopoverError(shareDialogErrorText(res.status, data.detail));
+          return;
+        }
+      } catch (e) {
+        showSharePopoverError("Couldn't remove that person. Please try again.");
+        return;
+      }
+      s.invites = (s.invites || []).filter(i => i.email !== email);
+      renderSharePopoverModeContent();
+    }
+
+    async function shareUpdateSnapshot() {
+      const s = shareDialogState;
+      if (!s || !s.share) return;
+      clearSharePopoverError();
+      const btn = document.getElementById('shareUpdateBtn');
+      const old = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Updating...';
+      try {
+        const res = await fetch(`${API_BASE}/shares/${s.share.id}/update`, {
+          method: 'POST', headers: { 'Authorization': `Bearer ${s.session.access_token}` }
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showSharePopoverError(shareDialogErrorText(res.status, data.detail));
+          btn.disabled = false;
+          btn.textContent = old;
+          return;
+        }
+        s.share.updated_at = data.updated_at;
+        s.share.message_count = s.liveMessageCount != null ? s.liveMessageCount : s.share.message_count;
+        renderSharePopoverModeContent();
+      } catch (e) {
+        showSharePopoverError("Couldn't update the shared link. Please try again.");
+        btn.disabled = false;
+        btn.textContent = old;
+      }
     }
 
     // ---------- Active Sessions list (Settings > Account) ----------
@@ -12383,14 +12669,14 @@ function plainTextFromMarkdown(text) {
         container.innerHTML = `
           <div class="sessions-table shared-links-table">
             <div class="sessions-row sessions-head">
-              <div>Title</div><div>Created</div><div>Updated</div><div>Views</div><div></div>
+              <div>Title</div><div>Mode</div><div>Updated</div><div>Views</div><div></div>
             </div>
             ${shares.map(s => `
               <div class="sessions-row">
                 <div class="sessions-device-cell">
                   <a class="sessions-device-name" href="${escapeHtml(shareFullUrl(`/share/${s.id}`))}" target="_blank" rel="noopener" title="${escapeHtml(s.title || 'Untitled chat')}" style="color:inherit;text-decoration:none;">${escapeHtml(s.title || 'Untitled chat')}</a>
                 </div>
-                <div class="sessions-cell muted sessions-meta" data-label="Created">${formatSessionTime(s.created_at)}</div>
+                <div class="sessions-cell muted sessions-meta" data-label="Mode">${s.visibility === 'people' ? `${localizeNum(s.invite_count || 0)} people` : 'Public'}</div>
                 <div class="sessions-cell muted sessions-meta" data-label="Updated">${formatSessionTime(s.updated_at)}</div>
                 <div class="sessions-cell muted sessions-meta" data-label="Views">${s.view_count || 0}</div>
                 <div style="display:flex;gap:6px;">
@@ -12625,6 +12911,7 @@ function plainTextFromMarkdown(text) {
       document.getElementById('inputArea').style.display = 'none';
       document.getElementById('shareFooterBar').style.display = 'none';
       document.getElementById('shareUnavailable').style.display = 'none';
+      document.getElementById('shareSignInPrompt').style.display = 'none';
       document.getElementById('shareLoadingSkeleton').style.display = 'flex';
     }
 
@@ -12632,7 +12919,23 @@ function plainTextFromMarkdown(text) {
       document.getElementById('shareLoadingSkeleton').style.display = 'none';
       document.getElementById('shareFooterBar').style.display = 'none';
       document.getElementById('inputArea').style.display = 'none';
+      document.getElementById('shareSignInPrompt').style.display = 'none';
       document.getElementById('shareUnavailable').style.display = 'flex';
+    }
+
+    // Shown instead of showShareUnavailable() whenever the viewer is logged OUT and the fetch
+    // failed -- see #shareSignInPrompt's own comment for why this can't (and shouldn't try to)
+    // confirm whether this specific link is really a "people" share. ?redirect= is read by
+    // login.html (see its own safeRedirectTarget) to land back on this exact share URL, not the
+    // normal post-login chat.html, once signed in.
+    function showShareSignInPrompt() {
+      document.getElementById('shareLoadingSkeleton').style.display = 'none';
+      document.getElementById('shareFooterBar').style.display = 'none';
+      document.getElementById('inputArea').style.display = 'none';
+      document.getElementById('shareUnavailable').style.display = 'none';
+      const btn = document.getElementById('shareSignInBtn');
+      btn.onclick = () => { window.location.href = '/login.html?redirect=' + encodeURIComponent(window.location.pathname); };
+      document.getElementById('shareSignInPrompt').style.display = 'flex';
     }
 
     function updateShareHeaderTitle(title, updatedAtIso) {
@@ -12654,7 +12957,7 @@ function plainTextFromMarkdown(text) {
         btn.textContent = 'Open original chat';
         btn.onclick = () => { window.location.href = '/chat.html?open=' + encodeURIComponent(data.chat_id); };
       } else if (session) {
-        textEl.textContent = 'This is a shared chat.';
+        textEl.textContent = data.visibility === 'people' ? 'This chat was shared with you.' : 'This is a shared chat.';
         btn.textContent = 'Go to your chats';
         btn.onclick = () => { window.location.href = '/chat.html'; };
       } else {
@@ -12733,11 +13036,19 @@ function plainTextFromMarkdown(text) {
         const headers = {};
         if (session) headers['Authorization'] = 'Bearer ' + session.access_token;
         const res = await fetch(`${API_BASE}/public/shares/${encodeURIComponent(SHARE_ID)}`, { headers });
-        if (!res.ok) { showShareUnavailable(); return; }
+        if (!res.ok) {
+          // Logged out: offer sign-in as the next step rather than flatly saying "not
+          // available" -- a people-share and a genuinely unknown one are indistinguishable from
+          // this 404 alone (by design), so this is shown for ANY logged-out failure, never a
+          // confirmation that this particular link is (or isn't) restricted. Logged in (with
+          // the wrong email, or it's just gone): the plain unavailable state, no hints either.
+          if (!session) { showShareSignInPrompt(); } else { showShareUnavailable(); }
+          return;
+        }
         const data = await res.json();
         renderSharedChat(data, session);
       } catch (e) {
-        showShareUnavailable();
+        if (!session) { showShareSignInPrompt(); } else { showShareUnavailable(); }
       }
     }
 
