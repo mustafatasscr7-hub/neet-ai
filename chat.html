@@ -271,8 +271,8 @@
     body.light-mode .pyq-item { border-color: #ececf0 !important; color: #55555f !important; }
     body.light-mode .action-btn { color: #8a8a94 !important; }
     body.light-mode .action-btn:hover { background: #ececf0 !important; color: #222228 !important; }
-    body.light-mode .action-btn.feedback-btn.voted-up, body.light-mode .action-btn.feedback-btn.voted-down { background: #ececf0 !important; color: #222228 !important; }
-    body.light-mode .action-btn.feedback-btn.voted-up:hover, body.light-mode .action-btn.feedback-btn.voted-down:hover { background: #ececf0 !important; color: #222228 !important; }
+    body.light-mode .action-btn.feedback-btn.voted-up, body.light-mode .action-btn.feedback-btn.voted-down { background: rgba(79, 142, 247, 0.12) !important; color: #4f8ef7 !important; }
+    body.light-mode .action-btn.feedback-btn.voted-up:hover, body.light-mode .action-btn.feedback-btn.voted-down:hover { background: rgba(79, 142, 247, 0.18) !important; color: #4f8ef7 !important; }
     body.light-mode .muted-text { color: #7a7a85 !important; }
 
     /* PYQ modal (opened from chat via "Previous Year Questions") */
@@ -1875,7 +1875,7 @@
     .pyq-results { margin-top: 12px; border-top: 1px solid #1e1e1e; padding-top: 12px; }
     .pyq-item { padding: 8px 0; border-bottom: 1px solid #1a1a1a; font-size: 13px; color: #aaa; line-height: 1.5; }
    .pyq-year { color: #4f8ef7; font-weight: 600; margin-right: 8px; }
- .message-actions { display: flex; align-items: center; gap: 4px; margin-top: 6px; opacity: 0; transition: opacity 0.2s; width: fit-content; }
+ .message-actions { display: flex; align-items: center; flex-wrap: nowrap; gap: 2px; margin-top: 6px; opacity: 0; transition: opacity 0.2s; width: fit-content; }
     /* Matches Claude.ai's own pattern: hover-to-reveal on every message EXCEPT the most recent
        one, which stays permanently visible (see markLatestMessageRow's MutationObserver below --
        .is-latest tracks whichever .message-row is currently last in #chatWindow, and moves to the
@@ -1886,21 +1886,22 @@
     .message-row:hover .message-actions { opacity: 1; }
     .message-content:hover .message-actions { opacity: 1; }
     .message-row.is-latest .message-actions { opacity: 1; }
-.message-time { font-size: 11px; font-weight: 500; color: rgba(255,255,255,0.35); padding: 0 4px; align-self: center; user-select: none; }
-  
-    .action-btn { background: transparent; border: none; color: #666; cursor: pointer; padding: 4px 6px; border-radius: 6px; display: flex; align-items: center; justify-content: center; transition: all 0.2s; }
-    .action-btn:hover { background: #1a1a1a; color: #ccc; }
-    .action-btn svg { width: 15px; height: 15px; }
+.message-time { font-size: 12px; font-weight: 500; color: rgba(255,255,255,0.35); margin: 0 6px; align-self: center; user-select: none; }
+
+    /* Claude.ai-compact sizing: 28px square hit target, 16px icon centred inside it -- the
+       1.6 stroke width is lighter than the 2px the SVGs themselves carry, which is a plain CSS
+       stroke-width override rather than a markup edit (every action-row <svg>, including the
+       dynamically swapped STOP_ICON/SPEAK_ICON pair, shares this rule). */
+    .action-btn { background: transparent; border: none; color: #666; cursor: pointer; width: 28px; height: 28px; padding: 0; border-radius: 6px; display: flex; align-items: center; justify-content: center; transition: all 0.2s; flex-shrink: 0; }
+    .action-btn:hover { background: rgba(255,255,255,0.06); color: var(--chat-fg); }
+    .action-btn svg { width: 16px; height: 16px; stroke-width: 1.6; }
     .action-btn.speaking { color: #4f8ef7; }
     .action-btn.speaking:hover { color: #4f8ef7; }
     body.light-mode .action-btn.speaking { color: #4f8ef7 !important; }
-    /* Thumbs up/down response feedback (2026-09-21) -- stays highlighted once clicked. Originally
-       used green/red (up/down), but that's a status-color system this app doesn't otherwise use
-       for this kind of state -- reworked to the same neutral background+icon treatment
-       .action-btn:hover already uses elsewhere (a permanent "pressed" look), so up vs. down reads
-       from the icon shape alone, not color. */
-    .action-btn.feedback-btn.voted-up, .action-btn.feedback-btn.voted-down { background: #1a1a1a; color: #ccc; }
-    .action-btn.feedback-btn.voted-up:hover, .action-btn.feedback-btn.voted-down:hover { background: #1a1a1a; color: #ccc; }
+    /* Thumbs up/down response feedback -- stays highlighted once clicked, in the same blue accent
+       used for every other "selected" state in this file (e.g. .action-btn.speaking above). */
+    .action-btn.feedback-btn.voted-up, .action-btn.feedback-btn.voted-down { background: rgba(79, 142, 247, 0.15); color: #4f8ef7; }
+    .action-btn.feedback-btn.voted-up:hover, .action-btn.feedback-btn.voted-down:hover { background: rgba(79, 142, 247, 0.22); color: #4f8ef7; }
     .feedback-comment-box { display: flex; align-items: center; gap: 6px; margin-top: 6px; width: fit-content; max-width: 100%; opacity: 1; transition: opacity 0.4s ease; }
     .feedback-comment-box.fading { opacity: 0; }
     /* Transient confirmation/error shown in place of the input after Send, matching copyMessage's
@@ -2241,6 +2242,12 @@
          the right edge of a 375px screen. At phone width, center it under the pill instead and
          cap its width so it always stays fully on-screen regardless of where the pill lands. */
       #countdownTooltip { left: 50% !important; right: auto !important; transform: translateX(-50%); max-width: calc(100vw - 32px); box-sizing: border-box; }
+
+      /* Action row (time/copy/like/dislike/speak/share/retry): keep a >=32px tap target at
+         phone width without growing the 16px icon -- the row stays compact by tightening the
+         gap between buttons instead, not by making the buttons themselves bigger than needed. */
+      .action-btn { width: 32px; height: 32px; }
+      .message-actions { gap: 0; }
     }
   </style>
 </head>
