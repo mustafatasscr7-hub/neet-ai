@@ -1647,6 +1647,63 @@
     .share-visibility-dropdown .dropdown-option.selected .share-visibility-option-desc { color: #8fb0e8; }
     body.light-mode .share-visibility-option-desc { color: #8a8a94 !important; }
 
+    /* ---- Smooth transitions: the dropdown's own open/close fade+slide, the mode-content
+       fade+height swap (JS side: animateContentSwap), people-row fade in/out, a shimmer for a
+       link row still waiting on POST /shares to return a real id, and the one-time "cache has
+       never been filled" loading line. The dropdown pieces stay scoped to .share-visibility-
+       dropdown for the same reason the color overrides above are -- Settings' own Theme/Font/
+       Language dropdowns share these classes and are left untouched. prefers-reduced-motion
+       turns every one of these into a plain, instant state change (see the block at the end). */
+    .share-visibility-dropdown .dropdown-menu {
+      display: block;
+      opacity: 0;
+      visibility: hidden;
+      transform: translateY(-4px) scale(0.98);
+      pointer-events: none;
+      transition: opacity 120ms ease, transform 120ms ease, visibility 0s linear 120ms;
+    }
+    .share-visibility-dropdown.open .dropdown-menu {
+      opacity: 1;
+      visibility: visible;
+      transform: none;
+      pointer-events: auto;
+      transition: opacity 120ms ease, transform 120ms ease;
+    }
+
+    #sharePopoverModeContent { opacity: 1; transition: opacity 150ms ease, height 150ms ease; }
+
+    .share-people-row { opacity: 1; transition: opacity 150ms ease; }
+    .share-people-row.share-people-row-entering, .share-people-row.share-people-row-leaving { opacity: 0; }
+
+    #shareCopyBtn, .share-last-updated { transition: opacity 100ms ease; }
+
+    /* Pending link row (chooseShareVisibility's optimistic create): Copy is disabled and the url
+       input shimmers in place of a value nobody has yet, instead of showing an empty box. */
+    .share-link-row.share-link-pending input { color: transparent; background-image: linear-gradient(90deg, #111 25%, #1c1c1c 37%, #111 63%); background-size: 400% 100%; animation: sharePendingShimmer 1.4s ease infinite; }
+    body.light-mode .share-link-row.share-link-pending input { background-image: linear-gradient(90deg, #f0f0f3 25%, #e3e3ea 37%, #f0f0f3 63%) !important; }
+    @keyframes sharePendingShimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
+
+    /* The one and only loading state this popover ever shows: a thin indeterminate line, never a
+       spinner or a skeleton -- see openShareDialog's own comment for exactly when this appears
+       (the very first open, before this account's share status has ever been fetched at all). */
+    .share-popover-loading-bar { position: relative; height: 2px; border-radius: 1px; overflow: hidden; background: #242424; }
+    .share-popover-loading-bar::after { content: ''; position: absolute; inset: 0; width: 40%; background: #4f8ef7; animation: sharePopoverLoadingSlide 1s ease-in-out infinite; }
+    body.light-mode .share-popover-loading-bar { background: #eceef2 !important; }
+    @keyframes sharePopoverLoadingSlide { 0% { transform: translateX(-120%); } 100% { transform: translateX(350%); } }
+
+    @media (prefers-reduced-motion: reduce) {
+      .share-visibility-dropdown .dropdown-menu,
+      #sharePopoverModeContent,
+      .share-people-row,
+      #shareCopyBtn,
+      .share-last-updated,
+      .share-link-row.share-link-pending input,
+      .share-popover-loading-bar::after {
+        transition: none !important;
+        animation: none !important;
+      }
+    }
+
     @media (max-width: 620px) {
       .share-popover-backdrop.visible { display: block; }
       .share-popover { left: 0; right: 0; top: auto !important; bottom: 0; width: 100%; max-width: 100%; border-radius: 16px 16px 0 0; max-height: 80vh; overflow-y: auto; box-shadow: 0 -8px 30px rgba(0,0,0,0.45); padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px)); }
@@ -8863,6 +8920,7 @@ function plainTextFromMarkdown(text) {
       updateHeaderTitle(chat.title);
       scrollBottom();
       focusMessageInput({ skipOnMobile: true });
+      primeShareCacheForCurrentChat();
     }
 
     function loadConversation(id) {
@@ -8881,6 +8939,7 @@ function plainTextFromMarkdown(text) {
       inputArea.style.display = 'block';
       scrollBottom();
       focusMessageInput({ skipOnMobile: true });
+      primeShareCacheForCurrentChat();
     }
 
     function showWelcome() {
@@ -10861,6 +10920,118 @@ function plainTextFromMarkdown(text) {
     // Single source of truth for whichever share is currently open in the popover -- null
     // whenever the popover itself is closed. Every render/action function below reads and
     // mutates this in place rather than threading a dozen arguments through every call.
+    // ---------- Share status cache: instant Share popover, no loading spinner once warm ----------
+    // Keyed by chat_id (the same id GET /shares' rows and this popover both use), not conv.id --
+    // a chat that's never synced to Supabase yet has only a local timestamp id instead. Filled in
+    // the background well before the user ever clicks Share (scheduleShareListPrefetch at idle
+    // time after login, primeShareCacheForCurrentChat on chat switch and on hover/focus of the
+    // Share button), so openShareDialog almost always has an answer on hand already: paint it
+    // immediately, then silently revalidate and patch in only what actually changed.
+    const shareStatusCache = new Map();
+    let shareListEverLoaded = false; // true once one GET /shares has ever succeeded this session
+    let shareListLastFetchedAt = 0;
+    let shareListFetchPromise = null;
+    const SHARE_CACHE_REFRESH_MIN_MS = 8000; // collapses hover+focus+chat-switch firing close together into one request
+
+    function getShareCacheEntry(chatId) {
+      return chatId ? shareStatusCache.get(chatId) || null : null;
+    }
+
+    function setShareCacheShare(chatId, share) {
+      if (!chatId) return;
+      const prev = shareStatusCache.get(chatId);
+      shareStatusCache.set(chatId, { share, invites: share ? ((prev && prev.invites) || null) : null });
+    }
+
+    // One GET /shares response describes every chat this account has ever shared -- applied here
+    // as the single source of truth for all of them at once, not just whichever chat is open. A
+    // chat_id that WAS cached as shared but is absent from this response (unshared from another
+    // tab/device, or its chat deleted) goes back to private rather than staying stale forever.
+    function applyShareListToCache(shares) {
+      const seenChatIds = new Set();
+      (shares || []).forEach(row => {
+        seenChatIds.add(row.chat_id);
+        const prev = shareStatusCache.get(row.chat_id);
+        const samePeopleShare = prev && prev.share && prev.share.id === row.id && row.visibility === 'people';
+        shareStatusCache.set(row.chat_id, { share: row, invites: samePeopleShare ? prev.invites : null });
+      });
+      shareStatusCache.forEach((entry, chatId) => {
+        if (!seenChatIds.has(chatId) && entry.share) shareStatusCache.set(chatId, { share: null, invites: null });
+      });
+      shareListEverLoaded = true;
+      shareListLastFetchedAt = Date.now();
+    }
+
+    // Deduplicated and throttled: concurrent callers (hover, focus, a chat switch, all firing
+    // close together) share one in-flight request, and a request that just succeeded is good
+    // enough for SHARE_CACHE_REFRESH_MIN_MS rather than firing another immediately. The very
+    // first call always goes through regardless of `force` -- shareListEverLoaded is false then,
+    // which is exactly the one case nothing has ever been fetched to be "fresh enough" yet.
+    async function refreshShareList(force) {
+      if (shareListFetchPromise) return shareListFetchPromise;
+      if (!force && shareListEverLoaded && Date.now() - shareListLastFetchedAt < SHARE_CACHE_REFRESH_MIN_MS) return;
+      const { data: { session } } = await client.auth.getSession();
+      if (!session) return;
+      shareListFetchPromise = (async () => {
+        try {
+          const res = await fetch(`${API_BASE}/shares`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
+          if (!res.ok) return;
+          const data = await res.json().catch(() => ({}));
+          applyShareListToCache(data.shares || []);
+        } catch (e) { /* best effort -- the cache just stays whatever it already was */ }
+        finally { shareListFetchPromise = null; }
+      })();
+      return shareListFetchPromise;
+    }
+
+    // Invites aren't part of GET /shares (only invite_count is) -- fetched and cached separately,
+    // per share, only for a chat actually in 'people' mode. If the popover happens to be open on
+    // this exact chat when fresh invites come back, reconciles the live list in instead of
+    // leaving it stale.
+    async function refreshInvitesForChat(chatId) {
+      const entry = getShareCacheEntry(chatId);
+      if (!entry || !entry.share || entry.share.visibility !== 'people') return;
+      try {
+        const { data: { session } } = await client.auth.getSession();
+        if (!session) return;
+        const res = await fetch(`${API_BASE}/shares/${entry.share.id}/invites`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        entry.invites = data.invites || [];
+        if (shareDialogState && shareDialogState.chatId === chatId && shareDialogState.share && shareDialogState.share.visibility === 'people') {
+          reconcileSharePeopleList(entry.invites);
+        }
+      } catch (e) { /* the list is a nice-to-have on open -- a failed refresh just leaves it as-is */ }
+    }
+
+    // Hover/focus on the header Share button, and every chat switch (see loadConversation/
+    // loadConversationFromSupabase), warm the cache for whatever chat is about to be shared next
+    // -- by the time a click actually lands, GET /shares (and the invite list, if relevant) has
+    // usually already resolved, so there's nothing left to wait for.
+    function primeShareCacheForCurrentChat() {
+      if (!isLoggedIn || !currentId) return;
+      const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
+      const chatId = conv && conv.supabaseId;
+      refreshShareList(false).then(() => { if (chatId) refreshInvitesForChat(chatId); });
+    }
+
+    // Fired once, at idle time, right after the signed-in chat list has loaded (see its call site
+    // further down, inside the top-level auth.getSession().then(...)). requestIdleCallback, with
+    // a plain setTimeout fallback for Safari (which has never implemented it), keeps this off the
+    // critical path for the page's own first paint.
+    function scheduleShareListPrefetch() {
+      const run = () => refreshShareList(true);
+      if (window.requestIdleCallback) window.requestIdleCallback(run, { timeout: 4000 });
+      else setTimeout(run, 1200);
+    }
+
+    (function wireShareButtonPrefetch() {
+      const btn = document.getElementById('headerShareBtn');
+      if (!btn) return;
+      btn.addEventListener('mouseenter', primeShareCacheForCurrentChat);
+      btn.addEventListener('focus', primeShareCacheForCurrentChat);
+    })();
+
     let shareDialogState = null;
 
     function closeSharePopover() {
@@ -10901,11 +11072,15 @@ function plainTextFromMarkdown(text) {
       pop.style.top = top + 'px';
     }
 
-    // Looked up fresh from GET /shares every time the popover opens (rather than cached on
-    // `conv`) -- it's the one source of truth both this popover and the Settings > Account
-    // "Shared chats" list read from, so unsharing in one place is always reflected in the other
-    // without needing to keep two caches in sync.
-    async function openShareDialog(id, anchorEl) {
+    // Renders instantly from shareStatusCache the moment anything is known about this chat --
+    // practically every open, once the page has been sitting idle for even a second (see
+    // scheduleShareListPrefetch/primeShareCacheForCurrentChat) -- with no spinner and no skeleton
+    // either way: a chat absent from a cache that has been loaded at least once is confidently
+    // "Private", not "unknown". The only loading state this ever shows is a thin line, and only
+    // the very first time this account's share status has never been fetched at all. Every open
+    // also revalidates silently afterwards (revalidateShareDialog) and patches in only what
+    // actually moved, never a jarring full reload.
+    function openShareDialog(id, anchorEl) {
       const conv = conversations.find(c => c.id === id || c.supabaseId === id);
       const chatId = conv && conv.supabaseId;
       const title = (conv && conv.title) || displayableTitle(document.getElementById('chatTitleText')?.textContent);
@@ -10913,12 +11088,21 @@ function plainTextFromMarkdown(text) {
       // whichever chat is actually open right now -- compared below against the snapshot's own
       // message_count to tell the owner their chat has moved on since it was last shared.
       const liveMessageCount = conv && Array.isArray(conv.messages) ? conv.messages.length : null;
-      const { data: { session } } = await client.auth.getSession();
-      if (!session) { alert('Log in to share this chat.'); return; }
+      if (!isLoggedIn) { alert('Log in to share this chat.'); return; }
       if (!chatId) { alert('Send a message first, then try sharing again.'); return; }
 
       closeSharePopover();
-      shareDialogState = { chatId, title, session, share: null, liveMessageCount, invites: [] };
+      const cached = getShareCacheEntry(chatId);
+      // rev bumps on every optimistic action (chooseShareVisibility et al.) -- revalidateShareDialog
+      // captures it up front and checks it hasn't moved on before ever touching s.share/s.invites,
+      // so a background fetch that started before an action can never stomp what that action (or
+      // its own rollback) has since set.
+      shareDialogState = {
+        chatId, title, liveMessageCount,
+        share: cached ? cached.share : null,
+        invites: (cached && cached.invites) || [],
+        rev: 0,
+      };
 
       let backdrop = document.getElementById('sharePopoverBackdrop');
       if (!backdrop) {
@@ -10941,7 +11125,7 @@ function plainTextFromMarkdown(text) {
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
-        <div id="sharePopoverBody" style="font-size:13px;color:#888;">Loading...</div>
+        <div id="sharePopoverBody"></div>
       `;
       document.body.appendChild(pop);
       document.getElementById('sharePopoverCloseBtn').onclick = closeSharePopover;
@@ -10952,31 +11136,61 @@ function plainTextFromMarkdown(text) {
       document.addEventListener('click', shareOutsideClickHandler, true);
       document.addEventListener('keydown', shareEscHandler, true);
 
-      try {
-        const res = await fetch(`${API_BASE}/shares`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
-        const data = await res.json().catch(() => ({}));
-        if (!shareDialogState) return; // popover was closed mid-fetch
-        const share = res.ok ? (data.shares || []).find(s => s.chat_id === chatId) || null : null;
-        shareDialogState.share = share;
-        if (share && share.visibility === 'people') await refreshShareInvites();
-      } catch (e) { /* treated as "not shared yet" below -- the Public/Specific people options still work from there */ }
-      if (!shareDialogState) return;
-      renderSharePopover();
+      if (cached || shareListEverLoaded) {
+        renderSharePopover();
+      } else {
+        // The one and only loading state this popover ever shows: a thin line, never a blocking
+        // spinner or a skeleton -- and only because nothing has ever been fetched for this
+        // account yet in this session.
+        document.getElementById('sharePopoverBody').innerHTML = '<div class="share-popover-loading-bar"></div>';
+      }
+      // wasMode is captured here, synchronously, from exactly what was just painted -- never
+      // re-derived from shareDialogState.share after an await inside revalidateShareDialog,
+      // which by then could already reflect an optimistic action the user took in the meantime.
+      const wasMode = cached && cached.share ? cached.share.visibility : 'private';
+      revalidateShareDialog(chatId, wasMode, shareDialogState.rev);
+    }
+
+    // Always runs in the background after open, even when the cache was already warm -- this is
+    // what notices a share made/changed from another tab or device and patches it in silently.
+    // Bails out the moment rev no longer matches startRev (an optimistic action, or its rollback,
+    // has touched shareDialogState since this started) rather than ever overwriting newer state
+    // with a slower, now-stale fetch. Also skips the one case where a full repaint would be
+    // disruptive (the visibility dropdown is open mid-interaction): the next close or reopen
+    // picks up the fresh state regardless.
+    async function revalidateShareDialog(chatId, wasMode, startRev) {
+      await refreshShareList(false);
+      if (!shareDialogState || shareDialogState.chatId !== chatId || shareDialogState.rev !== startRev) return;
+      const s = shareDialogState;
+      const firstPaint = !document.getElementById('sharePopoverModeContent');
+      let entry = getShareCacheEntry(chatId);
+      const freshMode = entry && entry.share ? entry.share.visibility : 'private';
+
+      if (freshMode === 'people' && (!entry || !entry.invites)) {
+        await refreshInvitesForChat(chatId);
+        if (!shareDialogState || shareDialogState.chatId !== chatId || shareDialogState.rev !== startRev) return;
+        entry = getShareCacheEntry(chatId);
+      }
+      const freshShare = entry ? entry.share : null;
+      const freshInvites = (entry && entry.invites) || [];
+
+      if (firstPaint || wasMode !== freshMode) {
+        const dropdownOpen = document.getElementById('shareVisibilityDropdown')?.classList.contains('open');
+        if (dropdownOpen) return;
+        s.share = freshShare;
+        s.invites = freshInvites;
+        renderSharePopover();
+        return;
+      }
+      if (!freshShare) return; // stayed private the whole time -- nothing to patch
+      s.share = freshShare;
+      patchShareMetaRow();
+      if (freshMode === 'people') reconcileSharePeopleList(freshInvites);
     }
 
     function toggleShareDialog(id, anchorEl) {
       if (shareDialogState && document.getElementById('sharePopover')) { closeSharePopover(); return; }
       openShareDialog(id, anchorEl);
-    }
-
-    async function refreshShareInvites() {
-      const s = shareDialogState;
-      if (!s || !s.share) return;
-      try {
-        const res = await fetch(`${API_BASE}/shares/${s.share.id}/invites`, { headers: { 'Authorization': `Bearer ${s.session.access_token}` } });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok) s.invites = data.invites || [];
-      } catch (e) { /* the list is a nice-to-have on open -- a failed fetch just leaves it empty */ }
     }
 
     function showSharePopoverError(text) {
@@ -11002,13 +11216,9 @@ function plainTextFromMarkdown(text) {
       el.classList.toggle('open');
     }
 
-    function renderSharePopover() {
-      const s = shareDialogState;
-      const body = document.getElementById('sharePopoverBody');
-      if (!s || !body) return;
-      const mode = s.share ? s.share.visibility : 'private';
+    function buildShareVisibilityDropdownHtml(mode) {
       const current = SHARE_VISIBILITY_OPTIONS.find(o => o.value === mode) || SHARE_VISIBILITY_OPTIONS[0];
-      body.innerHTML = `
+      return `
         <div class="settings-dropdown share-visibility-dropdown" id="shareVisibilityDropdown">
           <button type="button" class="dropdown-trigger" onclick="event.stopPropagation(); toggleShareVisibilityDropdown()">
             <span class="dropdown-option-label"><span>${escapeHtml(current.title)}</span></span>
@@ -11028,28 +11238,86 @@ function plainTextFromMarkdown(text) {
             `).join('')}
           </div>
         </div>
+      `;
+    }
+
+    function renderSharePopover() {
+      const s = shareDialogState;
+      const body = document.getElementById('sharePopoverBody');
+      if (!s || !body) return;
+      const mode = s.share ? s.share.visibility : 'private';
+      body.innerHTML = buildShareVisibilityDropdownHtml(mode) + `
         <div id="sharePopoverError"></div>
         <div id="sharePopoverModeContent"></div>
       `;
       renderSharePopoverModeContent();
     }
 
-    function renderSharePopoverModeContent() {
-      const s = shareDialogState;
-      const el = document.getElementById('sharePopoverModeContent');
-      if (!s || !el) return;
-
-      if (!s.share) {
-        el.innerHTML = `<p class="share-popover-note">${escapeHtml(SHARE_DIALOG_NOTE)}</p>`;
+    // Generic fade+height crossfade used for the mode content below: the old content is swapped
+    // out and the new content in at opacity 0, then both the container's height and its opacity
+    // animate to their final values together over ~150ms, so switching Private/Specific people/
+    // Public never jumps the layout or flashes the previous state. Skipped entirely (an instant
+    // swap) on the very first render for a popover (nothing to crossfade from yet) and whenever
+    // prefers-reduced-motion asks for no animation.
+    function animateContentSwap(el, newHtml, afterSwap) {
+      const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (reduceMotion || !el.firstChild) {
+        el.innerHTML = newHtml;
+        if (afterSwap) afterSwap();
         return;
       }
+      const startHeight = el.offsetHeight;
+      el.style.height = startHeight + 'px';
+      el.style.overflow = 'hidden';
+      el.style.opacity = '0';
+      el.innerHTML = newHtml;
+      if (afterSwap) afterSwap();
+      const endHeight = el.scrollHeight;
+      requestAnimationFrame(() => {
+        el.style.height = endHeight + 'px';
+        el.style.opacity = '1';
+      });
+      el.addEventListener('transitionend', function onEnd(e) {
+        if (e.target !== el || e.propertyName !== 'height') return;
+        el.style.height = '';
+        el.style.overflow = '';
+        el.removeEventListener('transitionend', onEnd);
+      });
+    }
 
-      const url = shareFullUrl(s.share.url || `/share/${s.share.id}`);
+    // Swaps a button's label for `tempText` and back with a quick fade rather than an instant
+    // text snap -- used for Copy link -> Copied. Instant (no fade) under prefers-reduced-motion.
+    function fadeSwapButtonText(el, tempText, holdMs) {
+      const original = el.textContent;
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        el.textContent = tempText;
+        setTimeout(() => { if (el) el.textContent = original; }, holdMs);
+        return;
+      }
+      el.style.opacity = '0';
+      setTimeout(() => {
+        el.textContent = tempText;
+        el.style.opacity = '1';
+        setTimeout(() => {
+          el.style.opacity = '0';
+          setTimeout(() => { el.textContent = original; el.style.opacity = '1'; }, 100);
+        }, holdMs);
+      }, 100);
+    }
+
+    function buildSharePopoverModeContentHtml() {
+      const s = shareDialogState;
+      if (!s.share) return `<p class="share-popover-note">${escapeHtml(SHARE_DIALOG_NOTE)}</p>`;
+
+      // Optimistic create (chooseShareVisibility): POST /shares hasn't resolved yet, so there's
+      // no real id/url to show -- the link row renders at once anyway, shimmering, Copy disabled.
+      const pending = !s.share.id;
+      const url = pending ? '' : shareFullUrl(s.share.url || `/share/${s.share.id}`);
       const hasNewerMessages = typeof s.liveMessageCount === 'number' && typeof s.share.message_count === 'number' && s.liveMessageCount > s.share.message_count;
       let html = `
-        <div class="share-link-row">
+        <div class="share-link-row${pending ? ' share-link-pending' : ''}">
           <input id="shareUrlInput" type="text" readonly value="${escapeHtml(url)}" onclick="this.select()">
-          <button type="button" id="shareCopyBtn" class="share-popover-btn">Copy link</button>
+          <button type="button" id="shareCopyBtn" class="share-popover-btn"${pending ? ' disabled' : ''}>Copy link</button>
         </div>
       `;
       if (s.share.visibility === 'people') {
@@ -11059,8 +11327,8 @@ function plainTextFromMarkdown(text) {
         html += `<p class="share-popover-hint">Send this link to the people you invited</p>`;
         html += `
           <div class="share-invite-row">
-            <input id="shareInviteEmailInput" type="email" placeholder="Email address" autocomplete="off" aria-label="Email address to invite">
-            <button type="button" id="shareInviteBtn" class="share-popover-btn">Invite</button>
+            <input id="shareInviteEmailInput" type="email" placeholder="Email address" autocomplete="off" aria-label="Email address to invite"${pending ? ' disabled' : ''}>
+            <button type="button" id="shareInviteBtn" class="share-popover-btn"${pending ? ' disabled' : ''}>Invite</button>
           </div>
           <div class="share-people-label">People with access</div>
           <div id="sharePeopleList" class="share-people-list">${renderSharePeopleListHtml()}</div>
@@ -11068,27 +11336,33 @@ function plainTextFromMarkdown(text) {
       }
       html += `
         <div class="share-meta-row">
-          <span class="share-last-updated">Last updated ${formatSessionTime(s.share.updated_at || s.share.created_at)}</span>
-          <button type="button" id="shareUpdateBtn" class="share-popover-link-btn">Update shared chat</button>
+          <span class="share-last-updated" id="shareLastUpdated">Last updated ${pending ? 'just now' : escapeHtml(formatSessionTime(s.share.updated_at || s.share.created_at))}</span>
+          <button type="button" id="shareUpdateBtn" class="share-popover-link-btn"${pending ? ' disabled' : ''}>Update shared chat</button>
         </div>
       `;
       if (hasNewerMessages) {
-        html += `<p class="share-newer-notice">This chat has newer messages than the shared copy.</p>`;
+        html += `<p class="share-newer-notice" id="shareNewerNotice">This chat has newer messages than the shared copy.</p>`;
       }
       html += `<p class="share-popover-note">${escapeHtml(SHARE_DIALOG_NOTE)}</p>`;
-      el.innerHTML = html;
+      return html;
+    }
 
-      document.getElementById('shareCopyBtn').onclick = function() {
-        navigator.clipboard.writeText(url).then(() => {
-          const old = this.textContent;
-          this.textContent = 'Copied';
-          setTimeout(() => { if (this) this.textContent = old; }, 2000);
-        });
+    function wireSharePopoverModeContentHandlers() {
+      const s = shareDialogState;
+      if (!s || !s.share) return;
+      const copyBtn = document.getElementById('shareCopyBtn');
+      if (copyBtn) copyBtn.onclick = function() {
+        if (this.disabled) return;
+        const url = shareFullUrl(s.share.url || `/share/${s.share.id}`);
+        navigator.clipboard.writeText(url).then(() => fadeSwapButtonText(this, 'Copied', 2000));
       };
-      document.getElementById('shareUpdateBtn').onclick = shareUpdateSnapshot;
+      const updateBtn = document.getElementById('shareUpdateBtn');
+      if (updateBtn) updateBtn.onclick = shareUpdateSnapshot;
       if (s.share.visibility === 'people') {
-        document.getElementById('shareInviteBtn').onclick = submitShareInvite;
-        document.getElementById('shareInviteEmailInput').addEventListener('keydown', function(e) {
+        const inviteBtn = document.getElementById('shareInviteBtn');
+        const inviteInput = document.getElementById('shareInviteEmailInput');
+        if (inviteBtn) inviteBtn.onclick = submitShareInvite;
+        if (inviteInput) inviteInput.addEventListener('keydown', function(e) {
           if (e.key === 'Enter') { e.preventDefault(); submitShareInvite(); }
         });
         document.querySelectorAll('#sharePeopleList .share-people-remove-btn').forEach(btn => {
@@ -11097,15 +11371,47 @@ function plainTextFromMarkdown(text) {
       }
     }
 
+    function renderSharePopoverModeContent() {
+      const s = shareDialogState;
+      const el = document.getElementById('sharePopoverModeContent');
+      if (!s || !el) return;
+      animateContentSwap(el, buildSharePopoverModeContentHtml(), wireSharePopoverModeContentHandlers);
+    }
+
+    // Patches the "Last updated ..." time and the "has newer messages" notice in place -- used
+    // after shareUpdateSnapshot succeeds and after a background revalidation finds the same
+    // share still in the same mode, just moved on (so neither ever triggers the full mode-content
+    // fade+height transition, which is reserved for an actual mode switch).
+    function patchShareMetaRow() {
+      const s = shareDialogState;
+      if (!s || !s.share) return;
+      const timeEl = document.getElementById('shareLastUpdated');
+      if (timeEl) timeEl.textContent = `Last updated ${formatSessionTime(s.share.updated_at || s.share.created_at)}`;
+      const hasNewerMessages = typeof s.liveMessageCount === 'number' && typeof s.share.message_count === 'number' && s.liveMessageCount > s.share.message_count;
+      let notice = document.getElementById('shareNewerNotice');
+      if (hasNewerMessages && !notice) {
+        notice = document.createElement('p');
+        notice.id = 'shareNewerNotice';
+        notice.className = 'share-newer-notice';
+        notice.textContent = 'This chat has newer messages than the shared copy.';
+        const metaRow = document.querySelector('#sharePopoverModeContent .share-meta-row');
+        if (metaRow) metaRow.insertAdjacentElement('afterend', notice);
+      } else if (!hasNewerMessages && notice) {
+        notice.remove();
+      }
+    }
+
     // Owner is always listed first and is never removable (there's nothing to invite/revoke --
     // they ARE the share). escapeHtml on the email here isn't defense against this app's own
     // server (already lowercased/validated server-side) so much as a second, independent layer
     // against a share that somehow stored something odd -- this renders straight into innerHTML.
+    // Every row (not the owner's) carries data-email so reconcileSharePeopleList/
+    // removeSharePeopleRowEl can find it later without a full re-render.
     function renderSharePeopleListHtml() {
       const s = shareDialogState;
       const ownerRow = `<div class="share-people-row"><span class="share-people-email">You (owner)</span></div>`;
       const inviteRows = (s.invites || []).map(inv => `
-        <div class="share-people-row">
+        <div class="share-people-row" data-email="${escapeHtml(inv.email)}">
           <span class="share-people-email">${escapeHtml(inv.email)}</span>
           <button type="button" class="share-people-remove-btn" data-email="${escapeHtml(inv.email)}">Remove</button>
         </div>
@@ -11113,11 +11419,83 @@ function plainTextFromMarkdown(text) {
       return ownerRow + inviteRows;
     }
 
+    // Inserts one new invite row with a quick fade-in, instead of re-rendering the whole list --
+    // used by both submitShareInvite's optimistic add and reconcileSharePeopleList's background
+    // merge. Returns the row element (so a failed request can remove exactly this one back out).
+    function addSharePeopleRow(invite) {
+      const listEl = document.getElementById('sharePeopleList');
+      if (!listEl) return null;
+      const row = document.createElement('div');
+      row.className = 'share-people-row share-people-row-entering';
+      row.dataset.email = invite.email;
+      row.innerHTML = `
+        <span class="share-people-email">${escapeHtml(invite.email)}</span>
+        <button type="button" class="share-people-remove-btn" data-email="${escapeHtml(invite.email)}">Remove</button>
+      `;
+      listEl.appendChild(row);
+      row.querySelector('.share-people-remove-btn').onclick = function() { removeShareInvite(this.dataset.email); };
+      // Two rAFs: the first lets the browser paint the entering (opacity:0) state at least once
+      // before the class removal below starts the transition -- one rAF alone can still land in
+      // the same frame as the append and skip straight to the end state with no visible fade.
+      requestAnimationFrame(() => requestAnimationFrame(() => row.classList.remove('share-people-row-entering')));
+      return row;
+    }
+
+    // Fades one invite row out, then removes it -- used by removeShareInvite's optimistic remove
+    // and reconcileSharePeopleList's background merge. Returns the row (detached asynchronously)
+    // so a failed request can re-add the same person back with addSharePeopleRow.
+    function removeSharePeopleRowEl(email) {
+      const listEl = document.getElementById('sharePeopleList');
+      if (!listEl) return null;
+      const row = listEl.querySelector(`.share-people-row[data-email="${CSS.escape(email)}"]`);
+      if (!row) return null;
+      row.classList.add('share-people-row-leaving');
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { row.remove(); return row; }
+      setTimeout(() => { if (row.parentNode) row.remove(); }, 160);
+      return row;
+    }
+
+    // Diffs the live #sharePeopleList DOM against a fresh invite list by email, animating in
+    // whatever's newly added and out whatever's gone -- used by background revalidation so an
+    // invite made or removed from another tab/device shows up without re-rendering the list
+    // (and restarting every row's fade) wholesale.
+    function reconcileSharePeopleList(freshInvites) {
+      const s = shareDialogState;
+      if (!s) return;
+      s.invites = freshInvites;
+      const listEl = document.getElementById('sharePeopleList');
+      if (!listEl) return; // not currently showing 'people' mode content -- nothing visible to patch
+      const currentEmails = Array.from(listEl.querySelectorAll('.share-people-row[data-email]')).map(r => r.dataset.email);
+      const freshEmails = freshInvites.map(i => i.email);
+      currentEmails.filter(e => !freshEmails.includes(e)).forEach(e => removeSharePeopleRowEl(e));
+      freshInvites.filter(i => !currentEmails.includes(i.email)).forEach(i => addSharePeopleRow(i));
+    }
+
+    // Rolls shareDialogState back to a known-good share/invites pair and surfaces a small inline
+    // error -- the common tail end of every rollback below. Guarded on shareDialogState still
+    // being this exact state object: if the popover was closed or switched to a different chat
+    // while the request was in flight, there's nothing left on screen to roll back.
+    function restoreShareDialogState(s, prevShare, prevInvites, errorText) {
+      if (shareDialogState !== s) return;
+      s.share = prevShare;
+      s.invites = prevInvites;
+      renderSharePopover();
+      showSharePopoverError(errorText);
+    }
+
     // The 3x3 transition matrix: no share yet -> people/public creates one (POST /shares);
     // people <-> public on an existing share switches it in place (PATCH /shares/{id}, same
     // link); anything -> private revokes it (DELETE /shares/{id}). Selecting the mode that's
     // already active is a deliberate no-op -- no request, no re-render, matching Claude's own
     // dropdown behavior for "you picked what's already selected."
+    //
+    // Every branch is optimistic: the dropdown and the content below update the instant this is
+    // called, before any request has even been sent. A brand new share shows its link row right
+    // away too, Copy disabled and shimmering in place of a URL nobody has yet (see
+    // buildSharePopoverModeContentHtml's `pending` branch) -- filled in the moment POST /shares
+    // actually returns a real id. A failed request rolls the optimistic change back
+    // (restoreShareDialogState) instead of leaving the UI confidently showing something that
+    // never actually happened server-side.
     async function chooseShareVisibility(value) {
       document.querySelectorAll('.settings-dropdown.open').forEach(d => d.classList.remove('open'));
       const s = shareDialogState;
@@ -11126,102 +11504,176 @@ function plainTextFromMarkdown(text) {
       if (value === currentMode) return;
 
       clearSharePopoverError();
-      try {
-        if (value === 'private') {
-          if (s.share) {
-            const res = await fetch(`${API_BASE}/shares/${s.share.id}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${s.session.access_token}` } });
-            if (!res.ok && res.status !== 404) {
-              const data = await res.json().catch(() => ({}));
-              showSharePopoverError(shareDialogErrorText(res.status, data.detail));
-              return;
-            }
+      s.rev = (s.rev || 0) + 1; // invalidates any in-flight revalidateShareDialog started before this
+      const previousShare = s.share;
+      const previousInvites = s.invites;
+      const chatId = s.chatId;
+
+      if (value === 'private') {
+        s.share = null;
+        s.invites = [];
+        renderSharePopover();
+        setShareCacheShare(chatId, null);
+        if (!previousShare) return;
+        try {
+          const { data: { session } } = await client.auth.getSession();
+          const res = await fetch(`${API_BASE}/shares/${previousShare.id}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${session.access_token}` } });
+          if (!res.ok && res.status !== 404) {
+            const data = await res.json().catch(() => ({}));
+            restoreShareDialogState(s, previousShare, previousInvites, shareDialogErrorText(res.status, data.detail));
+            setShareCacheShare(chatId, previousShare);
           }
-          s.share = null;
-          s.invites = [];
-        } else if (!s.share) {
-          const res = await fetch(`${API_BASE}/shares`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${s.session.access_token}` },
-            body: JSON.stringify({ chat_id: s.chatId, visibility: value })
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) { showSharePopoverError(shareDialogErrorText(res.status, data.detail)); return; }
-          s.share = { id: data.id, chat_id: s.chatId, title: s.title, created_at: data.created_at, updated_at: data.updated_at, view_count: 0, message_count: s.liveMessageCount || 0, visibility: data.visibility };
-          s.invites = [];
-        } else {
-          const res = await fetch(`${API_BASE}/shares/${s.share.id}`, {
-            method: 'PATCH', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${s.session.access_token}` },
-            body: JSON.stringify({ visibility: value })
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) { showSharePopoverError(shareDialogErrorText(res.status, data.detail)); return; }
-          s.share.visibility = data.visibility;
-          if (value === 'people') await refreshShareInvites();
+        } catch (e) {
+          restoreShareDialogState(s, previousShare, previousInvites, "Couldn't update sharing. Please try again.");
+          setShareCacheShare(chatId, previousShare);
         }
-        if (shareDialogState === s) renderSharePopover();
+        return;
+      }
+
+      if (!s.share) {
+        // Brand new share: the optimistic pending state (no id yet) first, the real POST after.
+        s.share = { id: null, chat_id: chatId, title: s.title, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), view_count: 0, message_count: s.liveMessageCount || 0, visibility: value };
+        s.invites = [];
+        renderSharePopover();
+        try {
+          const { data: { session } } = await client.auth.getSession();
+          const res = await fetch(`${API_BASE}/shares`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
+            body: JSON.stringify({ chat_id: chatId, visibility: value })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) { restoreShareDialogState(s, null, [], shareDialogErrorText(res.status, data.detail)); return; }
+          const resolvedShare = { id: data.id, chat_id: chatId, title: s.title, url: data.url, created_at: data.created_at, updated_at: data.updated_at, view_count: 0, message_count: s.liveMessageCount || 0, visibility: data.visibility };
+          setShareCacheShare(chatId, resolvedShare);
+          if (shareDialogState !== s) return;
+          s.share = resolvedShare;
+          renderSharePopoverModeContent(); // same mode the whole time -- just fills in the real link, no full repaint
+        } catch (e) {
+          restoreShareDialogState(s, null, [], "Couldn't update sharing. Please try again.");
+        }
+        return;
+      }
+
+      // Existing share, switching between 'public' and 'people' -- the link/id never changes, so
+      // there's nothing to wait on: the new mode's content (with the SAME url) shows at once.
+      const sharedBefore = s.share;
+      s.share = { ...s.share, visibility: value };
+      if (value !== 'people') s.invites = [];
+      renderSharePopover();
+      setShareCacheShare(chatId, s.share);
+      try {
+        const { data: { session } } = await client.auth.getSession();
+        const res = await fetch(`${API_BASE}/shares/${sharedBefore.id}`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
+          body: JSON.stringify({ visibility: value })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          restoreShareDialogState(s, sharedBefore, previousInvites, shareDialogErrorText(res.status, data.detail));
+          setShareCacheShare(chatId, sharedBefore);
+          return;
+        }
+        if (value === 'people') {
+          await refreshInvitesForChat(chatId);
+          if (shareDialogState === s) reconcileSharePeopleList((getShareCacheEntry(chatId) || {}).invites || []);
+        }
       } catch (e) {
-        showSharePopoverError("Couldn't update sharing. Please try again.");
+        restoreShareDialogState(s, sharedBefore, previousInvites, "Couldn't update sharing. Please try again.");
+        setShareCacheShare(chatId, sharedBefore);
       }
     }
 
+    // Optimistic: the new row fades in immediately (addSharePeopleRow) and is only ever removed
+    // again if the request actually fails -- no waiting on the network to see the person appear.
     async function submitShareInvite() {
       const s = shareDialogState;
-      if (!s || !s.share) return;
+      if (!s || !s.share || !s.share.id) return;
       const input = document.getElementById('shareInviteEmailInput');
-      const email = (input.value || '').trim();
+      const email = (input.value || '').trim().toLowerCase();
       if (!email) return;
       clearSharePopoverError();
+      s.rev = (s.rev || 0) + 1;
       const btn = document.getElementById('shareInviteBtn');
       btn.disabled = true;
+      input.value = '';
+      const optimisticInvite = { email, created_at: new Date().toISOString() };
+      s.invites = (s.invites || []).concat([optimisticInvite]);
+      const row = addSharePeopleRow(optimisticInvite);
       try {
+        const { data: { session } } = await client.auth.getSession();
         const res = await fetch(`${API_BASE}/shares/${s.share.id}/invites`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${s.session.access_token}` },
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
           body: JSON.stringify({ email })
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) { showSharePopoverError(shareDialogErrorText(res.status, data.detail)); return; }
-        s.invites = s.invites || [];
-        s.invites.push({ email: data.email, created_at: new Date().toISOString() });
-        input.value = '';
-        renderSharePopoverModeContent();
+        if (!res.ok) {
+          if (row) row.remove();
+          s.invites = (s.invites || []).filter(i => i.email !== email);
+          input.value = email;
+          showSharePopoverError(shareDialogErrorText(res.status, data.detail));
+          return;
+        }
+        const entry = getShareCacheEntry(s.chatId);
+        if (entry) entry.invites = s.invites;
       } catch (e) {
+        if (row) row.remove();
+        s.invites = (s.invites || []).filter(i => i.email !== email);
+        input.value = email;
         showSharePopoverError("Couldn't send that invite. Please try again.");
       } finally {
-        btn.disabled = false;
+        if (document.getElementById('shareInviteBtn')) document.getElementById('shareInviteBtn').disabled = false;
       }
     }
 
+    // Optimistic: the row fades out immediately (removeSharePeopleRowEl) and is only ever added
+    // back if the request actually fails.
     async function removeShareInvite(email) {
       const s = shareDialogState;
       if (!s || !s.share) return;
       clearSharePopoverError();
+      s.rev = (s.rev || 0) + 1;
+      const previousInvites = s.invites;
+      s.invites = (s.invites || []).filter(i => i.email !== email);
+      const removedRow = removeSharePeopleRowEl(email);
       try {
+        const { data: { session } } = await client.auth.getSession();
         const res = await fetch(`${API_BASE}/shares/${s.share.id}/invites/${encodeURIComponent(email)}`, {
-          method: 'DELETE', headers: { 'Authorization': `Bearer ${s.session.access_token}` }
+          method: 'DELETE', headers: { 'Authorization': `Bearer ${session.access_token}` }
         });
         if (!res.ok && res.status !== 404) {
           const data = await res.json().catch(() => ({}));
+          s.invites = previousInvites;
+          if (removedRow) addSharePeopleRow({ email, created_at: new Date().toISOString() });
           showSharePopoverError(shareDialogErrorText(res.status, data.detail));
           return;
         }
       } catch (e) {
+        s.invites = previousInvites;
+        if (removedRow) addSharePeopleRow({ email, created_at: new Date().toISOString() });
         showSharePopoverError("Couldn't remove that person. Please try again.");
         return;
       }
-      s.invites = (s.invites || []).filter(i => i.email !== email);
-      renderSharePopoverModeContent();
+      const entry = getShareCacheEntry(s.chatId);
+      if (entry) entry.invites = s.invites;
     }
 
+    // "Update shared chat" never re-renders the rest of the popover -- only its own label
+    // ("Updating...", then back) and the Last updated time/newer-messages notice patch in place
+    // (patchShareMetaRow), exactly the "small inline state on the button only" this is meant to
+    // feel like, never a flash of the whole content block for what's really just a timestamp.
     async function shareUpdateSnapshot() {
       const s = shareDialogState;
-      if (!s || !s.share) return;
+      if (!s || !s.share || !s.share.id) return;
       clearSharePopoverError();
+      s.rev = (s.rev || 0) + 1;
       const btn = document.getElementById('shareUpdateBtn');
       const old = btn.textContent;
       btn.disabled = true;
       btn.textContent = 'Updating...';
       try {
+        const { data: { session } } = await client.auth.getSession();
         const res = await fetch(`${API_BASE}/shares/${s.share.id}/update`, {
-          method: 'POST', headers: { 'Authorization': `Bearer ${s.session.access_token}` }
+          method: 'POST', headers: { 'Authorization': `Bearer ${session.access_token}` }
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -11232,7 +11684,11 @@ function plainTextFromMarkdown(text) {
         }
         s.share.updated_at = data.updated_at;
         s.share.message_count = s.liveMessageCount != null ? s.liveMessageCount : s.share.message_count;
-        renderSharePopoverModeContent();
+        const entry = getShareCacheEntry(s.chatId);
+        if (entry && entry.share) { entry.share.updated_at = data.updated_at; entry.share.message_count = s.share.message_count; }
+        patchShareMetaRow();
+        btn.disabled = false;
+        btn.textContent = old;
       } catch (e) {
         showSharePopoverError("Couldn't update the shared link. Please try again.");
         btn.disabled = false;
@@ -13130,6 +13586,7 @@ function plainTextFromMarkdown(text) {
         initDeviceSessionTracking(user.id);
         startChatSync(user.id);
         syncSettingsFromServer(session);
+        scheduleShareListPrefetch();
         const name = user.user_metadata.full_name || user.email || user.phone || 'Student';
         const initial = name[0].toUpperCase();
         document.querySelector('.profile-name').textContent = name;
