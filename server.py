@@ -9063,10 +9063,18 @@ SHARE_MAX_INVITEES = 20
 SHARE_VISIBILITIES = ("public", "people")
 SHARE_UNAVAILABLE_DETAIL = "Sharing is temporarily unavailable. Please try again later."
 SHARE_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Exactly the shape of secrets.token_urlsafe(16) (16 random bytes, base64url, no padding) -- the
+# chat.html Share popover generates an id client-side with the same algorithm so the link can
+# render instantly instead of waiting on this endpoint's own round trip just to learn an id it was
+# always going to accept verbatim anyway. A collision (16 random bytes) is astronomically
+# unlikely; the 409 below exists purely because this id is a real, globally-unique primary key and
+# the server -- not a client guessing at random -- is the one source of truth for that.
+SHARE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{22}$")
 
 class ShareCreateRequest(BaseModel):
     chat_id: str
     visibility: str = "public"
+    id: Optional[str] = None
 
 class ShareVisibilityUpdateRequest(BaseModel):
     visibility: str
@@ -9214,6 +9222,9 @@ async def create_share(req: ShareCreateRequest, _: None = Depends(rate_limit(10,
     visibility = (req.visibility or "public").strip().lower()
     if visibility not in SHARE_VISIBILITIES:
         raise HTTPException(status_code=400, detail="Invalid visibility")
+    client_id = (req.id or "").strip()
+    if client_id and not SHARE_ID_RE.match(client_id):
+        raise HTTPException(status_code=400, detail="Invalid id")
     try:
         # Existing active share for this chat -> return it rather than making a second one (a
         # student re-opening the Share popover on an already-shared chat gets the SAME link back,
@@ -9261,7 +9272,11 @@ async def create_share(req: ShareCreateRequest, _: None = Depends(rate_limit(10,
         if len(json.dumps(snapshot).encode("utf-8")) > SHARE_MAX_SNAPSHOT_BYTES:
             raise HTTPException(status_code=400, detail="This chat is too large to share.")
 
-        share_id = secrets.token_urlsafe(16)
+        # A client-supplied id (already validated against SHARE_ID_RE above) is used as-is --
+        # chat.html generates one with the same shape as secrets.token_urlsafe(16) so the Share
+        # popover can show the link instantly instead of waiting on this request. No id supplied
+        # (any other caller) behaves exactly as before: the server generates one itself.
+        share_id = client_id or secrets.token_urlsafe(16)
         now_iso = datetime.now(timezone.utc).isoformat()
         insert_resp = await async_client.post(
             f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
@@ -9269,6 +9284,10 @@ async def create_share(req: ShareCreateRequest, _: None = Depends(rate_limit(10,
                   "snapshot": snapshot, "created_at": now_iso, "updated_at": now_iso, "view_count": 0,
                   "visibility": visibility}
         )
+        if insert_resp.status_code == 409:
+            # id already belongs to some other row (chat_shares.id is a global primary key, not
+            # scoped to this user) -- the client generates a new one and retries silently.
+            raise HTTPException(status_code=409, detail="id_taken")
         if insert_resp.status_code >= 400:
             raise RuntimeError(f"chat_shares insert: {insert_resp.status_code} {insert_resp.text[:200]}")
         return {"id": share_id, "url": _share_url(share_id), "created_at": now_iso, "updated_at": now_iso, "visibility": visibility}

@@ -1647,13 +1647,29 @@
     .share-visibility-dropdown .dropdown-option.selected .share-visibility-option-desc { color: #8fb0e8; }
     body.light-mode .share-visibility-option-desc { color: #8a8a94 !important; }
 
+    /* No active share yet: the trigger shows the muted placeholder "Choose who can view" instead
+       of any option's own (normal-weight) title -- a lighter color is the only thing that tells
+       the two states apart, since neither option is marked .selected either. */
+    .share-visibility-dropdown.share-visibility-placeholder .dropdown-trigger .dropdown-option-label { color: #888; }
+    body.light-mode .share-visibility-dropdown.share-visibility-placeholder .dropdown-trigger .dropdown-option-label { color: #8a8a94 !important; }
+
+    /* "Turn off sharing" -- deliberately not red (this app reserves red for destructive/error
+       states elsewhere); a muted version of the one blue accent instead, same family as
+       "Update shared chat" right above it but quieter, centered, and on its own at the very
+       bottom of the popover. */
+    .share-turnoff-btn { display: block; width: 100%; text-align: center; margin-top: 14px; background: transparent; border: none; color: #7a9ed6; font-size: 12px; font-weight: 500; cursor: pointer; font-family: 'Inter', sans-serif; padding: 6px; }
+    .share-turnoff-btn:hover { color: #4f8ef7; text-decoration: underline; }
+    body.light-mode .share-turnoff-btn { color: #4f8ef7 !important; }
+
     /* ---- Smooth transitions: the dropdown's own open/close fade+slide, the mode-content
-       fade+height swap (JS side: animateContentSwap), people-row fade in/out, a shimmer for a
-       link row still waiting on POST /shares to return a real id, and the one-time "cache has
-       never been filled" loading line. The dropdown pieces stay scoped to .share-visibility-
-       dropdown for the same reason the color overrides above are -- Settings' own Theme/Font/
-       Language dropdowns share these classes and are left untouched. prefers-reduced-motion
-       turns every one of these into a plain, instant state change (see the block at the end). */
+       fade+height swap (JS side: animateContentSwap), people-row fade in/out, and the one-time
+       "cache has never been filled" loading line. The dropdown pieces stay scoped to
+       .share-visibility-dropdown for the same reason the color overrides above are -- Settings'
+       own Theme/Font/Language dropdowns share these classes and are left untouched.
+       prefers-reduced-motion turns every one of these into a plain, instant state change (see the
+       block at the end). No shimmer anywhere here: the share id is generated client-side the
+       instant a mode is chosen, so the link row never has a "waiting on the server" state to show
+       in the first place (see generateShareId/createShareOnServer). */
     .share-visibility-dropdown .dropdown-menu {
       display: block;
       opacity: 0;
@@ -1677,12 +1693,6 @@
 
     #shareCopyBtn, .share-last-updated { transition: opacity 100ms ease; }
 
-    /* Pending link row (chooseShareVisibility's optimistic create): Copy is disabled and the url
-       input shimmers in place of a value nobody has yet, instead of showing an empty box. */
-    .share-link-row.share-link-pending input { color: transparent; background-image: linear-gradient(90deg, #111 25%, #1c1c1c 37%, #111 63%); background-size: 400% 100%; animation: sharePendingShimmer 1.4s ease infinite; }
-    body.light-mode .share-link-row.share-link-pending input { background-image: linear-gradient(90deg, #f0f0f3 25%, #e3e3ea 37%, #f0f0f3 63%) !important; }
-    @keyframes sharePendingShimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
-
     /* The one and only loading state this popover ever shows: a thin indeterminate line, never a
        spinner or a skeleton -- see openShareDialog's own comment for exactly when this appears
        (the very first open, before this account's share status has ever been fetched at all). */
@@ -1697,7 +1707,6 @@
       .share-people-row,
       #shareCopyBtn,
       .share-last-updated,
-      .share-link-row.share-link-pending input,
       .share-popover-loading-bar::after {
         transition: none !important;
         animation: none !important;
@@ -10899,11 +10908,26 @@ function plainTextFromMarkdown(text) {
     }
 
     const SHARE_DIALOG_NOTE = 'Anyone with access can read a copy of this chat up to now. Attachments are not included. Do not share anything you would not post publicly.';
+    // No 'private' option -- a chat with no active share simply never shows up in this dropdown
+    // as a selected state at all (see buildShareVisibilityDropdownHtml's placeholder branch).
+    // "Turning private" is the separate "Turn off sharing" button instead (turnOffSharing).
     const SHARE_VISIBILITY_OPTIONS = [
-      { value: 'private', title: 'Private', description: 'Only you can see this chat' },
       { value: 'people', title: 'Specific people', description: 'Only the emails you invite' },
       { value: 'public', title: 'Public', description: 'Anyone with the link can view a read-only copy' },
     ];
+    const SHARE_VISIBILITY_PLACEHOLDER = 'Choose who can view';
+
+    // 16 random bytes, base64url without padding -- 22 characters, the exact same shape as
+    // server.py's own secrets.token_urlsafe(16). Generated here so the link can render the
+    // instant a mode is chosen instead of waiting out a round trip just to learn an id the server
+    // was always going to accept verbatim anyway (see createShareOnServer).
+    function generateShareId() {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      let binary = '';
+      bytes.forEach(b => { binary += String.fromCharCode(b); });
+      return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
 
     // 429 is RATE_LIMIT_DETAIL server-side -- generic, technical wording shared across the
     // whole app (and not this feature's to rewrite everywhere it's used). Caps (300 messages,
@@ -11102,6 +11126,7 @@ function plainTextFromMarkdown(text) {
         share: cached ? cached.share : null,
         invites: (cached && cached.invites) || [],
         rev: 0,
+        createPromise: null, // set while a client-generated share id is still awaiting POST /shares' confirmation
       };
 
       let backdrop = document.getElementById('sharePopoverBackdrop');
@@ -11147,7 +11172,7 @@ function plainTextFromMarkdown(text) {
       // wasMode is captured here, synchronously, from exactly what was just painted -- never
       // re-derived from shareDialogState.share after an await inside revalidateShareDialog,
       // which by then could already reflect an optimistic action the user took in the meantime.
-      const wasMode = cached && cached.share ? cached.share.visibility : 'private';
+      const wasMode = cached && cached.share ? cached.share.visibility : null;
       revalidateShareDialog(chatId, wasMode, shareDialogState.rev);
     }
 
@@ -11164,7 +11189,7 @@ function plainTextFromMarkdown(text) {
       const s = shareDialogState;
       const firstPaint = !document.getElementById('sharePopoverModeContent');
       let entry = getShareCacheEntry(chatId);
-      const freshMode = entry && entry.share ? entry.share.visibility : 'private';
+      const freshMode = entry && entry.share ? entry.share.visibility : null;
 
       if (freshMode === 'people' && (!entry || !entry.invites)) {
         await refreshInvitesForChat(chatId);
@@ -11182,7 +11207,7 @@ function plainTextFromMarkdown(text) {
         renderSharePopover();
         return;
       }
-      if (!freshShare) return; // stayed private the whole time -- nothing to patch
+      if (!freshShare) return; // no active share the whole time -- nothing to patch
       s.share = freshShare;
       patchShareMetaRow();
       if (freshMode === 'people') reconcileSharePeopleList(freshInvites);
@@ -11216,12 +11241,16 @@ function plainTextFromMarkdown(text) {
       el.classList.toggle('open');
     }
 
+    // mode is null when the chat has no active share -- the trigger then reads the placeholder
+    // "Choose who can view" instead of any option's own title, and neither option is marked
+    // .selected (no checkmark either) since nothing has actually been chosen yet.
     function buildShareVisibilityDropdownHtml(mode) {
-      const current = SHARE_VISIBILITY_OPTIONS.find(o => o.value === mode) || SHARE_VISIBILITY_OPTIONS[0];
+      const current = SHARE_VISIBILITY_OPTIONS.find(o => o.value === mode);
+      const triggerLabel = current ? current.title : SHARE_VISIBILITY_PLACEHOLDER;
       return `
-        <div class="settings-dropdown share-visibility-dropdown" id="shareVisibilityDropdown">
+        <div class="settings-dropdown share-visibility-dropdown${current ? '' : ' share-visibility-placeholder'}" id="shareVisibilityDropdown">
           <button type="button" class="dropdown-trigger" onclick="event.stopPropagation(); toggleShareVisibilityDropdown()">
-            <span class="dropdown-option-label"><span>${escapeHtml(current.title)}</span></span>
+            <span class="dropdown-option-label"><span>${escapeHtml(triggerLabel)}</span></span>
             <svg class="dropdown-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
           <div class="dropdown-menu" role="listbox">
@@ -11245,7 +11274,7 @@ function plainTextFromMarkdown(text) {
       const s = shareDialogState;
       const body = document.getElementById('sharePopoverBody');
       if (!s || !body) return;
-      const mode = s.share ? s.share.visibility : 'private';
+      const mode = s.share ? s.share.visibility : null;
       body.innerHTML = buildShareVisibilityDropdownHtml(mode) + `
         <div id="sharePopoverError"></div>
         <div id="sharePopoverModeContent"></div>
@@ -11255,8 +11284,8 @@ function plainTextFromMarkdown(text) {
 
     // Generic fade+height crossfade used for the mode content below: the old content is swapped
     // out and the new content in at opacity 0, then both the container's height and its opacity
-    // animate to their final values together over ~150ms, so switching Private/Specific people/
-    // Public never jumps the layout or flashes the previous state. Skipped entirely (an instant
+    // animate to their final values together over ~150ms, so choosing a mode or turning sharing
+    // off never jumps the layout or flashes the previous state. Skipped entirely (an instant
     // swap) on the very first render for a popover (nothing to crossfade from yet) and whenever
     // prefers-reduced-motion asks for no animation.
     function animateContentSwap(el, newHtml, afterSwap) {
@@ -11305,19 +11334,22 @@ function plainTextFromMarkdown(text) {
       }, 100);
     }
 
+    // No active share: the dropdown (placeholder "Choose who can view") is the only thing shown
+    // -- no note, no link, nothing else -- until Specific people or Public is actually chosen.
     function buildSharePopoverModeContentHtml() {
       const s = shareDialogState;
-      if (!s.share) return `<p class="share-popover-note">${escapeHtml(SHARE_DIALOG_NOTE)}</p>`;
+      if (!s.share) return '';
 
-      // Optimistic create (chooseShareVisibility): POST /shares hasn't resolved yet, so there's
-      // no real id/url to show -- the link row renders at once anyway, shimmering, Copy disabled.
-      const pending = !s.share.id;
-      const url = pending ? '' : shareFullUrl(s.share.url || `/share/${s.share.id}`);
+      // The id is generated client-side the instant a mode is chosen (chooseShareVisibility), so
+      // there's a real link and an enabled Copy button from the very first render -- no pending/
+      // disabled state, no shimmer. Copy itself still waits for server confirmation if it hasn't
+      // landed yet (see wireSharePopoverModeContentHandlers), just without showing that wait.
+      const url = shareFullUrl(s.share.url || `/share/${s.share.id}`);
       const hasNewerMessages = typeof s.liveMessageCount === 'number' && typeof s.share.message_count === 'number' && s.liveMessageCount > s.share.message_count;
       let html = `
-        <div class="share-link-row${pending ? ' share-link-pending' : ''}">
+        <div class="share-link-row">
           <input id="shareUrlInput" type="text" readonly value="${escapeHtml(url)}" onclick="this.select()">
-          <button type="button" id="shareCopyBtn" class="share-popover-btn"${pending ? ' disabled' : ''}>Copy link</button>
+          <button type="button" id="shareCopyBtn" class="share-popover-btn">Copy link</button>
         </div>
       `;
       if (s.share.visibility === 'people') {
@@ -11327,8 +11359,8 @@ function plainTextFromMarkdown(text) {
         html += `<p class="share-popover-hint">Send this link to the people you invited</p>`;
         html += `
           <div class="share-invite-row">
-            <input id="shareInviteEmailInput" type="email" placeholder="Email address" autocomplete="off" aria-label="Email address to invite"${pending ? ' disabled' : ''}>
-            <button type="button" id="shareInviteBtn" class="share-popover-btn"${pending ? ' disabled' : ''}>Invite</button>
+            <input id="shareInviteEmailInput" type="email" placeholder="Email address" autocomplete="off" aria-label="Email address to invite">
+            <button type="button" id="shareInviteBtn" class="share-popover-btn">Invite</button>
           </div>
           <div class="share-people-label">People with access</div>
           <div id="sharePeopleList" class="share-people-list">${renderSharePeopleListHtml()}</div>
@@ -11336,14 +11368,15 @@ function plainTextFromMarkdown(text) {
       }
       html += `
         <div class="share-meta-row">
-          <span class="share-last-updated" id="shareLastUpdated">Last updated ${pending ? 'just now' : escapeHtml(formatSessionTime(s.share.updated_at || s.share.created_at))}</span>
-          <button type="button" id="shareUpdateBtn" class="share-popover-link-btn"${pending ? ' disabled' : ''}>Update shared chat</button>
+          <span class="share-last-updated" id="shareLastUpdated">Last updated ${escapeHtml(formatSessionTime(s.share.updated_at || s.share.created_at))}</span>
+          <button type="button" id="shareUpdateBtn" class="share-popover-link-btn">Update shared chat</button>
         </div>
       `;
       if (hasNewerMessages) {
         html += `<p class="share-newer-notice" id="shareNewerNotice">This chat has newer messages than the shared copy.</p>`;
       }
       html += `<p class="share-popover-note">${escapeHtml(SHARE_DIALOG_NOTE)}</p>`;
+      html += `<button type="button" id="shareTurnOffBtn" class="share-turnoff-btn">Turn off sharing</button>`;
       return html;
     }
 
@@ -11351,13 +11384,21 @@ function plainTextFromMarkdown(text) {
       const s = shareDialogState;
       if (!s || !s.share) return;
       const copyBtn = document.getElementById('shareCopyBtn');
-      if (copyBtn) copyBtn.onclick = function() {
-        if (this.disabled) return;
-        const url = shareFullUrl(s.share.url || `/share/${s.share.id}`);
-        navigator.clipboard.writeText(url).then(() => fadeSwapButtonText(this, 'Copied', 2000));
+      if (copyBtn) copyBtn.onclick = async function() {
+        // If the id was only just generated client-side and hasn't been confirmed by POST
+        // /shares yet, waits for that (usually well under a second) before copying -- the share
+        // view 404s on an id the server hasn't actually stored, so copying anything earlier would
+        // just hand out a link that doesn't work yet.
+        const live = shareDialogState;
+        if (live && live.createPromise) { try { await live.createPromise; } catch (e) {} }
+        if (!shareDialogState || !shareDialogState.share) return; // creation failed, or turned off meanwhile
+        const freshUrl = shareFullUrl(shareDialogState.share.url || `/share/${shareDialogState.share.id}`);
+        navigator.clipboard.writeText(freshUrl).then(() => fadeSwapButtonText(this, 'Copied', 2000));
       };
       const updateBtn = document.getElementById('shareUpdateBtn');
       if (updateBtn) updateBtn.onclick = shareUpdateSnapshot;
+      const turnOffBtn = document.getElementById('shareTurnOffBtn');
+      if (turnOffBtn) turnOffBtn.onclick = turnOffSharing;
       if (s.share.visibility === 'people') {
         const inviteBtn = document.getElementById('shareInviteBtn');
         const inviteInput = document.getElementById('shareInviteEmailInput');
@@ -11483,87 +11524,107 @@ function plainTextFromMarkdown(text) {
       showSharePopoverError(errorText);
     }
 
-    // The 3x3 transition matrix: no share yet -> people/public creates one (POST /shares);
-    // people <-> public on an existing share switches it in place (PATCH /shares/{id}, same
-    // link); anything -> private revokes it (DELETE /shares/{id}). Selecting the mode that's
-    // already active is a deliberate no-op -- no request, no re-render, matching Claude's own
-    // dropdown behavior for "you picked what's already selected."
+    // Creates the share on the server for a share the client has already started optimistically
+    // (s.share.id is the client-generated id). On a 409 (an astronomically unlikely id collision
+    // -- 16 random bytes -- but the server is the source of truth for uniqueness, not this
+    // client) generates a new id and retries silently, swapping the visible link over in place.
+    // Only ever touches shareDialogState/the cache if nothing else has since changed it (the
+    // `s.share && s.share.id === id` guard): turning sharing off, or the popover closing, while
+    // this is still in flight must never resurrect what the user just turned off.
+    async function createShareOnServer(s, chatId, value, clientId) {
+      let id = clientId;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let res;
+        try {
+          const { data: { session } } = await client.auth.getSession();
+          res = await fetch(`${API_BASE}/shares`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
+            body: JSON.stringify({ chat_id: chatId, visibility: value, id })
+          });
+        } catch (e) {
+          if (shareDialogState === s && s.share && s.share.id === id) restoreShareDialogState(s, null, [], "Couldn't update sharing. Please try again.");
+          return;
+        }
+        if (res.status === 409 && attempt < 2) {
+          const retryId = generateShareId();
+          if (shareDialogState === s && s.share && s.share.id === id) {
+            s.share.id = retryId;
+            s.share.url = `/share/${retryId}`;
+            const input = document.getElementById('shareUrlInput');
+            if (input) input.value = shareFullUrl(s.share.url);
+          }
+          id = retryId;
+          continue;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (shareDialogState === s && s.share && s.share.id === id) restoreShareDialogState(s, null, [], shareDialogErrorText(res.status, data.detail));
+          return;
+        }
+        const resolvedShare = { id: data.id, chat_id: chatId, title: s.title, url: data.url, created_at: data.created_at, updated_at: data.updated_at, view_count: 0, message_count: s.liveMessageCount || 0, visibility: data.visibility };
+        setShareCacheShare(chatId, resolvedShare);
+        if (shareDialogState === s && s.share && s.share.id === id) s.share = resolvedShare;
+        return;
+      }
+      if (shareDialogState === s && s.share && s.share.id === id) restoreShareDialogState(s, null, [], "Couldn't update sharing. Please try again.");
+    }
+
+    // Specific people <-> Public switches an existing share in place (PATCH /shares/{id}, same
+    // link); choosing either one with no active share yet creates it (POST /shares, via
+    // createShareOnServer). Selecting the mode that's already active is a deliberate no-op -- no
+    // request, no re-render, matching Claude's own dropdown behavior for "you picked what's
+    // already selected." Turning sharing off entirely is the separate turnOffSharing button, not
+    // a dropdown option.
     //
     // Every branch is optimistic: the dropdown and the content below update the instant this is
-    // called, before any request has even been sent. A brand new share shows its link row right
-    // away too, Copy disabled and shimmering in place of a URL nobody has yet (see
-    // buildSharePopoverModeContentHtml's `pending` branch) -- filled in the moment POST /shares
-    // actually returns a real id. A failed request rolls the optimistic change back
+    // called, before any request has even been sent. A brand new share shows its real link and an
+    // enabled Copy button right away too -- the id is generated client-side (generateShareId), so
+    // there's nothing to wait on to know it. A failed request rolls the optimistic change back
     // (restoreShareDialogState) instead of leaving the UI confidently showing something that
     // never actually happened server-side.
     async function chooseShareVisibility(value) {
       document.querySelectorAll('.settings-dropdown.open').forEach(d => d.classList.remove('open'));
       const s = shareDialogState;
       if (!s) return;
-      const currentMode = s.share ? s.share.visibility : 'private';
+      const currentMode = s.share ? s.share.visibility : null;
       if (value === currentMode) return;
 
       clearSharePopoverError();
       s.rev = (s.rev || 0) + 1; // invalidates any in-flight revalidateShareDialog started before this
-      const previousShare = s.share;
-      const previousInvites = s.invites;
       const chatId = s.chatId;
 
-      if (value === 'private') {
-        s.share = null;
-        s.invites = [];
-        renderSharePopover();
-        setShareCacheShare(chatId, null);
-        if (!previousShare) return;
-        try {
-          const { data: { session } } = await client.auth.getSession();
-          const res = await fetch(`${API_BASE}/shares/${previousShare.id}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${session.access_token}` } });
-          if (!res.ok && res.status !== 404) {
-            const data = await res.json().catch(() => ({}));
-            restoreShareDialogState(s, previousShare, previousInvites, shareDialogErrorText(res.status, data.detail));
-            setShareCacheShare(chatId, previousShare);
-          }
-        } catch (e) {
-          restoreShareDialogState(s, previousShare, previousInvites, "Couldn't update sharing. Please try again.");
-          setShareCacheShare(chatId, previousShare);
-        }
-        return;
-      }
-
       if (!s.share) {
-        // Brand new share: the optimistic pending state (no id yet) first, the real POST after.
-        s.share = { id: null, chat_id: chatId, title: s.title, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), view_count: 0, message_count: s.liveMessageCount || 0, visibility: value };
+        const clientId = generateShareId();
+        const nowIso = new Date().toISOString();
+        s.share = { id: clientId, chat_id: chatId, title: s.title, url: `/share/${clientId}`, created_at: nowIso, updated_at: nowIso, view_count: 0, message_count: s.liveMessageCount || 0, visibility: value };
         s.invites = [];
         renderSharePopover();
-        try {
-          const { data: { session } } = await client.auth.getSession();
-          const res = await fetch(`${API_BASE}/shares`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
-            body: JSON.stringify({ chat_id: chatId, visibility: value })
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) { restoreShareDialogState(s, null, [], shareDialogErrorText(res.status, data.detail)); return; }
-          const resolvedShare = { id: data.id, chat_id: chatId, title: s.title, url: data.url, created_at: data.created_at, updated_at: data.updated_at, view_count: 0, message_count: s.liveMessageCount || 0, visibility: data.visibility };
-          setShareCacheShare(chatId, resolvedShare);
-          if (shareDialogState !== s) return;
-          s.share = resolvedShare;
-          renderSharePopoverModeContent(); // same mode the whole time -- just fills in the real link, no full repaint
-        } catch (e) {
-          restoreShareDialogState(s, null, [], "Couldn't update sharing. Please try again.");
-        }
+        s.createPromise = createShareOnServer(s, chatId, value, clientId).finally(() => { if (shareDialogState === s) s.createPromise = null; });
         return;
       }
 
       // Existing share, switching between 'public' and 'people' -- the link/id never changes, so
-      // there's nothing to wait on: the new mode's content (with the SAME url) shows at once.
+      // there's nothing to wait on: the new mode's content (with the SAME url) shows at once. If a
+      // create is still unconfirmed (clicked again before the first POST landed), waits for that
+      // first so the PATCH below always targets an id the server actually knows about.
       const sharedBefore = s.share;
+      const previousInvites = s.invites;
+      const pendingCreate = s.createPromise;
       s.share = { ...s.share, visibility: value };
       if (value !== 'people') s.invites = [];
       renderSharePopover();
-      setShareCacheShare(chatId, s.share);
+      if (!pendingCreate) setShareCacheShare(chatId, s.share);
       try {
+        if (pendingCreate) {
+          await pendingCreate;
+          if (shareDialogState !== s) return;
+          const entry = getShareCacheEntry(chatId);
+          if (!entry || !entry.share) { restoreShareDialogState(s, null, [], "Couldn't update sharing. Please try again."); return; }
+          setShareCacheShare(chatId, s.share);
+        }
+        const targetId = s.share.id; // kept in sync by createShareOnServer even across a 409 retry
         const { data: { session } } = await client.auth.getSession();
-        const res = await fetch(`${API_BASE}/shares/${sharedBefore.id}`, {
+        const res = await fetch(`${API_BASE}/shares/${targetId}`, {
           method: 'PATCH', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
           body: JSON.stringify({ visibility: value })
         });
@@ -11583,11 +11644,57 @@ function plainTextFromMarkdown(text) {
       }
     }
 
+    // The only way to turn sharing off now that 'private' isn't a dropdown option: revokes the
+    // active share immediately (optimistic -- the popover returns to the placeholder state at
+    // once) and in the background, with rollback and a small inline error if the DELETE fails. If
+    // the share is still an unconfirmed client-generated id (createShareOnServer hasn't landed
+    // yet), waits for that to settle before deciding whether there's anything server-side left to
+    // revoke at all, so a request that arrives after this one can never resurrect what was just
+    // turned off.
+    async function turnOffSharing() {
+      const s = shareDialogState;
+      if (!s || !s.share) return;
+      clearSharePopoverError();
+      s.rev = (s.rev || 0) + 1;
+      const previousShare = s.share;
+      const previousInvites = s.invites;
+      const pendingCreate = s.createPromise;
+      const chatId = s.chatId;
+      s.share = null;
+      s.invites = [];
+      renderSharePopover();
+
+      let confirmedId;
+      if (pendingCreate) {
+        // Waits for the still-unconfirmed create to settle first, so a DELETE that races ahead of
+        // the POST it's supposed to be undoing can never leave an orphaned active share behind.
+        try { await pendingCreate; } catch (e) {}
+        const entry = getShareCacheEntry(chatId);
+        confirmedId = entry && entry.share ? entry.share.id : null; // null if the create itself failed
+      } else {
+        confirmedId = previousShare.id; // already confirmed -- this IS the real, current id
+      }
+      setShareCacheShare(chatId, null);
+      if (!confirmedId) return; // the create never actually landed server-side -- nothing to revoke
+      try {
+        const { data: { session } } = await client.auth.getSession();
+        const res = await fetch(`${API_BASE}/shares/${confirmedId}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${session.access_token}` } });
+        if (!res.ok && res.status !== 404) {
+          const data = await res.json().catch(() => ({}));
+          restoreShareDialogState(s, previousShare, previousInvites, shareDialogErrorText(res.status, data.detail));
+          setShareCacheShare(chatId, previousShare);
+        }
+      } catch (e) {
+        restoreShareDialogState(s, previousShare, previousInvites, "Couldn't update sharing. Please try again.");
+        setShareCacheShare(chatId, previousShare);
+      }
+    }
+
     // Optimistic: the new row fades in immediately (addSharePeopleRow) and is only ever removed
     // again if the request actually fails -- no waiting on the network to see the person appear.
     async function submitShareInvite() {
       const s = shareDialogState;
-      if (!s || !s.share || !s.share.id) return;
+      if (!s || !s.share) return;
       const input = document.getElementById('shareInviteEmailInput');
       const email = (input.value || '').trim().toLowerCase();
       if (!email) return;
@@ -11600,8 +11707,13 @@ function plainTextFromMarkdown(text) {
       s.invites = (s.invites || []).concat([optimisticInvite]);
       const row = addSharePeopleRow(optimisticInvite);
       try {
+        // The share itself might still be an unconfirmed client-generated id (createShareOnServer
+        // hasn't landed yet) -- waits for that first so this never targets an id the server
+        // doesn't know about yet.
+        if (s.createPromise) { try { await s.createPromise; } catch (e) {} }
+        if (!shareDialogState || !shareDialogState.share) { if (row) row.remove(); return; }
         const { data: { session } } = await client.auth.getSession();
-        const res = await fetch(`${API_BASE}/shares/${s.share.id}/invites`, {
+        const res = await fetch(`${API_BASE}/shares/${shareDialogState.share.id}/invites`, {
           method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
           body: JSON.stringify({ email })
         });
@@ -11663,7 +11775,7 @@ function plainTextFromMarkdown(text) {
     // feel like, never a flash of the whole content block for what's really just a timestamp.
     async function shareUpdateSnapshot() {
       const s = shareDialogState;
-      if (!s || !s.share || !s.share.id) return;
+      if (!s || !s.share) return;
       clearSharePopoverError();
       s.rev = (s.rev || 0) + 1;
       const btn = document.getElementById('shareUpdateBtn');
@@ -11671,8 +11783,12 @@ function plainTextFromMarkdown(text) {
       btn.disabled = true;
       btn.textContent = 'Updating...';
       try {
+        // Waits for an unconfirmed client-generated id to land first, same reasoning as the Copy
+        // button and submitShareInvite.
+        if (s.createPromise) { try { await s.createPromise; } catch (e) {} }
+        if (!shareDialogState || !shareDialogState.share) { btn.disabled = false; btn.textContent = old; return; }
         const { data: { session } } = await client.auth.getSession();
-        const res = await fetch(`${API_BASE}/shares/${s.share.id}/update`, {
+        const res = await fetch(`${API_BASE}/shares/${shareDialogState.share.id}/update`, {
           method: 'POST', headers: { 'Authorization': `Bearer ${session.access_token}` }
         });
         const data = await res.json().catch(() => ({}));

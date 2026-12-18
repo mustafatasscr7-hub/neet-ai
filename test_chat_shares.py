@@ -684,14 +684,22 @@ def test_share_mode_in_chat_html_static():
     check("popover becomes a bottom sheet with a light backdrop below 620px",
           "@media (max-width: 620px)" in chat_html and ".share-popover-backdrop.visible { display: block; }" in chat_html)
 
-    # Three-way visibility: Private/Specific people/Public, each with its own muted one-line
-    # description; the closed dropdown shows just the selected title.
-    check("visibility dropdown offers Private/Specific people/Public titles with a muted description each",
-          "Private" in chat_html and "Specific people" in chat_html and "Public" in chat_html
-          and "Only you can see this chat" in chat_html and "Only the emails you invite" in chat_html
-          and "Anyone with the link can view a read-only copy" in chat_html)
+    # Two-way visibility, no 'Private' option: Specific people/Public, each with its own muted
+    # one-line description; no active share shows the placeholder instead of any option's title.
+    check("visibility dropdown offers only Specific people/Public titles with a muted description each, no Private option",
+          "Specific people" in chat_html and "Public" in chat_html
+          and "Only the emails you invite" in chat_html and "Anyone with the link can view a read-only copy" in chat_html
+          and "{ value: 'private'" not in chat_html)
+    check('no active share shows the "Choose who can view" placeholder, not a selected option',
+          "Choose who can view" in chat_html and "SHARE_VISIBILITY_PLACEHOLDER" in chat_html)
     check("same-value visibility selection is a deliberate no-op", "if (value === currentMode) return;" in chat_html)
     check("share dialog shows the exact required note", "Anyone with access can read a copy of this chat up to now. Attachments are not included. Do not share anything you would not post publicly." in chat_html)
+    turnoff_lines = [l for l in chat_html.splitlines() if "turnoff" in l.lower()]
+    check('an active share offers a muted, red-free "Turn off sharing" text button',
+          "Turn off sharing" in chat_html and "function turnOffSharing" in chat_html and turnoff_lines
+          and not any("#ef4444" in l for l in turnoff_lines), turnoff_lines)
+    check("the share id is generated client-side (crypto.getRandomValues, 16 bytes, base64url, 22 chars) for an instant link",
+          "function generateShareId" in chat_html and "crypto.getRandomValues" in chat_html and "new Uint8Array(16)" in chat_html)
 
     # Specific people: email input + Invite, "People with access" list, owner shown first.
     check("Specific people mode has an email input and Invite button", 'id="shareInviteEmailInput"' in chat_html and 'id="shareInviteBtn"' in chat_html)
