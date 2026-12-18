@@ -186,6 +186,10 @@
     .q-edit-btn:hover { border-color: #4f8ef7; color: #4f8ef7; }
     .q-approve-btn { background: #4ade80; border: none; color: white; padding: 5px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; font-family: 'Inter', sans-serif; }
     .q-approve-btn:hover { background: #3ecf75; }
+    /* Inline Approve outcome message (next to whichever Approve button triggered it) -- replaces
+       the raw-Postgres-text alert() a 57014 statement timeout used to show verbatim. */
+    .approve-status-msg { font-size: 12px; margin-left: 8px; color: #4f8ef7; }
+    .approve-status-msg.error { color: #ef4444; }
     /* Reject (error) -- same red family as q-delete-btn/q-flag, but outlined like q-fix-btn
        since it's a review action on a still-existing row, not a destructive one. */
     .q-reject-btn { background: transparent; border: 1px solid #ef444460; color: #ef4444; padding: 5px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; font-family: 'Inter', sans-serif; }
@@ -1883,6 +1887,9 @@
       const n = autoApproveStats.would_approve;
       if (!(await showConfirmModal(`Approve all ${n} question${n === 1 ? '' : 's'} that passed auto-check? They go live for students straight away.`, { confirmLabel: 'Approve all' }))) return;
       const btn = document.getElementById('autoApproveAllBtn');
+      const statusEl = approveStatusEl(btn);
+      statusEl.className = 'approve-status-msg';
+      statusEl.textContent = '';
       btn.disabled = true;
       btn.textContent = 'Approving...';
       try {
@@ -1893,15 +1900,23 @@
         });
         if (res.status === 401) return logout();
         const data = await res.json();
-        if (data.error) { alert('Approve all failed: ' + data.error); return; }
-        if (data.count_changed) { alert(`The count changed (now ${data.current_count}) -- check again before approving.`); return; }
-        loadAutoApproveStats();
+        // server.py batches this write internally (PYQ_BULK_BATCH_SIZE) and never echoes raw
+        // Postgres error text -- data.error here is already a plain message (e.g. the exact
+        // "Approve took too long..." wording a 57014 statement timeout now returns).
+        if (data.error) {
+          statusEl.className = 'approve-status-msg error';
+          statusEl.textContent = `${data.approved || 0} of ${n} approved. ${data.error}`;
+          return;
+        }
+        if (data.count_changed) { statusEl.textContent = `The count changed (now ${data.current_count}) -- check again before approving.`; return; }
         loadResults();
         loadReviewSummary();
       } catch (e) {
-        alert('Approve all failed: could not reach server.');
+        statusEl.className = 'approve-status-msg error';
+        statusEl.textContent = 'Could not reach server. Try again.';
       } finally {
         btn.disabled = false;
+        loadAutoApproveStats(); // restores "Approve all N" even on an error path, not just success
       }
     }
 
@@ -1992,20 +2007,56 @@
       btn.textContent = `Approve ${clean.length} clean row${clean.length === 1 ? '' : 's'} on this page`;
     }
 
-    async function postReview(ids, status, note) {
-      try {
-        const res = await fetch(`${API_BASE}/admin/pyq-review`, {
-          method: 'POST',
-          headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ ids, status, note: note || null })
-        });
-        if (res.status === 401) return { error: 'unauthorized' };
-        if (!res.ok) return { error: await describeHttpError(res) };
-        const data = await res.json();
-        return data.error ? { error: data.error } : { updated: data.updated || [] };
-      } catch (e) {
-        return { error: 'Could not reach server.' };
+    // Sent to the server in sequential chunks, never all of `ids` in one request -- the pyq
+    // table's embedding HNSW vector index makes any row UPDATE (even one that never touches
+    // `embedding` itself) expensive to maintain, so a single big batch here used to be able to
+    // run past Postgres's own statement_timeout and surface a raw "57014 canceling statement due
+    // to statement timeout" in a plain alert(). server.py's own PYQ_BULK_BATCH_SIZE/
+    // _patch_pyq_batched applies the same chunking per request; this keeps each individual
+    // request small too, and lets onProgress show "N/total" while a big approve/send-to-fix runs.
+    const PYQ_REVIEW_BATCH_SIZE = 40;
+
+    function chunkIds(ids, size) {
+      const chunks = [];
+      for (let i = 0; i < ids.length; i += size) chunks.push(ids.slice(i, i + size));
+      return chunks;
+    }
+
+    async function postReview(ids, status, note, onProgress) {
+      let updated = [];
+      for (const chunk of chunkIds(ids, PYQ_REVIEW_BATCH_SIZE)) {
+        try {
+          const res = await fetch(`${API_BASE}/admin/pyq-review`, {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ ids: chunk, status, note: note || null })
+          });
+          if (res.status === 401) return { error: 'unauthorized', updated };
+          if (!res.ok) return { error: await describeHttpError(res), updated };
+          const data = await res.json();
+          updated = updated.concat(data.updated || []);
+          if (data.error) return { error: data.error, updated };
+        } catch (e) {
+          return { error: 'Could not reach server.', updated };
+        }
+        if (onProgress) onProgress(updated.length, ids.length);
       }
+      return { updated };
+    }
+
+    // Reuses (or creates once) a small status element right after `btnEl`, so every Approve
+    // button -- bulk-selected, "clean rows on this page", or a single approve -- gets its own
+    // inline outcome message instead of a raw alert().
+    function approveStatusEl(btnEl) {
+      const id = btnEl.id + 'Status';
+      let el = document.getElementById(id);
+      if (!el) {
+        el = document.createElement('span');
+        el.id = id;
+        el.className = 'approve-status-msg';
+        btnEl.insertAdjacentElement('afterend', el);
+      }
+      return el;
     }
 
     // Applies a review result locally: rows that no longer match the status filter leave the list.
@@ -2905,13 +2956,22 @@
       if (!(await showConfirmModal(confirmText, { confirmLabel: 'Approve' }))) return;
       const originalLabel = btnEl.textContent;
       btnEl.disabled = true;
-      btnEl.textContent = 'Approving...';
-      const result = await postReview(ids, 'approved');
+      const statusEl = approveStatusEl(btnEl);
+      statusEl.className = 'approve-status-msg';
+      statusEl.textContent = '';
+      const result = await postReview(ids, 'approved', null, (done, total) => {
+        btnEl.textContent = total > PYQ_REVIEW_BATCH_SIZE ? `Approving... ${done}/${total}` : 'Approving...';
+      });
       btnEl.disabled = false;
       btnEl.textContent = originalLabel;
       if (result.error === 'unauthorized') return logout();
-      if (result.error) { alert('Approve failed: ' + result.error); return; }
       applyReviewResult(result.updated);
+      if (result.error) {
+        statusEl.className = 'approve-status-msg error';
+        statusEl.textContent = `${result.updated.length} of ${ids.length} approved. ${result.error}`;
+        return;
+      }
+      statusEl.textContent = '';
     }
 
     function bulkReviewApproveSelected() {

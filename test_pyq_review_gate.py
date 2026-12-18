@@ -321,7 +321,9 @@ def test_student_paths(client, fake, hidden):
 # behind a key), and helpers only those routes call. Anything else must use PYQ_STUDENT_VISIBLE.
 NON_STUDENT_HELPERS = {"_admin_count", "_pyq_dup_corpus", "_pyq_count", "_embed_pyq_row_background", "fetch_page",
                        "report_question",  # report_question only PATCHes is_active=false
-                       "_pyq_fix_cycle_columns_exist"}  # 1-row probe read, never serves students
+                       "_pyq_fix_cycle_columns_exist",  # 1-row probe read, never serves students
+                       "_patch_pyq_batched", "_delete_pyq_batched"}  # batched write helpers, only ever called
+                                                                     # from an already-gated admin_/contractor_ route
 KEY_GUARDS = {"verify_admin", "verify_admin_or_contractor_pdf", "verify_contractor_pdf_review"}
 
 

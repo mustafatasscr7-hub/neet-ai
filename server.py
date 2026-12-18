@@ -11852,6 +11852,72 @@ async def _pyq_fix_cycle_columns_exist() -> bool:
         pass
     return _PYQ_FIX_CYCLE_COLUMNS_STATE["exists"]
 
+# ---------- Batched bulk writes on pyq (Approve/Reject/Delete mock) ----------
+# pyq.embedding has an HNSW vector index (pyq_embedding_hnsw -- add_pyq_embedding_hnsw_index.sql).
+# Postgres's MVCC model gives every UPDATE a new row version, so ANY column change -- even one
+# that never touches `embedding` itself, like flipping review_status on Approve -- still has to
+# insert that new version into every index on the row, including the HNSW one. An HNSW insert is
+# a graph search, not a cheap B-tree append, so one unbatched UPDATE/DELETE over 100-200 pyq ids
+# at once (a big "select all in this mock" Approve, or a mock delete) can run past Postgres's own
+# statement_timeout -- the real cause of the raw "57014 canceling statement due to statement
+# timeout" a browser alert used to show verbatim. pyq_fix_cycle.sql itself adds only three plain
+# columns, no trigger -- it isn't the slow part. No column here is the right place for a new
+# index either: `id` (the only filter column these writes use) is already the primary key.
+# The fix is request-side: never ask Postgres to touch more than a few dozen rows in one
+# statement. 40 is comfortably below Supabase's statement_timeout for this index even on a cold
+# cache, while still being few enough round trips that a 180-question mock finishes in well under
+# a second extra. Every field this writes is set to a fixed target value (never incremented/
+# read-modify-written), so re-running the same ids after a partial failure is always safe.
+PYQ_BULK_BATCH_SIZE = 40
+
+def _friendly_pyq_write_error(resp, action: str = "This") -> str:
+    """Never echoes Supabase/Postgres's raw error text to the client -- that's what let a raw
+    57014 "canceling statement due to statement timeout" reach a browser alert verbatim. A
+    recognized Postgres error code gets its own plain message; anything else gets a generic one,
+    still without leaking the underlying response body."""
+    try:
+        code = resp.json().get("code")
+    except Exception:
+        code = None
+    if code == "57014":
+        return f"{action} took too long. Try again in a moment."
+    return "Something went wrong saving to the database. Try again."
+
+async def _patch_pyq_batched(ids: list, fields: dict, select_cols: str, action: str = "This") -> tuple:
+    """Sequential PATCH in chunks of PYQ_BULK_BATCH_SIZE ids (see module comment above). Returns
+    (updated_rows, error_or_None) -- `updated_rows` holds every row from chunks that already
+    succeeded even when a later chunk fails, so the caller can report how many went through
+    before the error."""
+    updated = []
+    for i in range(0, len(ids), PYQ_BULK_BATCH_SIZE):
+        chunk = ids[i:i + PYQ_BULK_BATCH_SIZE]
+        resp = await async_client.patch(
+            f"{SUPABASE_URL}/rest/v1/pyq",
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+            params={"id": f"in.({','.join(chunk)})", "select": select_cols},
+            json=fields
+        )
+        if resp.status_code >= 400:
+            return updated, _friendly_pyq_write_error(resp, action)
+        updated.extend(resp.json())
+    return updated, None
+
+async def _delete_pyq_batched(ids: list, action: str = "This") -> tuple:
+    """Sequential DELETE in chunks of PYQ_BULK_BATCH_SIZE ids -- same reasoning as
+    _patch_pyq_batched above (a DELETE also has to remove the row's entry from every index,
+    including the HNSW one)."""
+    deleted = []
+    for i in range(0, len(ids), PYQ_BULK_BATCH_SIZE):
+        chunk = ids[i:i + PYQ_BULK_BATCH_SIZE]
+        resp = await async_client.delete(
+            f"{SUPABASE_URL}/rest/v1/pyq", headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
+            params={"id": f"in.({','.join(chunk)})"}
+        )
+        if resp.status_code >= 400:
+            return deleted, _friendly_pyq_write_error(resp, action)
+        deleted.extend(resp.json())
+    return deleted, None
+
 @app.post("/admin/pyq-review")
 async def admin_pyq_review(body: PyqReviewRequest, _: None = Depends(verify_admin)):
     if body.status not in ("approved", "needs_fix"):
@@ -11902,22 +11968,18 @@ async def admin_pyq_review(body: PyqReviewRequest, _: None = Depends(verify_admi
                     json=row_fields
                 )
                 if resp.status_code >= 400:
-                    return {"error": resp.text}
+                    return {"error": _friendly_pyq_write_error(resp, "Send to fix")}
                 updated.extend(resp.json())
             _invalidate_processed_pdfs_cache()
             return {"updated": updated}
         if fix_cycle_on and body.status == "approved":
             fields["resubmitted_at"] = None
-        resp = await async_client.patch(
-            f"{SUPABASE_URL}/rest/v1/pyq",
-            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
-            params={"id": f"in.({','.join(ids)})", "select": select_cols},
-            json=fields
-        )
-        if resp.status_code >= 400:
-            return {"error": resp.text}
+        action = "Approve" if body.status == "approved" else "Send to fix"
+        updated, err = await _patch_pyq_batched(ids, fields, select_cols, action)
         _invalidate_processed_pdfs_cache()  # review_status changed -- affects every Processed PDFs count
-        return {"updated": resp.json()}
+        if err:
+            return {"error": err, "updated": updated}
+        return {"updated": updated}
     except Exception as e:
         print(f"ADMIN PYQ REVIEW ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
@@ -12084,21 +12146,19 @@ async def admin_pyq_reject_bulk(body: PyqRejectBulkRequest, _: None = Depends(ve
             "review_note": None,
             "reviewed": True,
         }
-        patch_resp = await async_client.patch(
-            f"{SUPABASE_URL}/rest/v1/pyq",
-            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
-            params={"id": f"in.({','.join(to_reject)})", "select": "id"},
-            json=fields
-        )
-        if patch_resp.status_code >= 400:
-            return {"error": patch_resp.text}
-        updated = patch_resp.json()
+        updated, err = await _patch_pyq_batched(to_reject, fields, "id", "Reject")
         _invalidate_processed_pdfs_cache()
         pairs = {(rows_by_id[r["id"]].get("subject"), rows_by_id[r["id"]].get("language"))
                  for r in updated if r["id"] in rows_by_id}
         if pairs:
             _invalidate_pyq_dup_caches(pairs)
             asyncio.create_task(_recheck_duplicate_flagged_rows(pairs))
+        if err:
+            return {
+                "error": err, "rejected_count": len(updated),
+                "kept_for_safety": plan["kept_for_safety"],
+                "already_rejected": len(plan["already_rejected"]),
+            }
         return {
             "rejected_count": len(updated),
             "kept_for_safety": plan["kept_for_safety"],
@@ -12806,16 +12866,26 @@ async def admin_pyq_auto_approve_all(body: PyqAutoApproveAllRequest, _: None = D
         if current == 0:
             return {"approved": 0}
         now = datetime.now(timezone.utc).isoformat()
-        resp = await async_client.patch(
-            f"{SUPABASE_URL}/rest/v1/pyq",
-            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
-            params={"review_status": "eq.pending", "auto_pass": "eq.true", "source": "eq.pyq", "select": "id"},
-            json={"review_status": "approved", "auto_approved": True, "reviewed_by": "auto-bulk", "reviewed_at": now}
+        # Fetches the actual ids first (this used to PATCH the whole eq./eq./eq. filter directly
+        # in one statement, with no cap at all on how many rows that could touch at once) so the
+        # write below can go through _patch_pyq_batched -- see its own module comment for why an
+        # unbatched write of this many rows risked a 57014 statement timeout.
+        ids_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+            params={"review_status": "eq.pending", "auto_pass": "eq.true", "source": "eq.pyq",
+                    "select": "id", "limit": 5000}
         )
-        if resp.status_code >= 400:
-            return {"error": resp.text}
+        if ids_resp.status_code >= 400:
+            return {"error": ids_resp.text}
+        ids = [r["id"] for r in ids_resp.json()]
+        updated, err = await _patch_pyq_batched(
+            ids, {"review_status": "approved", "auto_approved": True, "reviewed_by": "auto-bulk", "reviewed_at": now},
+            "id", "Approve all"
+        )
         _invalidate_processed_pdfs_cache()
-        return {"approved": len(resp.json())}
+        if err:
+            return {"error": err, "approved": len(updated)}
+        return {"approved": len(updated)}
     except Exception as e:
         print(f"ADMIN PYQ AUTO APPROVE ALL ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
@@ -15978,13 +16048,12 @@ async def admin_mock_exams_delete(body: MockExamDeleteRequest, request: Request,
     pairs = {(r.get("subject"), r.get("language")) for r in rows if r.get("subject")}
 
     try:
-        del_resp = await async_client.delete(
-            f"{SUPABASE_URL}/rest/v1/pyq", headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
-            params={"source": "eq.mock", "mock_name": f"eq.{name}"}
-        )
-        if del_resp.status_code >= 400:
-            return {"error": del_resp.text}
-        deleted = del_resp.json()
+        # Batched by id (same reasoning as _patch_pyq_batched's own module comment) -- this used
+        # to be one unbatched DELETE over the whole source=mock/mock_name filter, up to 180 rows
+        # at once, which risked the same 57014 statement timeout a big unbatched Approve did.
+        deleted, err = await _delete_pyq_batched([r["id"] for r in rows], "Delete")
+        if err:
+            return {"error": err, "deleted_questions": len(deleted)}
     except Exception as e:
         print(f"MOCK EXAMS DELETE ERROR: {e}", flush=True)
         return {"error": "Something went wrong. Please try again."}
