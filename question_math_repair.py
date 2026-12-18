@@ -1,0 +1,97 @@
+"""Repairs a question/option text blob whose $ / $$ math delimiters got scrambled, e.g. by a
+scan pass that wrapped each visual line of a multi-line LaTeX expression (like a basicity-
+ordering \\begin{array} of several compounds) in its own $...$ instead of leaving the whole
+thing as one block -- this leaves a stray single "$" where a "$$" should be at the boundary
+between two such lines, which breaks the ordinary $$...$$ / $...$ -> KaTeX regex both
+math-format.js's JS port and every page's own render pass apply afterwards.
+
+Python port of math-format.js's repairMathDelimiters/maskLatexSpans so the same rule runs at
+save time (server.py) and in the read-only/--apply scan script, not just in the browser.
+Pure string in, string out -- no HTML, no KaTeX; never touches a paragraph that doesn't open
+AND close with its own $ or $$, so plain prose with a normal inline "$x$" mid-sentence is
+untouched, same guarantee the JS version gives.
+"""
+import re
+
+_DISPLAY_RE = re.compile(r"\$\$([^$]+)\$\$")
+_INLINE_RE = re.compile(r"\$([^$\n]+)\$")
+_ENV_RE = re.compile(r"\\begin\{[a-zA-Z*]+\}")
+_LEAD_RE = re.compile(r"^\${1,2}")
+_TAIL_RE = re.compile(r"\${1,2}$")
+_ENV_BLOCK_RE = re.compile(r"\\begin\{([a-zA-Z*]+)\}[\s\S]*?\\end\{\1\}")
+
+
+def mask_latex_spans(text: str) -> str:
+    """Same-length placeholder mask over \\begin{X}...\\end{X} and $...$/$$...$$ spans, for
+    callers (e.g. a sequence-list/answer-step marker scan) that must never mistake a label
+    living inside a formula for real prose structure. Length-preserving so match indices found
+    against the masked text still point into the original."""
+    if not text:
+        return text
+    out = _ENV_BLOCK_RE.sub(lambda m: " " * len(m.group(0)), text)
+    out = re.sub(r"\$\$[^$]*\$\$", lambda m: " " * len(m.group(0)), out)
+    out = re.sub(r"\$[^$\n]*\$", lambda m: " " * len(m.group(0)), out)
+    return out
+
+
+def _leftover_dollar_count(paragraph: str) -> int:
+    after_display = _DISPLAY_RE.sub("", paragraph)
+    after_inline = _INLINE_RE.sub("", after_display)
+    return after_inline.count("$")
+
+
+def _repair_paragraph(paragraph: str) -> str:
+    trimmed = paragraph.strip()
+    if not trimmed or "$" not in trimmed:
+        return paragraph
+
+    has_environment = bool(_ENV_RE.search(trimmed))
+    lead_match = _LEAD_RE.match(trimmed)
+    tail_match = _TAIL_RE.search(trimmed)
+    lead_len = len(lead_match.group(0)) if lead_match else 0
+    tail_len = len(tail_match.group(0)) if tail_match else 0
+    if lead_len == 0 or tail_len == 0:
+        return paragraph  # not a single $-wrapped block -- leave inline math to the normal pass
+
+    already_clean = _leftover_dollar_count(trimmed) == 0
+    if already_clean and not has_environment and lead_len == tail_len:
+        return paragraph  # nothing to fix
+
+    inner_start, inner_end = lead_len, len(trimmed) - tail_len
+    if inner_end <= inner_start:
+        return paragraph
+    inner = trimmed[inner_start:inner_end]
+    if "$" in inner:
+        # e.g. "$a$ text $$b$$" -- two separate already-valid spans, not one broken one.
+        return paragraph
+
+    opens, closes = inner.count("{"), inner.count("}")
+    if opens > closes:
+        inner += "}" * (opens - closes)
+    elif closes > opens:
+        inner = "{" * (closes - opens) + inner
+
+    wrap = "$$" if (has_environment or lead_len == 2 or tail_len == 2) else "$"
+    return wrap + inner + wrap
+
+
+def repair_math_delimiters(text: str) -> str:
+    """Repairs `text` paragraph by paragraph (split on blank lines) and rejoins. A no-op for
+    text with no "$" at all, and for any paragraph that was already a single well-formed math
+    span with no \\begin{...} environment to promote -- the blank-line separators themselves
+    (captured, not just split on) are passed through byte-for-byte so a row with nothing to
+    repair comes back identical, not just equivalent."""
+    if not text or "$" not in text:
+        return text
+    pieces = re.split(r"(\n{2,})", text)
+    return "".join(_repair_paragraph(p) if i % 2 == 0 else p for i, p in enumerate(pieces))
+
+
+def has_unbalanced_math(text: str) -> bool:
+    """True if `text` (as currently stored) has a leftover stray $ in some paragraph, or an
+    unbalanced brace count inside a complete $.../$$...$$ match -- i.e. repair_math_delimiters
+    would actually change it. Used by the read-only scan to count affected rows without ever
+    printing question text."""
+    if not text or "$" not in text:
+        return False
+    return repair_math_delimiters(text) != text

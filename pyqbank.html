@@ -843,8 +843,13 @@
     function findSequenceMarkers_SEQ(text) {
       const all = [];
       let m;
+      // Scan the LaTeX-masked text (math-format.js) so a compound/row label like "(I)" that
+      // sits inside a $...$/$$...$$ span or a \begin{array}...\end{array} (e.g. a basicity-
+      // ordering table) is never mistaken for a real "(i)/(ii)/(iii)..." answer-step list --
+      // masking is length-preserving, so m.index below still points into the real `text`.
+      const masked = maskLatexSpans(text);
       SEQ_ITEM_RE.lastIndex = 0;
-      while ((m = SEQ_ITEM_RE.exec(text)) !== null) {
+      while ((m = SEQ_ITEM_RE.exec(masked)) !== null) {
         const family = m[1] ? 'alpha' : (m[2] ? 'roman' : 'digit');
         const raw = m[1] || m[2] || m[3];
         all.push({ start: m.index, family, order: seqMarkerOrder_SEQ(raw, family) });
@@ -1195,6 +1200,10 @@
 
     function parseWithMath(text) {
       if (!text) return '';
+      // Repairs a scan-mangled $/$$ wrapper (math-format.js) before any format detection --
+      // without this a text like a basicity-ordering \begin{array} wrapped line-by-line in
+      // mismatched single/double $ never reaches parseWithMathInner as one clean math span.
+      text = repairMathDelimiters(text);
       const matchListHtml = renderMatchListHtml_ML(text, parseWithMathInner);
       if (matchListHtml !== null) return matchListHtml;
       const matchPairHtml = renderMatchPairsHtml_MLP(text, parseWithMathInner);
@@ -1219,7 +1228,7 @@
         // via a live PYQ: "$CoCl_{3}(NH_{3})_{5}$"). output:'html' drops the annotation entirely --
         // the visible glyphs come only from .katex-html, never from .katex-mathml, so this is a
         // no-op for what's actually on screen.
-        try { return '<div style="text-align:center;margin:8px 0;">' + katex.renderToString(addFracSpacing(math.trim()), { displayMode: true, throwOnError: false, output: 'html' }) + '</div>'; } catch(e) { return _; }
+        try { return '<div style="text-align:center;margin:8px 0;">' + katex.renderToString(addFracSpacing(math.trim()), { displayMode: true, throwOnError: false, output: 'html' }) + '</div>'; } catch(e) { return mathFallbackText(math); }
       });
       html = html.replace(/\$([^$\n]+)\$/g, function(_, math) {
         // Wrapped at 1.2em rather than sized via a competing CSS rule on .katex directly --
@@ -1233,7 +1242,7 @@
         // just tidy: without it, marked.parse (run on the line right after this) corrupts DOM
         // structure around any subscript/superscript whose raw TeX source has an odd underscore
         // count in it.
-        try { return '<span style="font-size:1.55em;">' + katex.renderToString(addFracSpacing(math.trim()), { displayMode: false, throwOnError: false, output: 'html' }) + '</span>'; } catch(e) { return _; }
+        try { return '<span style="font-size:1.55em;">' + katex.renderToString(addFracSpacing(math.trim()), { displayMode: false, throwOnError: false, output: 'html' }) + '</span>'; } catch(e) { return mathFallbackText(math); }
       });
       // breaks:true so a single newline in question/option text (e.g. one option per line)
       // renders as a real line break -- marked's default CommonMark behavior collapses a lone

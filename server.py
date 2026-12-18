@@ -28,6 +28,7 @@ import math
 import random
 import re
 import shutil
+from question_math_repair import repair_math_delimiters
 import subprocess
 import tempfile
 import threading
@@ -13087,6 +13088,13 @@ async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, source: str = 
         attr = "class_" if name == "class" else name
         if attr in sent:
             fields[name] = getattr(body, attr)
+    # A contractor's fix-and-resubmit is exactly where a scan-mangled $/$$ wrapper (a basicity-
+    # ordering \begin{array} wrapped line-by-line in mismatched single/double $) otherwise gets
+    # typed back in untouched -- repair it here so the row is stored clean, not just previewed
+    # clean (math-format.js's repairMathDelimiters has the identical rule, for the live preview).
+    for name in ("question", "option_a", "option_b", "option_c", "option_d"):
+        if name in fields and fields[name]:
+            fields[name] = repair_math_delimiters(fields[name])
     if "subject" in fields and fields["subject"] not in ("Biology", "Physics", "Chemistry"):
         return {"error": "Invalid subject"}
     if "question" in fields and not (fields["question"] or "").strip():
@@ -13187,6 +13195,10 @@ async def admin_mock_needs_fix_update(pyq_id: str, body: ContractorPyqFix, _: No
         attr = "class_" if name == "class" else name
         if attr in sent:
             fields[name] = getattr(body, attr)
+    # Same repair as /contractor/pyq-fix -- see its comment.
+    for name in ("question", "option_a", "option_b", "option_c", "option_d"):
+        if name in fields and fields[name]:
+            fields[name] = repair_math_delimiters(fields[name])
     if "subject" in fields and fields["subject"] not in ("Biology", "Physics", "Chemistry"):
         return {"error": "Invalid subject"}
     if "question" in fields and not (fields["question"] or "").strip():
@@ -13247,6 +13259,10 @@ async def admin_pyq_update(pyq_id: str, body: AdminPyqUpdate, _: None = Depends(
         update_fields["option_c"] = body.option_c
     if body.option_d is not None:
         update_fields["option_d"] = body.option_d
+    # Same repair as /contractor/pyq-fix -- see its comment.
+    for name in ("question", "option_a", "option_b", "option_c", "option_d"):
+        if update_fields.get(name):
+            update_fields[name] = repair_math_delimiters(update_fields[name])
     if body.year is not None:
         update_fields["year"] = body.year
     if body.source_tag is not None:

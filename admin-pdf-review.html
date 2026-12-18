@@ -3056,6 +3056,9 @@
   // renders the plain-text segments escaped (not through marked) -- this admin tool's fields
   // are raw question/option text, never markdown, so a lighter parse is enough here.
   function renderMathPreviewHtml(text) {
+    // Repairs a scan-mangled $/$$ wrapper (math-format.js) up front -- keeps this preview
+    // consistent with every other page's render pass, and with what Save now stores.
+    text = repairMathDelimiters(text);
     const parts = [];
     let lastIndex = 0;
     const re = /\$\$([^$]+)\$\$|\$([^$\n]+)\$/g;
