@@ -16,7 +16,7 @@
   // there's no build step here to inject it automatically. Falls back to no release tag rather
   // than a stale one if this ever drifts, which only affects how Sentry groups events by deploy,
   // nothing user-facing.
-  var RELEASE = "fd1ef7016745bfe3c0d955202d0b9b4c164bfbb5"; // pragma: allowlist secret -- a git commit sha, not a credential
+  var RELEASE = "a5ed3f10a797ed58fbc313cec993b50561f66242"; // pragma: allowlist secret -- a git commit sha, not a credential
 
   var DSN = "https://7092525c27d5abde0daaed70a71bc553@o4512124002762752.ingest.de.sentry.io/4512624702586960";
   var API_ORIGIN = "https://neet-ai-production.up.railway.app";
