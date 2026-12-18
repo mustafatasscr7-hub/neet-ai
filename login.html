@@ -58,14 +58,20 @@
     .title { font-size: 22px; font-weight: 700; color: #ffffff; text-align: center; }
     .subtitle { font-size: 14px; color: #555; text-align: center; line-height: 1.6; }
 
+    /* Google's official dark-theme button (the brand guidelines ship a light- and a dark-theme
+       variant; the old flat white button was the light one, which clashed sitting on this dark
+       page). Same padding/radius/font/width as .phone-btn on purpose -- the two sit right next
+       to each other and should read as a matched pair. The "G" mark itself (the <img> inside)
+       is never touched here: Google's guidelines require its standard multicolor logo be used
+       unrecolored on both button themes. */
     .google-btn {
       display: flex;
       align-items: center;
       justify-content: center;
       gap: 12px;
-      background: #ffffff;
-      color: #111;
-      border: none;
+      background: #131314;
+      color: #E3E3E3;
+      border: 1px solid #8E918F;
       padding: 13px 24px;
       border-radius: 10px;
       cursor: pointer;
@@ -76,7 +82,8 @@
       width: 100%;
     }
 
-    .google-btn:hover { background: #f0f0f0; }
+    .google-btn:hover { background: #1f1f20; }
+    .google-btn:focus-visible { outline: 2px solid #4f8ef7; outline-offset: 2px; }
     .google-btn img { width: 18px; height: 18px; }
 
     .divider {
