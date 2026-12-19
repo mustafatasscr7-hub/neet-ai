@@ -182,6 +182,10 @@ async def lifespan(app: FastAPI):
     geoip_task.cancel()
     keepalive_task.cancel()
     await async_client.aclose()
+    # AsyncOpenAI wraps its own httpx pool the same way async_client above does -- closing it
+    # too means a SIGTERM leaves nothing open, not just the Supabase pool.
+    await openai_async_client.close()
+    await qwen_async_client.close()
 
 # /docs, /redoc and /openapi.json were public in production, handing anyone a full map of every
 # endpoint and request schema. Off by default; set ENABLE_DOCS=1 locally to get them back.
@@ -8918,8 +8922,33 @@ async def send_otp(req: PhoneOtpRequest, request: Request, _: None = Depends(_ra
 
     return {"success": True}
 
+# chat.html's one automatic retry (a dropped connection before any response headers arrived, or
+# a 502/503/504 from a deploy switching instances mid-request) resends the exact same X-Request-Id
+# header it sent on the first attempt. That is what lets _is_duplicate_chat_request recognize the
+# resend and skip paying for/running the doubt a second time, instead of treating it as a brand-
+# new one. In-memory, so it only catches a resend landing back on this same process -- with more
+# than one replica (not true today, see railway.json's numReplicas) a resend routed to a different
+# instance would not be recognized and would run again; same single-instance caveat as
+# _rate_buckets above.
+_CHAT_REQUEST_ID_TTL_SECONDS = 60
+_chat_request_ids = {}  # request_id -> expiry (time.monotonic())
+
+def _is_duplicate_chat_request(request_id: str) -> bool:
+    if not request_id:
+        return False
+    now = time.monotonic()
+    expired = [rid for rid, exp in _chat_request_ids.items() if exp <= now]
+    for rid in expired:
+        del _chat_request_ids[rid]
+    if request_id in _chat_request_ids:
+        return True
+    _chat_request_ids[request_id] = now + _CHAT_REQUEST_ID_TTL_SECONDS
+    return False
+
 @app.post("/chat")
 async def chat(message: Message, request: Request, _: None = Depends(rate_limit(15, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
+    if _is_duplicate_chat_request(request.headers.get("X-Request-Id", "")):
+        raise HTTPException(status_code=409, detail="duplicate_request")
     ip = _client_ip(request)
     _guest_device.set(_device_id(request))
     # Same reasoning as /solve: overwritten in place so every downstream use (budget check, PDF
@@ -11058,6 +11087,36 @@ async def mock_test_submit(attempt_id: str, req: MockTestSubmitRequest, _: None 
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+# Railway's own healthcheck target (see railway.json) -- unlike plain /health above (kept as a
+# static ok, since Sentry's uptime monitor and anything else just checking "the process is up"
+# has no reason to also load Supabase), this actually pings the database so a deploy never goes
+# live behind a broken DB connection. Cached for _HEALTH_READY_TTL_SECONDS so Railway's own
+# repeated polling, plus the keep-overlap window during a deploy, never adds real load. No
+# Depends() here on purpose -- Railway's healthcheck and any uptime monitor need to reach this
+# unauthenticated and without being throttled by the account/IP rate limiter.
+_HEALTH_READY_TTL_SECONDS = 5
+_HEALTH_READY_TIMEOUT_SECONDS = 2.0
+_health_ready_cache = {"ok": None, "checked_at": 0.0}
+
+@app.get("/health/ready")
+async def health_ready():
+    now = time.monotonic()
+    if _health_ready_cache["ok"] is None or now - _health_ready_cache["checked_at"] >= _HEALTH_READY_TTL_SECONDS:
+        try:
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/pyq?select=id&limit=1",
+                headers=ADMIN_HEADERS,
+                timeout=_HEALTH_READY_TIMEOUT_SECONDS,
+            )
+            ok = resp.status_code < 500
+        except Exception:
+            ok = False
+        _health_ready_cache["ok"] = ok
+        _health_ready_cache["checked_at"] = now
+    if _health_ready_cache["ok"]:
+        return {"status": "ok"}
+    return Response(status_code=503, content='{"status": "unavailable"}', media_type="application/json")
 
 # ---------- Admin: PYQ data management (admin-dashboard.html only, not linked from any student page) ----------
 
@@ -19923,4 +19982,7 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
     # proxy_headers=False: request.client stays the real socket peer, so _client_ip()'s fallback
     # can't be rewritten from X-Forwarded-For by uvicorn (e.g. if FORWARDED_ALLOW_IPS="*" were set).
-    uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False)
+    # timeout_graceful_shutdown: on SIGTERM (a Railway deploy replacing this instance), uvicorn
+    # stops accepting new connections but gives in-flight requests -- including a long-running
+    # streaming /chat answer -- up to this many seconds to finish before it force-closes them.
+    uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False, timeout_graceful_shutdown=25)

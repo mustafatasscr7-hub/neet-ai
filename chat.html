@@ -1547,6 +1547,7 @@
     .thinking-text { font-size: var(--chat-font-size, 14px); color: #888; animation: thinkingFade 2.2s ease-in-out infinite; }
     @keyframes thinkingFade { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
     body.light-mode .thinking-text { color: #7a7a85 !important; }
+    .thinking-text.reconnecting, body.light-mode .thinking-text.reconnecting { color: #4f8ef7 !important; }
 
     /* Diagram image loading skeleton (inline auto-embed + click-triggered modal, see
        buildDiagramImage in JS). aspect-ratio (not a fixed height) so the reserved space scales
@@ -9574,6 +9575,61 @@ function plainTextFromMarkdown(text) {
       return CASUAL_PATTERNS.some(re => re.test(normalized));
     }
 
+    // Resolves after ms, or rejects with an AbortError the moment signal aborts -- so a pending
+    // reconnect wait (fetchWithSingleRetry below) stops instantly if the student hits Stop while
+    // "Reconnecting..." is showing, instead of still firing the retry 1.5s later regardless.
+    function _delay(ms, signal) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, ms);
+        if (!signal) return;
+        if (signal.aborted) { clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')); return; }
+        signal.addEventListener('abort', () => { clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
+      });
+    }
+
+    // One automatic retry for a transient blip: a connection dropped before any response headers
+    // arrived (network TypeError) or the edge/app handing back 502/503/504 while a deploy swaps
+    // instances. Never retries anything else -- a real response (any other status, including a
+    // 4xx/429/500 the app itself produced) or a second failure is returned/rethrown as-is, and
+    // once attempt 0's fetch has resolved with ok:true the caller is reading its body, which this
+    // never touches, so a drop mid-stream is never retried either. onRetrying (optional) fires
+    // once, right before the 1.5s wait, so a caller can show its own "reconnecting" state.
+    async function fetchWithSingleRetry(url, options, onRetrying) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const res = await fetch(url, options);
+          if (attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) {
+            if (onRetrying) onRetrying();
+            await _delay(1500, options && options.signal);
+            continue;
+          }
+          return res;
+        } catch (err) {
+          if (attempt === 0 && err instanceof TypeError) {
+            if (onRetrying) onRetrying();
+            await _delay(1500, options && options.signal);
+            continue;
+          }
+          throw err;
+        }
+      }
+    }
+
+    // Same single-retry rule as fetchWithSingleRetry above, adapted to supabase-js: a query
+    // method (not a raw fetch, so there is no response/status to read) rejects with a plain
+    // TypeError for a genuine network failure and otherwise always resolves, even for a server-
+    // side error -- that resolved case already carries a real response from Supabase, same as a
+    // non-5xx status above, so it is returned as-is and never retried.
+    async function withSingleRetryOnNetworkError(queryFn) {
+      try {
+        return await queryFn();
+      } catch (err) {
+        if (!(err instanceof TypeError)) throw err;
+        await _delay(1500);
+        return queryFn();
+      }
+    }
+
     // Shared by sendMessage / retryMessage / editMessage: calls /chat for questionText
     // (assumed to already be the last entry in currentConversation), streams the
     // response into a new AI bubble, and persists the updated conversation.
@@ -9657,6 +9713,10 @@ function plainTextFromMarkdown(text) {
 
       try {
         streamController = new AbortController();
+        // Sent on every attempt of THIS logical request, including fetchWithSingleRetry's resend
+        // -- server.py's _is_duplicate_chat_request reads it to recognize that resend and skip
+        // running the doubt a second time if the first attempt actually reached it.
+        const chatRequestId = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
         const { data: { session } } = await client.auth.getSession();
         // Running-summary layer: the client is the only thing holding the FULL conversation (the
         // server only ever sees the trimmed last-2-exchange `history` below), so it's the client
@@ -9716,11 +9776,23 @@ function plainTextFromMarkdown(text) {
           requestBody.pdf = options.pdf;
         }
 
-        const response = await fetch(`${API_BASE}/chat`, {
+        const response = await fetchWithSingleRetry(`${API_BASE}/chat`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...(session?.access_token ? { 'Authorization': `Bearer ${session.access_token}` } : {}) },
+          headers: { 'Content-Type': 'application/json', 'X-Request-Id': chatRequestId, ...(session?.access_token ? { 'Authorization': `Bearer ${session.access_token}` } : {}) },
           body: JSON.stringify(requestBody),
           signal: streamController.signal
+        }, () => {
+          // Reuses the same row/spinner the normal "Thinking..." cycle already shows -- just
+          // swaps its text and pauses the cycle, so retrying never looks like a second, separate
+          // loading state stacked on top of the first.
+          if (typingRow) {
+            clearInterval(typingRow._thinkingInterval);
+            const thinkingTextEl = typingRow.querySelector('.thinking-text');
+            if (thinkingTextEl) {
+              thinkingTextEl.textContent = t('chat', 'reconnecting');
+              thinkingTextEl.classList.add('reconnecting');
+            }
+          }
         });
 
         if (!response.ok) {
@@ -10728,7 +10800,7 @@ function plainTextFromMarkdown(text) {
         const qs = currentId ? ('?chat_id=' + encodeURIComponent(currentId)) : '';
         const headers = { 'Authorization': `Bearer ${session.access_token}` };
         if (chatSyncEtag) headers['If-None-Match'] = chatSyncEtag;
-        const res = await fetch(`${API_BASE}/chats/sync${qs}`, { headers });
+        const res = await fetchWithSingleRetry(`${API_BASE}/chats/sync${qs}`, { headers });
         if (res.status === 304) {
           chatSyncBackoffMs = 0;
         } else if (res.ok) {
@@ -13655,7 +13727,7 @@ function plainTextFromMarkdown(text) {
         // Same sidebar a normal login shows (their own chats) -- just without this mode's own
         // chat ever being clicked into it, so nothing here is ever marked .active.
         try {
-          const { data: chats } = await client.from('chats').select('*').eq('user_id', user.id).order('sort_order', { ascending: true });
+          const { data: chats } = await withSingleRetryOnNetworkError(() => client.from('chats').select('*').eq('user_id', user.id).order('sort_order', { ascending: true }));
           (chats || []).forEach(chat => {
             const item = createHistoryItem(chat.id, chat.title, () => loadConversationFromSupabase(chat), chat.is_pinned);
             document.getElementById(chat.is_pinned ? 'pinnedList' : 'historyList').appendChild(item);
@@ -13753,7 +13825,7 @@ function plainTextFromMarkdown(text) {
         document.getElementById('guestAvatarBtn').style.display = 'none';
         document.getElementById('profileSection').style.display = 'flex';
 
-        const { data: chats } = await client.from('chats').select('*').eq('user_id', user.id).order('sort_order', { ascending: true });
+        const { data: chats } = await withSingleRetryOnNetworkError(() => client.from('chats').select('*').eq('user_id', user.id).order('sort_order', { ascending: true }));
         if (chats && chats.length > 0) {
           chats.forEach(chat => {
             const item = createHistoryItem(chat.id, chat.title, () => loadConversationFromSupabase(chat), chat.is_pinned);
@@ -14360,7 +14432,7 @@ function openSettings() {
     async function syncSettingsFromServer(session) {
       if (!session) return;
       try {
-        const res = await fetch(`${API_BASE}/me/settings`, {
+        const res = await fetchWithSingleRetry(`${API_BASE}/me/settings`, {
           headers: { 'Authorization': `Bearer ${session.access_token}` }
         });
         if (!res.ok) return;
