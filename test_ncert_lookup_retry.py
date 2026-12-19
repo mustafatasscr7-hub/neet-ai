@@ -11,11 +11,9 @@ embedding are fakes.
 4. search_pyq (its own inline fan-out): same rule; after two failures only the chapter lookup runs.
 """
 import asyncio
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -171,6 +169,7 @@ def test_search_pyq_failed_lookup():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_failed_lookup_retries_once()
     test_genuine_empty_still_fans_out()
     test_search_ncert_hindi_500()

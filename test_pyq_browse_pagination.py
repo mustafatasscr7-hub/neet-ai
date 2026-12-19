@@ -11,11 +11,9 @@ Covers:
   * limit/offset: pages are gapless and duplicate-free across the whole chapter, in a stable order,
     and total_count/has_more are correct for the whole chapter and narrowed by year.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import pytest
@@ -186,4 +184,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

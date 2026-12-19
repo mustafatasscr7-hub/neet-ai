@@ -5,10 +5,8 @@ Fully offline, synthetic text only - no PDFs, no network, no model calls.
 Run with: python test_ncert_ingest.py
 Plain pass/fail harness like test_ncert_relevance.py.
 """
-import io
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 import ncert_ingest as ing
 
 _passed = []
@@ -198,6 +196,7 @@ def test_resolve_class_subject():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_garbled_font_check()
     test_validate_chapter_gates()
     test_skip_logic()

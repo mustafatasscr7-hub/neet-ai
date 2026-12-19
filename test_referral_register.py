@@ -4,12 +4,10 @@ Run with: python test_referral_register.py
 Plain pass/fail harness like test_client_ip.py. Fully offline: Supabase is an httpx.MockTransport
 holding user_referral_codes and a referrals table with referred_id UNIQUE (409 on a second row).
 """
-import io
 import json
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import pytest
@@ -102,6 +100,7 @@ def test_register(client, fake):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     fake = FakeSupabase()
     server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
     tc = TestClient(server.app)  # no `with`: skips startup hooks, nothing here needs them

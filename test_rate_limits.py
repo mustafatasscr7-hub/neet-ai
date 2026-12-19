@@ -8,14 +8,12 @@ Plain pass/fail harness like test_client_ip.py. Fully offline: Supabase (auth + 
 httpx.MockTransport, the OTP send is stubbed, and the clock is a fake so windows can be crossed.
 """
 import asyncio
-import io
 import json
 import os
 import sys
 import time as real_time
 import uuid
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import pytest
@@ -634,6 +632,7 @@ def test_cors(client):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     fake = FakeSupabase()
     server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
     tc = TestClient(server.app)  # no `with`: skips startup hooks, nothing here needs them

@@ -28,12 +28,10 @@ Covers:
 Deliberately NOT covered here (frontend-only, checked instead via Playwright against the real
 page): the per-row muted cost line's exact wording and the popup's filtered-list cost summary.
 """
-import io
 import os
 import sys
 import time
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fitz
 import pytest
@@ -296,4 +294,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

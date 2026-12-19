@@ -9,13 +9,11 @@ Needs the real SUPABASE_URL/SUPABASE_SERVICE_KEY in the environment (.env) -- pr
 exits 0 if they're not set. Makes no model call, logs no question text or secrets.
 """
 import asyncio
-import io
 import os
 import sys
 
 import httpx
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 _passed = []
@@ -188,5 +186,6 @@ async def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     ok = asyncio.run(main())
     sys.exit(0 if ok else 1)

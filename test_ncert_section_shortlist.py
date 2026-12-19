@@ -18,11 +18,9 @@ no network, no DB.
    but a genuinely better lexical match elsewhere can still outrank the hint (boost, not filter).
 7. _ncert_sections_cache_for_ids builds a correctly-restricted {"by_id", "index_lines"} subset.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -181,6 +179,7 @@ def test_cache_for_ids_subset():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_ranking_prefers_heading_and_keyword_matches()
     test_heading_and_keywords_weighted_above_chapter()
     test_threshold_behavior()

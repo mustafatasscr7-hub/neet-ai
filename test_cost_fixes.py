@@ -16,13 +16,11 @@ every model call is a fake, and the peak-hour clock is patched.
 8. (batch 2) End-of-chapter exercise lists are kept out of NCERT context.
 """
 import asyncio
-import io
 import os
 import sys
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 from starlette.requests import Request
@@ -784,6 +782,7 @@ def test_exercise_filter():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_cache_key_and_eligibility()
     test_cache_store_rules()
     test_cache_flow()

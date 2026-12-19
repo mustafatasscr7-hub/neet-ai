@@ -8,7 +8,6 @@ storage object deletion, and the processed_pdfs/mock_delete_log tables this feat
 Run with: python test_mock_delete.py
 """
 import copy
-import io
 import json
 import os
 import re
@@ -16,7 +15,6 @@ import sys
 import uuid
 from datetime import datetime, timezone
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import server
@@ -348,4 +346,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

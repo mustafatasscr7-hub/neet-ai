@@ -25,13 +25,11 @@ own module docstring for why that call was replaced):
 
 Every fixture here is hand-built synthetic text via PyMuPDF, never real exam content.
 """
-import io
 import os
 import sys
 import uuid
 from unittest.mock import patch
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fitz
 import httpx
@@ -607,4 +605,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

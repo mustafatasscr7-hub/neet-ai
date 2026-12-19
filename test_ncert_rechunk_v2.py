@@ -13,11 +13,9 @@ the chunker (no PDF parsing), mocked RPC responses for the parity check (no netw
 4. search_ncert_v2 (server.py): same return shape as search_ncert for a mocked hybrid-RPC
    response, and respects NCERT_V2_ENABLED.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ncert_rechunk_v2 as rechunk
@@ -310,6 +308,7 @@ def test_search_ncert_v2_falls_back_when_v2_has_no_rows():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_sentence_boundaries_respected()
     test_chunk_size_range()
     test_no_empty_chunks()

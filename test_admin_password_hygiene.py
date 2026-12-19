@@ -5,13 +5,11 @@ exception text, and no PDF the site itself serves got swept into .gitignore's bl
 Run with: python test_admin_password_hygiene.py
 Plain pass/fail harness, same shape as test_security_hardening.py. Fully offline.
 """
-import io
 import os
 import re
 import subprocess
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 from fastapi.testclient import TestClient
@@ -127,6 +125,7 @@ def test_site_served_pdfs_still_tracked():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_admin_refuses_all_logins_when_unset()
     test_admin_works_when_set()
     test_forced_exception_returns_generic_message()

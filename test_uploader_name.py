@@ -17,11 +17,9 @@ Covers:
     including the "__earlier__" (no name) sentinel;
   * /contractor-pdf-review/verify returns the allowed-names list.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import server
@@ -146,4 +144,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

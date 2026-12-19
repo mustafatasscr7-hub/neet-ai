@@ -10,11 +10,9 @@ fallback chat.html/chatStore.tsx use when no real display name is set) -- that's
 shaped mistake, not a personalization touch, so the server must refuse to use it regardless of
 what any given caller sends.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -52,6 +50,7 @@ def test_usable_student_name():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_usable_student_name()
 
     print(f"\nTOTAL: {len(_passed)} passed, {len(_failed)} failed")

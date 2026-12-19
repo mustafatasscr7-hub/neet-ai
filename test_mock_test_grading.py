@@ -17,7 +17,6 @@ import uuid
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import pytest
@@ -451,6 +450,7 @@ def test_legacy_endpoints(client, fake):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     fake = FakeSupabase()
     seed(fake)
     server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))

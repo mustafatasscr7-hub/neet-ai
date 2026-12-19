@@ -11104,8 +11104,12 @@ async def health_ready():
     now = time.monotonic()
     if _health_ready_cache["ok"] is None or now - _health_ready_cache["checked_at"] >= _HEALTH_READY_TTL_SECONDS:
         try:
+            # neet_exam_dates (not pyq): a tiny public catalog table (year, exam_date), never
+            # anything question/answer-shaped -- this only needs to prove the DB connection
+            # works, never student data, and the pyq static guard below exists for exactly this
+            # reason: no student-facing code path should read pyq without going through it.
             resp = await async_client.get(
-                f"{SUPABASE_URL}/rest/v1/pyq?select=id&limit=1",
+                f"{SUPABASE_URL}/rest/v1/neet_exam_dates?select=year&limit=1",
                 headers=ADMIN_HEADERS,
                 timeout=_HEALTH_READY_TIMEOUT_SECONDS,
             )

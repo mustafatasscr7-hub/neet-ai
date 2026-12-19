@@ -8,14 +8,12 @@ continuation joining, numbering gaps, answer-key matching, caching, the page cap
 tested with synthetic items and a fake extract function. The DISHA end-to-end check replays the
 REAL per-page Gemini responses captured in test-fixtures/scanned/disha-scanned-pages-real.json.
 """
-import io
 import json
 import os
 import re
 import sys
 import tempfile
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fitz
@@ -353,6 +351,7 @@ def test_disha_replay():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_two_column_reading_order()
     test_full_width_block_splits_page_into_bands()
     test_continuation_sorts_first_in_its_column_despite_bad_y()

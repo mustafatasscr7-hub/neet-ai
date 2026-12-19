@@ -5,13 +5,11 @@ No pytest dependency, and no OCR engine needed: the layout rules are tested with
 lines, and the DISHA end-to-end check replays REAL RapidOCR output captured in
 test-fixtures/scanned/disha-ocr-lines-real.json.
 """
-import io
 import json
 import os
 import re
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fitz
@@ -682,6 +680,7 @@ def _wait_for(cond, timeout=5):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_parallel_pages_keep_page_order()
     test_ocr_cache_hit_miss_invalidation()
     test_cached_rerun_skips_pool_and_pool_is_reused()

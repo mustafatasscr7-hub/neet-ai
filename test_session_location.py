@@ -14,7 +14,6 @@ import tempfile
 from contextlib import redirect_stdout
 from datetime import date
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import maxminddb
@@ -170,6 +169,7 @@ def test_real_database():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_months()
     test_lookup()
     test_download_and_refresh()

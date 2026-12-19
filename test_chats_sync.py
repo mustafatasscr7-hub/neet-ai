@@ -13,11 +13,9 @@ Checks:
 
 Run with: python test_chats_sync.py
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import pytest
@@ -208,6 +206,7 @@ def test_generous_rate_limit_not_shared_with_chat(client):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     fake = FakeSupabase()
     server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
     tc = TestClient(server.app)

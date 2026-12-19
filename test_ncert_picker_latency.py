@@ -18,12 +18,10 @@ is a fake, no network, no DB.
    misses even for the same question text; the FIFO cap evicts the oldest entry once full.
 """
 import asyncio
-import io
 import os
 import sys
 from types import SimpleNamespace
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -229,6 +227,7 @@ def test_cache_get_set_never_raise_on_bad_input():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_fail_open_on_timeout()
     test_fail_open_on_generic_exception()
     test_still_picks_normally_when_the_call_succeeds()

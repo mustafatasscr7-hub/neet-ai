@@ -5,11 +5,9 @@ DeepSeek client touched -- the endpoint itself does no I/O at all.
 Run with: python test_ncert_v2_tolerant_flag_and_status.py
 Plain pass/fail harness like test_admin_ncert_content.py.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import server
@@ -135,6 +133,7 @@ def test_retrieval_status_shape():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_parse_bool_env_table()
     test_retrieval_status_auth()
     test_retrieval_status_shape()

@@ -17,11 +17,9 @@ related ways on PDFs that number options "1." "2." "3." "4." instead of "A." "B.
 These fixtures use pyq-pdfs/Chapter_6_EMI.pdf (copied into the repo from the user's source file,
 per their explicit instruction) since it's what exposed both bugs for real.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import process_pyq_vision as ppv
 
@@ -190,6 +188,7 @@ def test_math_only_options_reconstructed_in_order():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     if not os.path.exists(EMI_PDF_PATH):
         print(f"SKIPPED: {EMI_PDF_PATH} not found -- these tests need the real PDF fixture.")
         sys.exit(0)

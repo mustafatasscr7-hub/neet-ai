@@ -16,11 +16,9 @@ search_ncert directly:
    existing log row written before this change round-trips through the same assertions unchanged.
 """
 import asyncio
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -248,6 +246,7 @@ def test_end_to_end_log_carries_version():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_flag_on_english_routes_to_v2()
     test_v2_empty_or_erroring_falls_back_to_v1()
     test_flag_off_never_touches_v2()

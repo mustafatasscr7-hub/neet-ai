@@ -8,11 +8,9 @@ provider credentials in the environment (or a local .env) for the live-model sec
 bottom -- everything else is fully offline (TestClient + fakes).
 """
 import asyncio
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 from fastapi.testclient import TestClient
@@ -449,6 +447,7 @@ def test_real_model_resists_injection():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_key_matches()
     test_verify_admin_ordering_and_lockout()
     test_contractor_and_admin_or_contractor()

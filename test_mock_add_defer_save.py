@@ -29,13 +29,11 @@ browser installed -- prints SKIPPED and exits 0 if either is missing. Makes no m
 no question text or secrets.
 """
 import asyncio
-import io
 import os
 import sys
 import threading
 import time
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
@@ -459,5 +457,6 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     ok = main()
     sys.exit(0 if ok else 1)

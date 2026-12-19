@@ -10,11 +10,9 @@ never real NCERT chapter text.
 Run with: python test_ncert_formula_preservation.py
 Plain pass/fail harness, same style as test_ncert_verify.py.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fitz
@@ -445,6 +443,7 @@ def test_same_size_digit_span_with_no_offset_untouched():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_subscript_superscript_convert()
     test_ordinary_numbers_and_headers_untouched()
     test_ascii_whitelist_on_flattened_text()

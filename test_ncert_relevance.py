@@ -13,11 +13,9 @@ and HTTP client are fakes.
    longer ones, and short ones that already match, are unchanged; small talk still never retries.
 """
 import asyncio
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -261,6 +259,7 @@ def test_short_query_threshold():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_question_subject()
     test_wrong_subject_no_citation()
     test_normal_case_unchanged()

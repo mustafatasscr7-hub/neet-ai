@@ -16,11 +16,9 @@ test_student_name_sanitization.py. Fully offline: every network/model call is mo
    /solve), replaced by a spaced hyphen.
 """
 import asyncio
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -382,6 +380,7 @@ def test_force_citation_chapter_omitted_without_answer_marker():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_detector()
     test_solve_cache_gating()
     test_chat_cache_gating()

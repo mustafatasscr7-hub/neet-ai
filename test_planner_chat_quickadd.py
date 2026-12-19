@@ -7,12 +7,10 @@ Qwen-Flash call, not the regex -- see its own docstring -- so that's out of scop
 Run with: python test_planner_chat_quickadd.py
 """
 import asyncio
-import io
 import os
 import sys
 from datetime import datetime, timedelta
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -159,6 +157,7 @@ async def test_stream_response_planner_branch():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_trigger_regex()
     test_date_resolution()
     asyncio.run(test_stream_response_planner_branch())

@@ -27,11 +27,9 @@ whichever section a quote matched, ignoring whatever the model wrote for a citat
     and the student-visible chunks never contain the marker tokens for a real one either.
 """
 import asyncio
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -668,6 +666,7 @@ def test_strip_ncert_block_empty_block_no_lines():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_real_verbatim_quote_passes()
     test_curly_quotes_accepted()
     test_extra_whitespace_matches()

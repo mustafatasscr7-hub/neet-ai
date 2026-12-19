@@ -12,7 +12,6 @@ import re
 import sys
 import unicodedata
 
-sys.stdout = __import__("io").TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 ROOT = os.path.dirname(os.path.abspath(__file__))
 EXTS = (".html", ".js")
 EXCLUDE_DIRS = {"node_modules", ".git", "test-fixtures"}
@@ -77,4 +76,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

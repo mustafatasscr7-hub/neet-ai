@@ -8,12 +8,10 @@ Gemini: scan_scanned_pdf_bytes's existing extract_fn test seam is reused to inje
 (items, usage, disagreements, pass_failed) 4-tuple result per page, the same shape extract_page_
 items_two_pass produces for real.
 """
-import io
 import os
 import sys
 import tempfile
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fitz
@@ -193,6 +191,7 @@ def test_hindi_scan_pass_failed_is_flagged_and_not_cached():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_clean_question_has_no_flags()
     test_flags_non_devanagari_non_latin_chars()
     test_flags_missing_year()

@@ -11,11 +11,9 @@ are fakes.
 4. scan_ncert_flip_pairs: whole-word matching, both-sides sentences, ranking, errata chunks skipped.
 """
 import asyncio
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 import scan_ncert_flip_pairs as scan
@@ -128,6 +126,7 @@ def test_flip_scan():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_errata()
     test_search_ncert_applies_errata()
     test_hindi_numerical_labels()

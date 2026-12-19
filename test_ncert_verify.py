@@ -6,10 +6,7 @@ test_admin_ncert_content.py's make_chapter_pdf. No network, no model calls.
 Run with: python test_ncert_verify.py
 Plain pass/fail harness like test_ncert_ingest.py.
 """
-import io
 import sys
-
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 
 import fitz
 
@@ -364,4 +361,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

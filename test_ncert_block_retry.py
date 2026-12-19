@@ -18,12 +18,10 @@ model clients are fakes, no network.
 8. _log_ncert_sections_event includes retried/retry_latency_ms in the logged chunk.
 """
 import asyncio
-import io
 import os
 import sys
 from types import SimpleNamespace
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -257,6 +255,7 @@ def test_log_event_includes_retry_fields():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_trigger_missing_block()
     test_trigger_empty_block()
     test_trigger_all_quotes_rejected()

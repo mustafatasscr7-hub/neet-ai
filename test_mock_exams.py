@@ -10,7 +10,6 @@ for Supabase (auth + the PostgREST filters these endpoints use), so the real end
 without touching any database.
 """
 import copy
-import io
 import json
 import os
 import sys
@@ -18,7 +17,6 @@ import uuid
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import pytest
@@ -379,6 +377,7 @@ def test_isolation_from_pyq_bank(fake):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     fake = FakeSupabase()
     server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
     tc = TestClient(server.app)  # no `with`: skips startup hooks, nothing here needs them

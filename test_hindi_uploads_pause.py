@@ -16,11 +16,9 @@ Covers:
     allows a Hindi row RESTORE (id set -- undo-delete, no new cost) and any English row;
   * GET /admin/pdf-review-config reports the live value of the switch to both keys.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import base64
 
@@ -156,4 +154,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

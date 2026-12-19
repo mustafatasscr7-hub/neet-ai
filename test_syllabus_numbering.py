@@ -6,11 +6,9 @@ Same small pass/fail harness as test_answer_quality.py. Fully offline.
 The pre-2023 chapter order used to live here, so citations showed old numbers -- e.g.
 "Excretory Products and their Elimination" cited as Chapter 19 instead of 16.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
@@ -69,6 +67,7 @@ def test_chapter_counts():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_known_chapters()
     test_hindi_row_uses_english_lookup()
     test_dropped_chapter_gets_no_number()

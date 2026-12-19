@@ -11,11 +11,9 @@ a 500, admin auth refuses requests without the key, the phone the harness hands 
 end to end, and no response contains an email or a name field anywhere.
 """
 import asyncio
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 from fastapi.testclient import TestClient
@@ -242,4 +240,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

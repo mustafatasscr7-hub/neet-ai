@@ -23,7 +23,6 @@ Covers:
 import ast
 import asyncio
 import copy
-import io
 import json
 import os
 import re
@@ -31,7 +30,6 @@ import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import pytest
@@ -599,4 +597,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

@@ -16,12 +16,10 @@ Covers:
 5. Missing Telegram env vars: the insert still happens, no Telegram call is attempted.
 """
 import asyncio
-import io
 import os
 import sys
 from types import SimpleNamespace
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 from starlette.requests import Request
@@ -163,6 +161,7 @@ def test_no_telegram_creds_is_a_silent_noop():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_full_payload_inserts_and_alerts()
     test_dedup_within_window()
     test_different_signature_alerts_again()

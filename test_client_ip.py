@@ -13,11 +13,9 @@ which the old "leftmost entry" rule would have trusted. These tests feed spoofed
 shapes and check that the admin lockout, the per-IP rate limits and the guest budget key all stay
 on the real client.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pytest
 import server
@@ -196,6 +194,7 @@ def test_guest_budget_key(client):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_helper_positions()
     tc = TestClient(server.app)  # no `with`: skips startup hooks, nothing here needs them
     test_admin_lockout(tc)

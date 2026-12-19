@@ -8,11 +8,9 @@ Fully offline, synthetic text only -- no real NCERT text, no network, no model c
 Run with: python test_ncert_figure_caption_noise.py
 Plain pass/fail harness, same style as test_ncert_ingest.py.
 """
-import io
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ncert_ingest_core as core
@@ -194,6 +192,7 @@ def test_process_chapter_pdf_bytes_strips_wedged_caption_for_future_ingests():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     test_figure_prefix_with_two_panels_wedged_mid_sentence_is_dropped()
     test_stray_panel_markers_without_figure_prefix_are_dropped()
     test_lone_figure_reference_never_removed()

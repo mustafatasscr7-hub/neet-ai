@@ -27,12 +27,10 @@ Checks:
 
 Run with: python test_chat_shares.py
 """
-import io
 import json
 import os
 import sys
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
 import pytest
@@ -762,6 +760,7 @@ def test_share_mode_in_chat_html_static():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     fake = FakeSupabase()
     server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
     tc = TestClient(server.app)
