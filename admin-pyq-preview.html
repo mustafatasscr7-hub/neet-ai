@@ -487,7 +487,11 @@
     .mock-scope-header { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #ececec; font-weight: 600; flex-wrap: wrap; }
     .mock-scope-header button { background: none; border: none; color: #4f8ef7; font-size: 12px; cursor: pointer; padding: 0; font-family: 'Inter', sans-serif; }
     .mock-scope-header button:hover { text-decoration: underline; }
-    .mock-scope-gaps { font-size: 11px; color: #888; }
+    /* Missing positions panel: one line per section that applies (missing/misplaced/duplicates),
+       or a single muted "All positions OK" line when none do -- see renderMockScopeGaps. */
+    .mock-scope-gaps { font-size: 11px; color: #888; display: flex; flex-direction: column; gap: 4px; }
+    .mock-scope-gaps-ok { color: #666; }
+    .mock-scope-gaps-flag { color: #4f8ef7; }
 
     /* Subject tabs (All Questions / Physics / Chemistry / Biology) inside the mock scope bar --
        an underline-tab look, distinct from the status-pill row just below it since the two
@@ -498,6 +502,9 @@
     .mock-subject-tab.active { color: #4f8ef7; border-bottom-color: #4f8ef7; }
     .mock-subject-tab-approved { font-size: 10px; color: #666; font-weight: 500; }
     .mock-subject-tab.active .mock-subject-tab-approved { color: #4f8ef7a0; }
+    /* Small marker next to a subject's own tab when it has a misplaced row or a duplicate
+       position touching it (never for "missing" alone -- see hasPositionWarning). */
+    .mock-subject-tab-warn { color: #4f8ef7; font-weight: 700; font-size: 11px; }
   </style>
 </head>
 <body>
@@ -2543,18 +2550,20 @@
 
     function mockRowHtml(m) {
       const targets = m.subject_targets || {};
-      // Clears the status filter (shows every non-rejected row for that subject) -- "No answer"
-      // and "Not approved" below instead jump to the one status filter that's the closest match
-      // for what the number actually counts (missing_answer is approved-only in _mock_exam_stats;
-      // not_approved has no single matching status, pending is the largest/most actionable share).
-      const subjParts = Object.keys(targets).map(s => mockLinkHtml(m.mock_name, s, '', `${s.slice(0, 3)} ${(m.subjects && m.subjects[s]) || 0}/${targets[s]}`)).join(' · ');
+      // "added" (any review_status, not yet deleted) -- same count and the same word the subject
+      // tabs use above the review queue, not the already-approved subset (m.subjects): a subject
+      // whose rows are all saved at another subject's positions still has them all "added", so
+      // this must agree with that, not read 0/45 for a subject that in fact has every row.
+      const subjParts = Object.keys(targets).map(s => mockLinkHtml(m.mock_name, s, '', `${s.slice(0, 3)} ${(m.subject_totals && m.subject_totals[s]) || 0}/${targets[s]}`)).join(' · ');
+      const needsRepair = Object.keys(targets).some(s => MockSubjectTabs.hasPositionWarning(m, s));
+      const repairNote = needsRepair ? '<div class="mock-scope-gaps-flag" style="font-size:10px;margin-top:2px;">Positions need repair</div>' : '';
       const reasons = mockReasonsText(m);
       const noAnswerCell = m.missing_answer > 0 ? mockLinkHtml(m.mock_name, '', 'approved', String(m.missing_answer)) : m.missing_answer;
       const notApprovedCell = m.not_approved > 0 ? mockLinkHtml(m.mock_name, '', 'pending', String(m.not_approved)) : m.not_approved;
       return `<tr data-mock-name="${escapeHtml(m.mock_name)}">
         <td><input type="text" class="mock-title-input" value="${escapeHtml(m.title || m.mock_name)}"/>
           <div style="font-size:10px;color:#555;margin-top:2px;">${escapeHtml(m.mock_name)}</div></td>
-        <td>${subjParts}</td>
+        <td>${subjParts}${repairNote}</td>
         <td>${m.approved}</td>
         <td>${noAnswerCell}</td>
         <td>${notApprovedCell}</td>
@@ -2758,13 +2767,48 @@
       renderMockScopeBar();
     }
 
-    function mockScopeMissingPositions(mockName, subject) {
+    // Missing positions panel (mockScopeGapsNote): one line per section that applies for the
+    // active subject tab -- missing / misplaced / duplicate positions, each range-compacted --
+    // or "All positions OK" when none do. With no subject tab selected (All Questions), shows
+    // every subject's own lines, each labelled. Reads mock.rows (see _mock_exam_stats in
+    // server.py) through the shared MockSubjectTabs.classifySubjectPositions, same classification
+    // the subject tabs' own warning marker uses, so the two always agree.
+    function renderMockScopeGaps(mockName, subject) {
+      const el = document.getElementById('mockScopeGapsNote');
       const mock = mocksData.find(m => m.mock_name === mockName);
-      if (!mock || !mock.gaps || !mock.gaps.length) return [];
-      if (!subject) return mock.gaps;
-      const range = MOCK_POSITION_RANGES[subject];
-      if (!range) return [];
-      return mock.gaps.filter(p => p >= range[0] && p <= range[1]);
+      const subjects = subject ? [subject] : Object.keys(MOCK_POSITION_RANGES);
+      const lines = [];
+      for (const s of subjects) {
+        const c = MockSubjectTabs.classifySubjectPositions(mock, s);
+        if (!c) continue;
+        const prefix = subject ? '' : `${escapeHtml(s)}: `;
+        if (c.missing.length) {
+          lines.push(`Missing: ${prefix}${escapeHtml(c.missingText)}`);
+        }
+        if (c.misplacedCount) {
+          const rowWord = c.misplacedCount === 1 ? 'row' : 'rows';
+          lines.push(`Misplaced: ${prefix}${c.misplacedCount} ${rowWord} saved at position${c.misplacedCount === 1 ? '' : 's'} ${escapeHtml(c.misplacedRangesText)}, expected ${c.expectedRangeText} -- needs a position repair`);
+        }
+        if (c.duplicates.length) {
+          // Range-compacted position list first (so "every position in 1-45 has a duplicate" reads
+          // as one line, not 45), then ids for the first few positions only -- real mocks have shown
+          // 3-4x duplicates across an entire subject's range, and listing every id at every position
+          // would make this unreadable. Ids shortened to their first 8 characters (pyq.id is a uuid),
+          // enough to find the row in the review queue without a wall of full uuids.
+          const DETAIL_CAP = 5;
+          const posText = MockSubjectTabs.compactRanges(c.duplicates.map(d => d.position));
+          const shown = c.duplicates.slice(0, DETAIL_CAP)
+            .map(d => `${d.position} (${d.ids.map(id => String(id).slice(0, 8)).join(', ')})`).join('; ');
+          const more = c.duplicates.length > DETAIL_CAP ? `, +${c.duplicates.length - DETAIL_CAP} more position${c.duplicates.length - DETAIL_CAP === 1 ? '' : 's'}` : '';
+          lines.push(`Duplicate position${c.duplicates.length === 1 ? '' : 's'}: ${prefix}${escapeHtml(posText)} -- ${escapeHtml(shown)}${more}`);
+        }
+        if (c.extra > 0) {
+          lines.push(`${prefix}Extra rows: ${c.extra}`);
+        }
+      }
+      el.innerHTML = lines.length
+        ? lines.map(l => `<div class="mock-scope-gaps-flag">${l}</div>`).join('')
+        : `<div class="mock-scope-gaps-ok">All positions OK</div>`;
     }
 
     // Subject tabs (All Questions / Physics / Chemistry / Biology) above the status-pill row --
@@ -2819,8 +2863,7 @@
           + pill('resubmitted', 'Resubmitted', c.resubmitted || 0);
       }
 
-      const gaps = mockScopeMissingPositions(mockName, subject);
-      document.getElementById('mockScopeGapsNote').textContent = gaps.length ? `Missing positions: ${gaps.join(', ')}` : '';
+      renderMockScopeGaps(mockName, subject);
     }
 
     async function publishMock(btn) {

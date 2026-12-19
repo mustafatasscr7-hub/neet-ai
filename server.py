@@ -15922,6 +15922,14 @@ def _mock_exam_stats(rows: list) -> dict:
         "subject_totals": {s: present_subject_counts.get(s, 0) for s in MOCK_EXAM_SUBJECT_TARGETS},
         "subject_targets": MOCK_EXAM_SUBJECT_TARGETS,
         "ready": ready,
+        # Row-level (id, subject, mock_position), any review_status, already in memory from the
+        # query above -- the admin-pyq-preview.html Missing positions panel needs this to tell a
+        # position with no row at all apart from one that has rows of the WRONG subject sitting on
+        # it (e.g. a subject's rows saved at another subject's range), which the gaps/duplicate_positions
+        # fields above can't distinguish since they're computed across every subject at once. Purely
+        # a read-only projection of rows already fetched; no new query, no write.
+        "rows": [{"id": r.get("id"), "subject": r.get("subject"), "position": r.get("mock_position")}
+                 for r in rows if r.get("mock_position") is not None],
     }
 
 async def _pyq_mock_rows(mock_name: str) -> list:

@@ -298,6 +298,106 @@
   // no rows saved at all, in which case every count renders as 0). `activeSubject` is '' for the
   // All Questions tab, else one of mock.subject_targets' keys. onSelect(subject) fires on a click,
   // '' for All Questions.
+  // Physics 1-45, Chemistry 46-90, Biology 91-180 -- the fixed layout mock exams use everywhere
+  // (_mock_subject_for_position in server.py, subjectForPosition above).
+  var POSITION_RANGES = { Physics: [1, 45], Chemistry: [46, 90], Biology: [91, 180] };
+
+  // Positions this mock has no approved question at, optionally narrowed to one subject's range.
+  // Pre-dates classifySubjectPositions below and is computed across every subject at once (from
+  // mock.gaps), so it can't tell a position with no row at all apart from one that has another
+  // subject's row sitting on it -- kept as-is since admin-pdf-review.html's own Missing positions
+  // note still calls it; classifySubjectPositions is the one the Missing positions panel below uses.
+  function missingPositions(mock, subject) {
+    if (!mock || !mock.gaps || !mock.gaps.length) return [];
+    if (!subject) return mock.gaps;
+    var range = POSITION_RANGES[subject];
+    if (!range) return [];
+    return mock.gaps.filter(function (p) { return p >= range[0] && p <= range[1]; });
+  }
+
+  // Range-compacts a sorted list of integers into "91-180" / "5, 91-95" style text -- everywhere
+  // the Missing positions panel would otherwise have to print up to 90 separate numbers.
+  function compactRanges(nums) {
+    if (!nums.length) return '';
+    var parts = [];
+    var start = nums[0], prev = nums[0];
+    for (var i = 1; i <= nums.length; i++) {
+      var n = nums[i];
+      if (n === prev + 1) { prev = n; continue; }
+      parts.push(start === prev ? String(start) : start + '-' + prev);
+      start = prev = n;
+    }
+    return parts.join(', ');
+  }
+
+  // Per-subject classification for the Missing positions panel: tells a position with no row at
+  // all apart from one that has rows of the WRONG subject sitting on it (e.g. a subject's own
+  // rows saved at another subject's range), which mock.gaps/duplicate_positions can't do since
+  // those are computed across every subject at once. Needs mock.rows (id/subject/position for
+  // every row, any review_status -- see _mock_exam_stats in server.py); returns null if that
+  // isn't present (an older cached response, or a page that hasn't been updated to read it).
+  //
+  //   missing     -- positions in this subject's own range with no row of this subject there,
+  //                  shown ONLY when this subject's own row count is below its target (a subject
+  //                  that already has enough rows, just at the wrong positions, is "misplaced"
+  //                  below, not "missing" -- it has no content gap to fill).
+  //   misplaced   -- this subject's own rows sitting outside its range.
+  //   duplicates  -- positions (anywhere in the mock, any subject) used by more than one row,
+  //                  where at least one of those rows belongs to this subject.
+  //   extra       -- how many more rows this subject has than its target, if any.
+  function classifySubjectPositions(mock, subject) {
+    var range = POSITION_RANGES[subject];
+    if (!mock || !range || !mock.rows) return null;
+    var target = (mock.subject_targets || {})[subject] || 0;
+    var added = (mock.subject_totals || {})[subject] || 0;
+    var rows = mock.rows;
+
+    var subjectRows = rows.filter(function (r) { return r.subject === subject; });
+    var inRange = {};
+    subjectRows.forEach(function (r) {
+      if (r.position >= range[0] && r.position <= range[1]) inRange[r.position] = true;
+    });
+    var missing = [];
+    if (added < target) {
+      for (var p = range[0]; p <= range[1]; p++) if (!inRange[p]) missing.push(p);
+    }
+
+    var misplacedRows = subjectRows.filter(function (r) { return r.position < range[0] || r.position > range[1]; });
+    // Deduplicated before compacting into ranges -- two misplaced rows can share the same
+    // position (that's also a duplicate, reported separately below), and compactRanges assumes
+    // a strictly increasing sequence; without this, a repeated position produces a broken range
+    // like "69, 69-90" instead of just "69-90".
+    var misplacedPositionSet = {};
+    misplacedRows.forEach(function (r) { misplacedPositionSet[r.position] = true; });
+    var misplacedPositions = Object.keys(misplacedPositionSet).map(Number).sort(function (a, b) { return a - b; });
+
+    var byPosition = {};
+    rows.forEach(function (r) { (byPosition[r.position] = byPosition[r.position] || []).push(r); });
+    var duplicates = Object.keys(byPosition).map(Number).filter(function (p) {
+      var here = byPosition[p];
+      return here.length > 1 && here.some(function (r) { return r.subject === subject; });
+    }).sort(function (a, b) { return a - b; }).map(function (p) {
+      return { position: p, ids: byPosition[p].map(function (r) { return r.id; }) };
+    });
+
+    return {
+      missing: missing, missingText: compactRanges(missing),
+      misplacedCount: misplacedRows.length, misplacedRangesText: compactRanges(misplacedPositions),
+      expectedRangeText: range[0] + '-' + range[1],
+      duplicates: duplicates,
+      extra: added > target ? added - target : 0,
+      ok: missing.length === 0 && misplacedRows.length === 0 && duplicates.length === 0 && added <= target
+    };
+  }
+
+  // A subject with a misplaced row or a duplicate position touching it -- the small warning
+  // marker on its tab header. Never fires for "missing" alone: a subject that simply doesn't
+  // have enough rows yet isn't a data-integrity problem the way a misplaced/duplicate row is.
+  function hasPositionWarning(mock, subject) {
+    var c = classifySubjectPositions(mock, subject);
+    return !!c && (c.misplacedCount > 0 || c.duplicates.length > 0);
+  }
+
   function renderSubjectTabs(container, mock, activeSubject, onSelect) {
     if (!container) return;
     if (!mock) { container.innerHTML = ''; return; }
@@ -311,9 +411,10 @@
       // "added" makes clear totals[s] counts rows present in the table (any review_status, not
       // yet deleted), not rows a student can actually see -- that's approved[s] alone, right
       // after it. Without the word, "3/45" used to read as "3 approved out of 45", which it never was.
+      var warn = hasPositionWarning(mock, s) ? ' <span class="mock-subject-tab-warn" title="Position needs repair">!</span>' : '';
       html += '<button type="button" class="mock-subject-tab' + (isActive ? ' active' : '') + '" data-subject="' + escapeHtml(s) + '">' +
         escapeHtml(s) + ' ' + (totals[s] || 0) + ' / ' + targets[s] + ' added' +
-        ' <span class="mock-subject-tab-approved">- ' + (approved[s] || 0) + ' approved</span></button>';
+        ' <span class="mock-subject-tab-approved">- ' + (approved[s] || 0) + ' approved</span>' + warn + '</button>';
     });
     container.innerHTML = html;
     Array.prototype.forEach.call(container.querySelectorAll('[data-subject]'), function (btn) {
@@ -321,22 +422,12 @@
     });
   }
 
-  // Physics 1-45, Chemistry 46-90, Biology 91-180 -- the fixed layout mock exams use everywhere
-  // (_mock_subject_for_position in server.py, subjectForPosition above). Positions this mock has
-  // no approved question at, optionally narrowed to one subject's range.
-  var POSITION_RANGES = { Physics: [1, 45], Chemistry: [46, 90], Biology: [91, 180] };
-
-  function missingPositions(mock, subject) {
-    if (!mock || !mock.gaps || !mock.gaps.length) return [];
-    if (!subject) return mock.gaps;
-    var range = POSITION_RANGES[subject];
-    if (!range) return [];
-    return mock.gaps.filter(function (p) { return p >= range[0] && p <= range[1]; });
-  }
-
   window.MockSubjectTabs = {
     render: renderSubjectTabs,
     missingPositions: missingPositions,
+    classifySubjectPositions: classifySubjectPositions,
+    hasPositionWarning: hasPositionWarning,
+    compactRanges: compactRanges,
     POSITION_RANGES: POSITION_RANGES
   };
 })();
