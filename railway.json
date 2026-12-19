@@ -13,7 +13,7 @@
     "useLegacyStacker": false,
     "ipv6EgressEnabled": false,
     "multiRegionConfig": {
-      "sfo": {
+      "asia-southeast1-eqsg3a": {
         "numReplicas": 1
       }
     },
