@@ -13,6 +13,7 @@ import anthropic
 import requests
 import httpx
 import openai
+import redis.asyncio as redis_asyncio
 from google import genai
 from google.genai import types as genai_types
 import fitz  # PyMuPDF -- page-count check for PDF tier limits
@@ -160,11 +161,23 @@ async_client: httpx.AsyncClient = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global async_client
+    global async_client, redis_client, _redis_rate_script
     async_client = httpx.AsyncClient(
         limits=httpx.Limits(max_connections=300, max_keepalive_connections=100, keepalive_expiry=30),
         timeout=httpx.Timeout(connect=5, read=60, write=30, pool=10),
     )
+    # REDIS_URL unset (local dev, tests) leaves redis_client None -- every call below then takes
+    # its in-memory fallback, unchanged from before Redis existed. Short timeouts so a hung Redis
+    # never adds real latency to a request; connection itself is lazy (redis-py opens it on first
+    # command), so a bad REDIS_URL fails at the first real call, not here, and never blocks startup.
+    if REDIS_URL:
+        redis_client = redis_asyncio.from_url(
+            REDIS_URL,
+            socket_connect_timeout=_REDIS_CONNECT_TIMEOUT_SECONDS,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+            decode_responses=True,
+        )
+        _redis_rate_script = redis_client.register_script(_RATE_TAKE_SCRIPT)
     # See _warm_openai_embedding_connection's own comment (below openai_async_client's definition)
     # for why this exists -- runs before the `yield`, so it completes before uvicorn accepts any
     # real connection.
@@ -186,6 +199,8 @@ async def lifespan(app: FastAPI):
     # too means a SIGTERM leaves nothing open, not just the Supabase pool.
     await openai_async_client.close()
     await qwen_async_client.close()
+    if redis_client is not None:
+        await redis_client.aclose()
 
 # /docs, /redoc and /openapi.json were public in production, handing anyone a full map of every
 # endpoint and request schema. Off by default; set ENABLE_DOCS=1 locally to get them back.
@@ -1685,6 +1700,53 @@ async def admin_pdf_review_config(_: None = Depends(verify_admin_or_contractor_p
     discovering it's paused only after a scan request comes back rejected."""
     return {"hindi_uploads_enabled": HINDI_UPLOADS_ENABLED}
 
+# ---------- Redis (optional) ----------
+# The rate limiter below and the /chat duplicate-request guard (_is_duplicate_chat_request,
+# further down) are each exact only within a single process: true today (one replica, one
+# uvicorn worker -- see railway.json), wrong the moment either scales out, since every extra
+# worker/replica then counts -- or dedupes -- on its own. REDIS_URL (unset locally and in tests;
+# a Railway reference to the project's Redis service in production) moves both into Redis so
+# every worker/replica shares one count. Never required: with REDIS_URL unset, or whenever Redis
+# itself is unreachable, every check below falls back to the exact in-memory logic that ran
+# before this existed, so a Redis outage degrades back to today's single-process behaviour
+# instead of adding latency or ever blocking a request.
+REDIS_URL = os.getenv("REDIS_URL")
+_REDIS_KEY_PREFIX = "neet:rl:"
+_REDIS_DUP_PREFIX = "neet:dup:"
+_REDIS_CONNECT_TIMEOUT_SECONDS = 0.1
+_REDIS_SOCKET_TIMEOUT_SECONDS = 0.1
+_REDIS_BREAKER_FAILURE_THRESHOLD = 3  # consecutive failures before the breaker opens
+_REDIS_BREAKER_COOLDOWN_SECONDS = 30  # how long the breaker then skips Redis entirely
+_REDIS_WARNING_INTERVAL_SECONDS = 60  # print at most one fallback warning per minute
+
+redis_client: "redis_asyncio.Redis | None" = None  # set in lifespan when REDIS_URL is present
+_redis_rate_script = None  # registered on redis_client, once, in lifespan
+_redis_consecutive_failures = 0
+_redis_breaker_open_until = 0.0
+_redis_last_warning = 0.0
+
+def _redis_available(now: float) -> bool:
+    return redis_client is not None and now >= _redis_breaker_open_until
+
+def _redis_on_failure(exc: Exception):
+    """Counts the failure and, after _REDIS_BREAKER_FAILURE_THRESHOLD in a row, opens the breaker
+    so every check skips Redis for _REDIS_BREAKER_COOLDOWN_SECONDS instead of paying a fresh
+    connect/socket timeout on every single request during an outage. Only the exception's type
+    name is logged, at most once a minute -- never the exception text, which for a Redis
+    connection error can otherwise echo back the host from REDIS_URL."""
+    global _redis_consecutive_failures, _redis_breaker_open_until, _redis_last_warning
+    _redis_consecutive_failures += 1
+    now = time.monotonic()
+    if now - _redis_last_warning >= _REDIS_WARNING_INTERVAL_SECONDS:
+        _redis_last_warning = now
+        print(f"Redis unavailable ({type(exc).__name__}) -- falling back to in-memory", flush=True)
+    if _redis_consecutive_failures >= _REDIS_BREAKER_FAILURE_THRESHOLD:
+        _redis_breaker_open_until = now + _REDIS_BREAKER_COOLDOWN_SECONDS
+
+def _redis_on_success():
+    global _redis_consecutive_failures
+    _redis_consecutive_failures = 0
+
 # ---------- Rate limiting ----------
 # Carrier NAT puts many students behind one public IP, so limits are keyed on who is asking, not
 # where from. For each limited route, in order:
@@ -1699,11 +1761,13 @@ async def admin_pdf_review_config(_: None = Depends(verify_admin_or_contractor_p
 # IPv6 addresses are keyed by their /64 (_ip_key). Buckets are keyed on the route template
 # (/mock-tests/{mock_test_id}/questions), so a new id in the URL doesn't get a fresh limit.
 #
-# Counters live in this process's memory: exact with one replica and one uvicorn worker (today,
-# see railway.json and uvicorn.run at the bottom). With N replicas or workers each one counts on
-# its own and limits loosen up to N x -- move _rate_buckets to Redis (INCR + EXPIRE) before scaling
-# out. Every push restarts the process, which resets them. The daily token budgets are in Supabase
-# and unaffected by either.
+# Counters live in this process's memory, via _rate_take below -- exact with one replica and one
+# uvicorn worker (today, see railway.json and uvicorn.run at the bottom), and still the fallback
+# with REDIS_URL set, since every rate-limited call goes through _rate_take_async first, which
+# tries Redis (shared across every worker/replica -- see "Redis (optional)" above) and only falls
+# back to this in-memory version when Redis is unset or unreachable. Every push restarts the
+# process, which resets the in-memory buckets either way. The daily token budgets are in Supabase
+# and unaffected by any of this.
 RATE_LIMIT_DETAIL = "Too many requests — please slow down and try again shortly."
 RATE_BACKSTOP_PER_MINUTE = 1200
 GUEST_IP_CEILING_MULTIPLIER = 10
@@ -1765,8 +1829,63 @@ def _rate_take(limits) -> "str | None":
         _rate_windows[key] = window
     return None
 
+# Mirrors _rate_take exactly -- same sliding-window-log semantics (each key keeps the request
+# timestamps inside its own window; every key in the call is checked before any of them is
+# written, so one blocked key never lets the same request still consume another) and the same
+# contract (bare key that hit its limit, or None) -- but the window lives on a Redis sorted set
+# (score = request time) shared by every worker/replica, trimmed and checked in one EVAL round
+# trip so concurrent requests across processes can never interleave between the check and the
+# write. KEYS get this module's own prefix; ARGV is [now, a per-call unique id, then
+# max_requests, window_seconds for each key in order] -- the unique id keeps each request's zset
+# member distinct from the same key's past (and concurrent) requests without a second round trip
+# to invent one some other way.
+_RATE_TAKE_SCRIPT = """
+local now = tonumber(ARGV[1])
+local uid = ARGV[2]
+local n = #KEYS
+for i = 1, n do
+    local max_requests = tonumber(ARGV[2 + (i - 1) * 2 + 1])
+    local window = tonumber(ARGV[2 + (i - 1) * 2 + 2])
+    redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', now - window)
+    if redis.call('ZCARD', KEYS[i]) >= max_requests then
+        return KEYS[i]
+    end
+end
+for i = 1, n do
+    local window = tonumber(ARGV[2 + (i - 1) * 2 + 2])
+    redis.call('ZADD', KEYS[i], now, uid .. ':' .. i)
+    redis.call('EXPIRE', KEYS[i], window)
+end
+return false
+"""
+
+async def _rate_take_redis(limits) -> "str | None":
+    now = time.time()
+    keys = [_REDIS_KEY_PREFIX + key for key, _, _ in limits]
+    args = [str(now), uuid.uuid4().hex]
+    for _, max_requests, window in limits:
+        args.append(str(max_requests))
+        args.append(str(window))
+    blocked = await _redis_rate_script(keys=keys, args=args, client=redis_client)
+    return blocked[len(_REDIS_KEY_PREFIX):] if blocked else None
+
+async def _rate_take_async(limits) -> "str | None":
+    """Tries Redis first (shared across every worker/replica) and falls back to the in-memory
+    _rate_take on any Redis problem, or whenever Redis isn't configured/available at all --
+    identical result to plain _rate_take when REDIS_URL is unset, since redis_client is then
+    None and _redis_available is always False."""
+    now = time.monotonic()
+    if _redis_available(now):
+        try:
+            result = await _rate_take_redis(limits)
+            _redis_on_success()
+            return result
+        except Exception as exc:
+            _redis_on_failure(exc)
+    return _rate_take(limits)
+
 async def _rate_backstop(request: Request):
-    if _rate_take([(f"all:{_ip_key(_client_ip(request))}", RATE_BACKSTOP_PER_MINUTE, 60)]):
+    if await _rate_take_async([(f"all:{_ip_key(_client_ip(request))}", RATE_BACKSTOP_PER_MINUTE, 60)]):
         raise HTTPException(status_code=429, detail=RATE_LIMIT_DETAIL)
 
 def _rate_limit_keys(request: Request, max_requests: int, window_seconds: int, user_id: str, by: str) -> list:
@@ -1792,11 +1911,11 @@ def rate_limit(max_requests: int, window_seconds: int, by: str = "device"):
     logged-in student there is limited per device). by="ip" for admin routes."""
     if by == "account":
         async def dependency(request: Request, _: None = Depends(_rate_backstop), verified_user_id: str = Depends(_get_verified_user_id)):
-            if _rate_take(_rate_limit_keys(request, max_requests, window_seconds, verified_user_id, by)):
+            if await _rate_take_async(_rate_limit_keys(request, max_requests, window_seconds, verified_user_id, by)):
                 raise HTTPException(status_code=429, detail=RATE_LIMIT_DETAIL)
     else:
         async def dependency(request: Request, _: None = Depends(_rate_backstop)):
-            if _rate_take(_rate_limit_keys(request, max_requests, window_seconds, "", by)):
+            if await _rate_take_async(_rate_limit_keys(request, max_requests, window_seconds, "", by)):
                 raise HTTPException(status_code=429, detail=RATE_LIMIT_DETAIL)
     dependency.rate_limit_spec = (max_requests, window_seconds, by)  # read by test_rate_limits.py
     return dependency
@@ -1809,9 +1928,9 @@ def rate_limit(max_requests: int, window_seconds: int, by: str = "device"):
 OTP_PHONE_LIMITS = ((3, 600), (10, 86400))  # (sends, window seconds)
 OTP_IP_LIMITS = ((60, 600), (300, 86400))
 
-def _check_otp_limits(phone: str, ip: str):
-    blocked = _rate_take([(f"otp-phone:{window}:{phone}", sends, window) for sends, window in OTP_PHONE_LIMITS]
-                         + [(f"otp-ip:{window}:{_ip_key(ip)}", sends, window) for sends, window in OTP_IP_LIMITS])
+async def _check_otp_limits(phone: str, ip: str):
+    blocked = await _rate_take_async([(f"otp-phone:{window}:{phone}", sends, window) for sends, window in OTP_PHONE_LIMITS]
+                                     + [(f"otp-ip:{window}:{_ip_key(ip)}", sends, window) for sends, window in OTP_IP_LIMITS])
     if blocked and blocked.startswith("otp-phone:"):
         raise HTTPException(status_code=429, detail="Too many OTP requests for this number — please wait a few minutes and try again.")
     if blocked:
@@ -8911,7 +9030,7 @@ async def send_otp(req: PhoneOtpRequest, request: Request, _: None = Depends(_ra
     if not phone.startswith("+") or not phone[1:].isdigit() or len(phone) < 8:
         raise HTTPException(status_code=400, detail="Enter a valid phone number in international format, e.g. +919876543210.")
 
-    _check_otp_limits(phone, _client_ip(request))
+    await _check_otp_limits(phone, _client_ip(request))
 
     try:
         # await async_client, not the blocking http_requests (sync `requests`) this used to call --
@@ -8939,14 +9058,16 @@ async def send_otp(req: PhoneOtpRequest, request: Request, _: None = Depends(_ra
 # a 502/503/504 from a deploy switching instances mid-request) resends the exact same X-Request-Id
 # header it sent on the first attempt. That is what lets _is_duplicate_chat_request recognize the
 # resend and skip paying for/running the doubt a second time, instead of treating it as a brand-
-# new one. In-memory, so it only catches a resend landing back on this same process -- with more
-# than one replica (not true today, see railway.json's numReplicas) a resend routed to a different
-# instance would not be recognized and would run again; same single-instance caveat as
-# _rate_buckets above.
+# new one. _is_duplicate_chat_request_memory alone only catches a resend landing back on this same
+# process -- with more than one replica or worker a resend routed elsewhere would not be
+# recognized and would run again, same single-instance caveat as _rate_buckets above --
+# _is_duplicate_chat_request tries Redis first (SET NX EX, one round trip, shared across every
+# worker/replica) when REDIS_URL is set and Redis is reachable, and only falls back to the
+# in-memory version otherwise.
 _CHAT_REQUEST_ID_TTL_SECONDS = 60
 _chat_request_ids = {}  # request_id -> expiry (time.monotonic())
 
-def _is_duplicate_chat_request(request_id: str) -> bool:
+def _is_duplicate_chat_request_memory(request_id: str) -> bool:
     if not request_id:
         return False
     now = time.monotonic()
@@ -8958,9 +9079,25 @@ def _is_duplicate_chat_request(request_id: str) -> bool:
     _chat_request_ids[request_id] = now + _CHAT_REQUEST_ID_TTL_SECONDS
     return False
 
+async def _is_duplicate_chat_request(request_id: str) -> bool:
+    if not request_id:
+        return False
+    now = time.monotonic()
+    if _redis_available(now):
+        try:
+            # SET NX EX: True (key didn't exist, now set) -> not a duplicate; None (key already
+            # there) -> a duplicate. Same 60s TTL as the in-memory version, via EX so Redis itself
+            # expires the key -- no sweep needed.
+            first_seen = await redis_client.set(_REDIS_DUP_PREFIX + request_id, "1", nx=True, ex=_CHAT_REQUEST_ID_TTL_SECONDS)
+            _redis_on_success()
+            return not first_seen
+        except Exception as exc:
+            _redis_on_failure(exc)
+    return _is_duplicate_chat_request_memory(request_id)
+
 @app.post("/chat")
 async def chat(message: Message, request: Request, _: None = Depends(rate_limit(15, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
-    if _is_duplicate_chat_request(request.headers.get("X-Request-Id", "")):
+    if await _is_duplicate_chat_request(request.headers.get("X-Request-Id", "")):
         raise HTTPException(status_code=409, detail="duplicate_request")
     ip = _client_ip(request)
     _guest_device.set(_device_id(request))
@@ -10816,9 +10953,9 @@ class MockTestSubmitRequest(BaseModel):
     question_ids: List[Union[str, int]]
     answers: Dict[str, Optional[str]] = {}
 
-def _check_user_rate(bucket: str, user_id: str, limit: tuple):
+async def _check_user_rate(bucket: str, user_id: str, limit: tuple):
     max_requests, window = limit
-    if _rate_take([(f"{bucket}:{user_id}", max_requests, window)]):
+    if await _rate_take_async([(f"{bucket}:{user_id}", max_requests, window)]):
         raise HTTPException(status_code=429, detail=RATE_LIMIT_DETAIL)
 
 def _answer_letter(raw) -> Optional[str]:
@@ -10967,7 +11104,7 @@ async def mock_test_start(req: MockTestStartRequest, _: None = Depends(rate_limi
     mock_name = req.mock_name.strip() if req.mock_name else ""
     if req.kind == "fixed_mock" and not (1 <= len(mock_name) <= 120):
         raise HTTPException(status_code=400, detail="mock_name is required")
-    _check_user_rate("start", verified_user_id, MOCK_TEST_START_LIMIT)
+    await _check_user_rate("start", verified_user_id, MOCK_TEST_START_LIMIT)
     try:
         if req.kind == "random":
             rows = await _sample_random_mock_questions()
@@ -11040,7 +11177,7 @@ async def mock_test_submit(attempt_id: str, req: MockTestSubmitRequest, _: None 
         raise HTTPException(status_code=404, detail="Attempt not found")
     if not 1 <= len(req.question_ids) <= MOCK_TEST_MAX_QUESTIONS or len(req.answers) > MOCK_TEST_MAX_QUESTIONS:
         raise HTTPException(status_code=400, detail="Invalid question_ids or answers")
-    _check_user_rate("submit", verified_user_id, MOCK_TEST_SUBMIT_LIMIT)
+    await _check_user_rate("submit", verified_user_id, MOCK_TEST_SUBMIT_LIMIT)
     try:
         attempt = await _attempt_get(attempt_id)
     except Exception as e:
@@ -15343,7 +15480,7 @@ async def chat_uploads_sign(body: ChatUploadSignRequest, verified_user_id: str =
     lifetime left among the returned URLs, so a client can refresh them all at once."""
     if not verified_user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    _check_user_rate("upload-sign", verified_user_id, CHAT_UPLOAD_SIGN_LIMIT)
+    await _check_user_rate("upload-sign", verified_user_id, CHAT_UPLOAD_SIGN_LIMIT)
     refs = list(dict.fromkeys(body.refs))[:CHAT_UPLOAD_SIGN_MAX_REFS]
     paths = {ref: _chat_upload_path(ref, verified_user_id) for ref in refs}
     try:
