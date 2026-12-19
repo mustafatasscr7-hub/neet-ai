@@ -340,7 +340,14 @@
   //   missing     -- positions in this subject's own range with no row of this subject there,
   //                  shown ONLY when this subject's own row count is below its target (a subject
   //                  that already has enough rows, just at the wrong positions, is "misplaced"
-  //                  below, not "missing" -- it has no content gap to fill).
+  //                  below, not "missing" -- it has no content gap to fill) AND none of this
+  //                  subject's rows are misplaced (see shortfall below for that case).
+  //   shortfall   -- target minus added, never negative: the real number of questions this
+  //                  subject still needs, regardless of where its existing rows sit. Once any
+  //                  row is misplaced, a position in range can look empty purely because that
+  //                  row is sitting elsewhere, not because the question was never added -- so
+  //                  "missing" stops being a trustworthy range once misplacedCount > 0, and
+  //                  this count is what callers should show instead.
   //   misplaced   -- this subject's own rows sitting outside its range.
   //   duplicates  -- positions (anywhere in the mock, any subject) used by more than one row,
   //                  where at least one of those rows belongs to this subject.
@@ -357,12 +364,14 @@
     subjectRows.forEach(function (r) {
       if (r.position >= range[0] && r.position <= range[1]) inRange[r.position] = true;
     });
-    var missing = [];
-    if (added < target) {
-      for (var p = range[0]; p <= range[1]; p++) if (!inRange[p]) missing.push(p);
-    }
 
     var misplacedRows = subjectRows.filter(function (r) { return r.position < range[0] || r.position > range[1]; });
+
+    var missing = [];
+    if (misplacedRows.length === 0 && added < target) {
+      for (var p = range[0]; p <= range[1]; p++) if (!inRange[p]) missing.push(p);
+    }
+    var shortfall = target > added ? target - added : 0;
     // Deduplicated before compacting into ranges -- two misplaced rows can share the same
     // position (that's also a duplicate, reported separately below), and compactRanges assumes
     // a strictly increasing sequence; without this, a repeated position produces a broken range
@@ -381,7 +390,7 @@
     });
 
     return {
-      missing: missing, missingText: compactRanges(missing),
+      missing: missing, missingText: compactRanges(missing), shortfall: shortfall,
       misplacedCount: misplacedRows.length, misplacedRangesText: compactRanges(misplacedPositions),
       expectedRangeText: range[0] + '-' + range[1],
       duplicates: duplicates,

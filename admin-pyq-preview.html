@@ -2782,8 +2782,15 @@
         const c = MockSubjectTabs.classifySubjectPositions(mock, s);
         if (!c) continue;
         const prefix = subject ? '' : `${escapeHtml(s)}: `;
+        // Explicit missing-position ranges only once none of this subject's rows are misplaced
+        // -- with a misplaced row, c.missing is empty (see classifySubjectPositions) because a
+        // range would really just be reporting the misplaced row's own, now-empty-looking home
+        // position, not a genuine content gap; c.shortfall (target minus added) is the real
+        // number of questions still needed in that case.
         if (c.missing.length) {
           lines.push(`Missing: ${prefix}${escapeHtml(c.missingText)}`);
+        } else if (c.shortfall > 0) {
+          lines.push(`${prefix}${c.shortfall} question${c.shortfall === 1 ? '' : 's'} short of expected`);
         }
         if (c.misplacedCount) {
           const rowWord = c.misplacedCount === 1 ? 'row' : 'rows';
