@@ -2117,12 +2117,25 @@ def _geoip_months(today=None) -> list:
 async def _download_geoip_db(month: str) -> Optional[str]:
     """Local path of that month's database, downloading + unpacking it if needed; None if DB-IP
     hasn't published it (yet). Written to .part files and renamed, so a crash never leaves a
-    half-written database behind."""
+    half-written database behind.
+
+    With several uvicorn workers in the same container, GEOIP_DB_DIR is the same local disk for
+    all of them -- only the worker that wins _claim_startup_task's election actually downloads;
+    the rest just wait for that file to appear, then open it themselves below (every worker still
+    needs the reader in its OWN process memory -- see _geoip, which is per-process). Falls back to
+    every worker downloading independently, same as before this election existed, if mock_locks
+    isn't there yet."""
     path = os.path.join(GEOIP_DB_DIR, f"dbip-city-lite-{month}.mmdb")
     if os.path.exists(path):
         return path
     os.makedirs(GEOIP_DB_DIR, exist_ok=True)
-    gz_part = path + ".gz.part"
+    if not await _claim_startup_task(f"geoip_download_{month}", lease_seconds=600):
+        for _ in range(90):  # up to ~90s for the winning worker to finish downloading + unpacking
+            if os.path.exists(path):
+                return path
+            await asyncio.sleep(1)
+        return path if os.path.exists(path) else None
+    gz_part = path + f".gz.part.{os.getpid()}"
     async with async_client.stream("GET", GEOIP_DB_URL.format(month=month), timeout=httpx.Timeout(30, read=120)) as resp:
         if resp.status_code != 200:
             return None
@@ -14282,6 +14295,253 @@ async def solve_alternate_method_endpoint(req: SolveAlternateMethodRequest, requ
 
     return {"alternate_method": text}
 
+# ---------- Multi-worker shared admin job/lock state (create_admin_jobs_and_locks.sql) ----------
+#
+# UVICORN_WORKERS > 1 (see the bottom of this file) means a request can land on a different OS
+# process than the one before it, so none of _scan_jobs/_pdf_live_jobs/_ncert_content_previews/
+# _mock_add_locks below -- all plain in-memory dicts/locks -- stay visible to every caller on
+# their own. The helpers here mirror just enough of that state into two small Supabase tables
+# (admin_jobs, mock_locks) so a poll/edit/add-question request landing on a DIFFERENT worker than
+# the one holding the in-memory copy still works. The in-memory stores themselves are untouched
+# and still checked FIRST everywhere -- a same-worker request never touches the network, so a
+# single-worker deployment (today's default, UVICORN_WORKERS unset) behaves exactly as before any
+# of this existed. If create_admin_jobs_and_locks.sql hasn't been run yet, every helper below
+# detects that once per process (one warning, not one per call) and falls back permanently to the
+# old in-memory-only behavior -- safe to deploy this change before running that SQL, just not safe
+# to also raise UVICORN_WORKERS above 1 until it has run.
+_ADMIN_SHARED_TABLE_OK: dict = {}  # table name -> bool, decided once per process
+
+def _admin_shared_table_ok_sync(table: str) -> bool:
+    if table in _ADMIN_SHARED_TABLE_OK:
+        return _ADMIN_SHARED_TABLE_OK[table]
+    ok = False
+    try:
+        resp = http_requests.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=ADMIN_HEADERS,
+                                  params={"select": "*", "limit": 1}, timeout=5)
+        ok = resp.status_code < 400
+    except Exception:
+        ok = False
+    _ADMIN_SHARED_TABLE_OK[table] = ok
+    if not ok:
+        print(f"MULTI-WORKER STATE: table '{table}' not found -- run create_admin_jobs_and_locks.sql. "
+              f"Falling back to in-memory-only state (only correct with UVICORN_WORKERS=1).", flush=True)
+    return ok
+
+async def _admin_shared_table_ok_async(table: str) -> bool:
+    if table in _ADMIN_SHARED_TABLE_OK:
+        return _ADMIN_SHARED_TABLE_OK[table]
+    ok = False
+    try:
+        resp = await async_client.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=ADMIN_HEADERS,
+                                       params={"select": "*", "limit": 1})
+        ok = resp.status_code < 400
+    except Exception:
+        ok = False
+    _ADMIN_SHARED_TABLE_OK[table] = ok
+    if not ok:
+        print(f"MULTI-WORKER STATE: table '{table}' not found -- run create_admin_jobs_and_locks.sql. "
+              f"Falling back to in-memory-only state (only correct with UVICORN_WORKERS=1).", flush=True)
+    return ok
+
+_ADMIN_JOB_MIRROR_TTL_SECONDS = 1800  # same horizon as _SCAN_JOB_TTL_SECONDS/NCERT preview TTL below
+
+def _admin_job_mirror_set_sync(kind: str, job_id: str, status: str, payload: dict, ttl_seconds: int = _ADMIN_JOB_MIRROR_TTL_SECONDS):
+    """Best-effort upsert of one job's current state into admin_jobs -- swallows every error (same
+    reasoning as every other best-effort Supabase write in this file, e.g. _update_processed_pdf_row)
+    since a mirror write failing must never fail the job itself. No-op once this table's absence
+    has already been detected."""
+    if not _admin_shared_table_ok_sync("admin_jobs"):
+        return
+    now = datetime.now(timezone.utc)
+    try:
+        http_requests.post(
+            f"{SUPABASE_URL}/rest/v1/admin_jobs",
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json",
+                     "Prefer": "resolution=merge-duplicates,return=minimal"},
+            params={"on_conflict": "id"},
+            json={"id": job_id, "kind": kind, "status": status, "payload": payload,
+                  "updated_at": now.isoformat(),
+                  "expires_at": (now + timedelta(seconds=ttl_seconds)).isoformat()},
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+async def _admin_job_mirror_set_async(kind: str, job_id: str, status: str, payload: dict, ttl_seconds: int = _ADMIN_JOB_MIRROR_TTL_SECONDS):
+    if not await _admin_shared_table_ok_async("admin_jobs"):
+        return
+    now = datetime.now(timezone.utc)
+    try:
+        await async_client.post(
+            f"{SUPABASE_URL}/rest/v1/admin_jobs",
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json",
+                     "Prefer": "resolution=merge-duplicates,return=minimal"},
+            params={"on_conflict": "id"},
+            json={"id": job_id, "kind": kind, "status": status, "payload": payload,
+                  "updated_at": now.isoformat(),
+                  "expires_at": (now + timedelta(seconds=ttl_seconds)).isoformat()},
+        )
+    except Exception:
+        pass
+
+def _admin_job_mirror_get_sync(kind: str, job_id: str) -> Optional[dict]:
+    """None for unknown OR expired -- expires_at=gt.now is part of the query itself, so an
+    expired row reads exactly like a deleted one even if the opportunistic prune hasn't reached it
+    yet (same horizon the in-memory stores' own TTL pruning already enforces)."""
+    if not _admin_shared_table_ok_sync("admin_jobs"):
+        return None
+    try:
+        resp = http_requests.get(
+            f"{SUPABASE_URL}/rest/v1/admin_jobs", headers=ADMIN_HEADERS,
+            params={"id": f"eq.{job_id}", "kind": f"eq.{kind}",
+                    "expires_at": f"gt.{datetime.now(timezone.utc).isoformat()}",
+                    "select": "status,payload", "limit": 1}, timeout=5,
+        )
+        rows = resp.json() if resp.status_code < 400 else []
+        return rows[0] if rows else None
+    except Exception:
+        return None
+
+async def _admin_job_mirror_get_async(kind: str, job_id: str) -> Optional[dict]:
+    if not await _admin_shared_table_ok_async("admin_jobs"):
+        return None
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/admin_jobs", headers=ADMIN_HEADERS,
+            params={"id": f"eq.{job_id}", "kind": f"eq.{kind}",
+                    "expires_at": f"gt.{datetime.now(timezone.utc).isoformat()}",
+                    "select": "status,payload", "limit": 1},
+        )
+        rows = resp.json() if resp.status_code < 400 else []
+        return rows[0] if rows else None
+    except Exception:
+        return None
+
+def _admin_job_mirror_delete_sync(kind: str, job_id: str):
+    if not _admin_shared_table_ok_sync("admin_jobs"):
+        return
+    try:
+        http_requests.delete(f"{SUPABASE_URL}/rest/v1/admin_jobs", headers=ADMIN_HEADERS,
+                              params={"id": f"eq.{job_id}", "kind": f"eq.{kind}"}, timeout=5)
+    except Exception:
+        pass
+
+async def _admin_job_mirror_delete_async(kind: str, job_id: str):
+    if not await _admin_shared_table_ok_async("admin_jobs"):
+        return
+    try:
+        await async_client.delete(f"{SUPABASE_URL}/rest/v1/admin_jobs", headers=ADMIN_HEADERS,
+                                   params={"id": f"eq.{job_id}", "kind": f"eq.{kind}"})
+    except Exception:
+        pass
+
+_ADMIN_JOBS_LAST_SHARED_PRUNE = [0.0]
+
+def _maybe_prune_admin_jobs_shared(now: float):
+    """Opportunistic cleanup of every expired admin_jobs row (any kind), at most once per 10
+    minutes and never on the calling thread (a background thread does the actual DELETE, so a
+    slow/unreachable Supabase can never add latency to whatever request happened to trigger this).
+    Not required for correctness -- the expires_at filter in the getters above already makes an
+    expired row unreadable -- just storage hygiene."""
+    if now - _ADMIN_JOBS_LAST_SHARED_PRUNE[0] < 600:
+        return
+    _ADMIN_JOBS_LAST_SHARED_PRUNE[0] = now
+
+    def _do():
+        if not _admin_shared_table_ok_sync("admin_jobs"):
+            return
+        try:
+            http_requests.delete(
+                f"{SUPABASE_URL}/rest/v1/admin_jobs", headers=ADMIN_HEADERS,
+                params={"expires_at": f"lt.{datetime.now(timezone.utc).isoformat()}"}, timeout=5,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_do, name="admin-jobs-prune", daemon=True).start()
+
+async def _mock_lock_try_acquire(name: str, holder: str, lease_seconds: int) -> bool:
+    """One attempt at a lease row in mock_locks: True if `holder` now owns it (freshly inserted,
+    or stolen from a lease that had already expired), False if someone else genuinely holds a
+    live one. Never raises -- a transient error reads the same as "didn't get it" to the caller."""
+    now = datetime.now(timezone.utc)
+    expires_iso = (now + timedelta(seconds=lease_seconds)).isoformat()
+    try:
+        resp = await async_client.post(
+            f"{SUPABASE_URL}/rest/v1/mock_locks",
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json",
+                     "Prefer": "resolution=ignore-duplicates,return=representation"},
+            json={"mock_name": name, "locked_by": holder, "expires_at": expires_iso},
+        )
+        if resp.status_code < 300 and resp.json():
+            return True  # no existing row -- this insert landed it
+        resp2 = await async_client.patch(
+            f"{SUPABASE_URL}/rest/v1/mock_locks",
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+            params={"mock_name": f"eq.{name}", "expires_at": f"lt.{now.isoformat()}"},
+            json={"locked_by": holder, "expires_at": expires_iso},
+        )
+        return resp2.status_code < 300 and bool(resp2.json())
+    except Exception:
+        return False
+
+async def _mock_lock_release(name: str, holder: str):
+    try:
+        await async_client.delete(
+            f"{SUPABASE_URL}/rest/v1/mock_locks", headers=ADMIN_HEADERS,
+            params={"mock_name": f"eq.{name}", "locked_by": f"eq.{holder}"},
+        )
+    except Exception:
+        pass
+
+_MOCK_DB_LOCK_LEASE_SECONDS = 30
+_MOCK_DB_LOCK_RETRY_WINDOW_SECONDS = 5
+_MOCK_DB_LOCK_RETRY_INTERVAL_SECONDS = 0.2
+
+# Raised only on genuine cross-worker contention for the same mock_name past the short retry
+# window above -- see _mock_db_lock's own docstring for why a single worker can never hit this.
+class _MockLockBusy(Exception):
+    pass
+
+@asynccontextmanager
+async def _mock_db_lock(name: str):
+    """Cross-worker version of _get_mock_add_lock's in-process asyncio.Lock, which this is always
+    nested INSIDE (see its call site) -- so within one worker, two coroutines can never both reach
+    this at once for the same mock_name, and the insert-with-conflict-ignore below always wins on
+    its first try there, exactly as if this didn't exist. Only matters, and only ever retries,
+    when a DIFFERENT worker process is genuinely mid-add for the same mock right now. Falls back to
+    a no-op (the in-process lock stays the only guard, same as before this existed) when
+    mock_locks isn't there yet."""
+    if not await _admin_shared_table_ok_async("mock_locks"):
+        yield
+        return
+    holder = uuid.uuid4().hex
+    deadline = time.time() + _MOCK_DB_LOCK_RETRY_WINDOW_SECONDS
+    acquired = await _mock_lock_try_acquire(name, holder, _MOCK_DB_LOCK_LEASE_SECONDS)
+    while not acquired and time.time() < deadline:
+        await asyncio.sleep(_MOCK_DB_LOCK_RETRY_INTERVAL_SECONDS)
+        acquired = await _mock_lock_try_acquire(name, holder, _MOCK_DB_LOCK_LEASE_SECONDS)
+    if not acquired:
+        raise _MockLockBusy()
+    try:
+        yield
+    finally:
+        await _mock_lock_release(name, holder)
+
+async def _claim_startup_task(task_name: str, lease_seconds: int) -> bool:
+    """Election for a startup task that must run on only one worker (the stuck-processed-pdfs
+    repair, the GeoIP DB download) -- True if THIS worker won and should run it, False if another
+    worker already holds a live lease and this one should just skip it entirely (not wait: unlike
+    _mock_db_lock, nothing here needs every caller to eventually get a turn). Falls back to True
+    -- every worker runs it, same as before this existed, the only safe choice with one worker --
+    when mock_locks isn't there yet, or on any transient error (never worse than today)."""
+    if not await _admin_shared_table_ok_async("mock_locks"):
+        return True
+    try:
+        return await _mock_lock_try_acquire(f"__startup__{task_name}", f"{os.getpid()}-{uuid.uuid4().hex[:8]}", lease_seconds)
+    except Exception:
+        return True
+
 # ---------- Admin: PDF scan -> review -> save pipeline (admin-pdf-review.html) ----------
 
 # A "processing" row older than this with no live job is stuck -- either the admin's tab was
@@ -14306,22 +14566,43 @@ def _is_job_alive(kind: str, job_id: str) -> bool:
         return ocr_job_is_live(job_id)
     return False
 
-def _pdf_job_is_live(processed_pdf_id) -> bool:
+async def _pdf_job_is_live(processed_pdf_id) -> bool:
+    """True if a scan/OCR job for this processed_pdfs row is still live. Checks this worker's own
+    _pdf_live_jobs first (fast, no network -- and the ONLY path that can ever confirm an "ocr"
+    kind alive, since process_pyq_scanned_ocr's own job store stays purely in-process, unchanged
+    by this file's admin_jobs mirror). Only a miss here falls through to the admin_jobs mirror
+    (kind="pdf_live"), for a row whose job started on a different worker -- a "scan" kind there is
+    then resolved the same way get_scan_job resolves a cross-worker poll; an "ocr" kind can't be
+    confirmed from a worker that never ran it, so a PDF stuck mid-OCR on another worker may
+    briefly read as "interrupted" past _STUCK_PDF_AGE_SECONDS until that job's own on_finish
+    writes the row's real status -- a cosmetic gap only, since OCR job polling itself still works
+    (ocr-job/{id} always reaches the worker that started it, like every request to that job id)."""
     entry = _pdf_live_jobs.get(processed_pdf_id)
-    if not entry:
+    if entry:
+        alive = _is_job_alive(*entry)
+        if not alive:
+            _pdf_live_jobs.pop(processed_pdf_id, None)
+        return alive
+    mirrored = await _admin_job_mirror_get_async("pdf_live", str(processed_pdf_id))
+    if not mirrored:
         return False
-    alive = _is_job_alive(*entry)
-    if not alive:
-        _pdf_live_jobs.pop(processed_pdf_id, None)
-    return alive
+    kind, job_id = mirrored["payload"]["kind"], mirrored["payload"]["job_id"]
+    if kind != "scan":
+        return False
+    with _scan_jobs_lock:
+        job = _scan_jobs.get(job_id)
+        if job is not None:
+            return job["status"] in ("queued", "running")
+    scan_mirror = await _admin_job_mirror_get_async("scan_job", job_id)
+    return bool(scan_mirror) and scan_mirror["status"] in ("queued", "running")
 
-def _effective_pdf_status(row: dict) -> str:
+async def _effective_pdf_status(row: dict) -> str:
     """The status actually shown for a processed_pdfs row -- same as row["status"] except for a
     stuck "processing" row (stale and no live job) or one the startup repair already wrote as
     "failed" with its own marker error_message, both of which display as "interrupted" instead."""
     if row["status"] == "processing":
         age = (datetime.now(timezone.utc) - _parse_iso_ts(row["upload_date"])).total_seconds() if row.get("upload_date") else 0
-        if age > _STUCK_PDF_AGE_SECONDS and not _pdf_job_is_live(row["id"]):
+        if age > _STUCK_PDF_AGE_SECONDS and not await _pdf_job_is_live(row["id"]):
             return "interrupted"
         return "processing"
     if row["status"] == "failed" and (row.get("error_message") or "").startswith("Interrupted:"):
@@ -14337,7 +14618,15 @@ async def _repair_stuck_processed_pdfs():
     so "interrupted" is never written, only ever shown, via _effective_pdf_status's
     error_message-prefix check above) so that anything reading the raw status directly (e.g.
     /admin/pdf-check-status's reprocessing warning) doesn't keep showing a long-dead "processing"
-    forever. Never touches a row younger than the same staleness window used everywhere else."""
+    forever. Never touches a row younger than the same staleness window used everywhere else.
+
+    With several uvicorn workers all starting at once on the same restart/deploy, only the one
+    that wins _claim_startup_task's election actually runs this -- every worker would otherwise
+    read the same stale rows and race to PATCH them, harmlessly but pointlessly N times over.
+    Falls back to every worker running it, same as before this election existed, if mock_locks
+    isn't there yet -- still correct (just redundant work), never a reason to skip it."""
+    if not await _claim_startup_task("repair_stuck_processed_pdfs", lease_seconds=300):
+        return
     try:
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=_STUCK_PDF_AGE_SECONDS)).isoformat()
         resp = await async_client.get(
@@ -14543,6 +14832,7 @@ def admin_scan_pdf_ocr_job(req: ScanPdfRequest, _: None = Depends(verify_admin_o
     job_id = start_ocr_job(pdf_bytes, req.subject, on_finish=on_finish)
     if processed_pdf_id is not None:
         _pdf_live_jobs[processed_pdf_id] = ("ocr", job_id)
+        _admin_job_mirror_set_sync("pdf_live", str(processed_pdf_id), "live", {"kind": "ocr", "job_id": job_id})
     return {"job_id": job_id, "pages_total": page_count, "processed_pdf_id": processed_pdf_id}
 
 @app.get("/admin/scan-pdf/ocr-job/{job_id}")
@@ -14578,6 +14868,17 @@ def _prune_scan_jobs(now):
             del _scan_jobs[jid]
 
 
+def _mirror_scan_job(job_id: str, job: dict):
+    """Fire-and-forget mirror of one _scan_jobs entry into admin_jobs (kind="scan_job") -- see
+    that table's own module comment up top. Always called with a plain dict snapshot taken while
+    _scan_jobs_lock was held, never the live mutable entry, and always after the lock has been
+    released, so a slow/unreachable Supabase can never hold up the lock or the scan thread."""
+    _admin_job_mirror_set_sync("scan_job", job_id, job["status"], {
+        "role": job["role"], "pages_done": job["pages_done"], "pages_total": job["pages_total"],
+        "message": job["message"], "result": job.get("result"), "error": job.get("error"),
+    })
+
+
 def start_scan_job(pdf_bytes, subject, layout, role, on_finish=None, scan_fn=None, mock_name=None):
     """Starts a "standard", "3col_book" or "mock_exam" scan in a background thread, returns its
     job id right away. on_finish(result) runs in the job thread when it ends (result is the
@@ -14585,22 +14886,33 @@ def start_scan_job(pdf_bytes, subject, layout, role, on_finish=None, scan_fn=Non
     ("admin" or "contractor", from verify_admin_or_contractor_pdf) is stored on the job so only
     that same role can poll it back. scan_fn is for tests (standard/3col_book only -- mock_exam
     always calls scan_mock_exam_pdf/apply_vision_to_flagged_questions directly, see run() below,
-    the same functions /admin/scan-pdf's own synchronous mock_exam branch calls)."""
+    the same functions /admin/scan-pdf's own synchronous mock_exam branch calls).
+
+    Every status change below is also mirrored into admin_jobs (see _mirror_scan_job) so a poll
+    landing on a DIFFERENT uvicorn worker than the one running this job still sees it -- the
+    in-memory _scan_jobs dict stays the single source of truth for whichever worker IS running
+    it (get_scan_job always checks it first), the mirror only matters cross-worker."""
     if scan_fn is None and layout != "mock_exam":
         scan_fn = scan_pdf_bytes if layout == "standard" else scan_book_pdf_bytes
     with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
         total = len(doc)
     job_id = uuid.uuid4().hex
     now = time.time()
+    _maybe_prune_admin_jobs_shared(now)
     with _scan_jobs_lock:
         _prune_scan_jobs(now)
         _scan_jobs[job_id] = {"status": "queued", "role": role, "pages_done": 0, "pages_total": total,
                                "message": None, "result": None, "error": None, "created_at": now, "finished_at": None}
+        snapshot = dict(_scan_jobs[job_id])
+    _mirror_scan_job(job_id, snapshot)
 
     def progress(done, total_):
         with _scan_jobs_lock:
-            if job_id in _scan_jobs:
-                _scan_jobs[job_id].update(pages_done=done, pages_total=total_)
+            if job_id not in _scan_jobs:
+                return
+            _scan_jobs[job_id].update(pages_done=done, pages_total=total_)
+            snapshot = dict(_scan_jobs[job_id])
+        _mirror_scan_job(job_id, snapshot)
 
     def run():
         with _scan_job_slots:
@@ -14608,6 +14920,8 @@ def start_scan_job(pdf_bytes, subject, layout, role, on_finish=None, scan_fn=Non
                 if job_id not in _scan_jobs:
                     return  # pruned/evicted before it ever got a slot
                 _scan_jobs[job_id]["status"] = "running"
+                snapshot = dict(_scan_jobs[job_id])
+            _mirror_scan_job(job_id, snapshot)
             try:
                 if layout == "standard":
                     result = scan_fn(pdf_bytes, subject, progress=progress)
@@ -14618,9 +14932,12 @@ def start_scan_job(pdf_bytes, subject, layout, role, on_finish=None, scan_fn=Non
                         if flagged_n:
                             def vision_progress(done, total_, _n=flagged_n):
                                 with _scan_jobs_lock:
-                                    if job_id in _scan_jobs:
-                                        _scan_jobs[job_id]["message"] = (
-                                            f"Running a vision re-read on {_n} flagged question(s)... {done} of {total_} checked.")
+                                    if job_id not in _scan_jobs:
+                                        return
+                                    _scan_jobs[job_id]["message"] = (
+                                        f"Running a vision re-read on {_n} flagged question(s)... {done} of {total_} checked.")
+                                    vp_snapshot = dict(_scan_jobs[job_id])
+                                _mirror_scan_job(job_id, vp_snapshot)
                             result = apply_vision_to_flagged_questions(result, progress=vision_progress)
                 else:
                     # 3col_book has no model call and no natural per-page checkpoint to report
@@ -14629,6 +14946,11 @@ def start_scan_job(pdf_bytes, subject, layout, role, on_finish=None, scan_fn=Non
                     with _scan_jobs_lock:
                         if job_id in _scan_jobs:
                             _scan_jobs[job_id]["message"] = "Parsing pages..."
+                            msg_snapshot = dict(_scan_jobs[job_id])
+                        else:
+                            msg_snapshot = None
+                    if msg_snapshot:
+                        _mirror_scan_job(job_id, msg_snapshot)
                     result = scan_fn(pdf_bytes, subject)
             except Exception as e:
                 print(f"SCAN JOB ERROR: {e}", flush=True)
@@ -14647,6 +14969,8 @@ def start_scan_job(pdf_bytes, subject, layout, role, on_finish=None, scan_fn=Non
                 else:
                     job.update(status="done", result=result, pages_done=job["pages_total"])
                 job["finished_at"] = time.time()
+                final_snapshot = dict(job)
+            _mirror_scan_job(job_id, final_snapshot)
 
     threading.Thread(target=run, name=f"scan-job-{job_id[:8]}", daemon=True).start()
     return job_id
@@ -14655,17 +14979,35 @@ def start_scan_job(pdf_bytes, subject, layout, role, on_finish=None, scan_fn=Non
 def get_scan_job(job_id, role):
     """Snapshot of a job for this caller's role, or None if unknown/expired/started by the other
     role -- deliberately indistinguishable from each other, so a contractor key can't probe
-    whether a given job id belongs to the admin key (or vice versa)."""
+    whether a given job id belongs to the admin key (or vice versa). Checks this worker's own
+    _scan_jobs first (fast, no network, and always authoritative when present -- the worker
+    running the job always writes here directly, same as before admin_jobs existed); only a miss
+    falls through to the admin_jobs mirror, for a poll that landed on a worker other than the one
+    running the job."""
     with _scan_jobs_lock:
         job = _scan_jobs.get(job_id)
-        if job is None or job["role"] != role:
-            return None
-        out = {k: job[k] for k in ("status", "pages_done", "pages_total", "message")}
-        if job["status"] == "done":
-            out["result"] = job["result"]
-        if job["status"] == "error":
-            out["error"] = job["error"]
-        return out
+        if job is not None:
+            if job["role"] != role:
+                return None
+            out = {k: job[k] for k in ("status", "pages_done", "pages_total", "message")}
+            if job["status"] == "done":
+                out["result"] = job["result"]
+            if job["status"] == "error":
+                out["error"] = job["error"]
+            return out
+    mirrored = _admin_job_mirror_get_sync("scan_job", job_id)
+    if mirrored is None:
+        return None
+    payload = mirrored["payload"]
+    if payload["role"] != role:
+        return None
+    out = {"status": mirrored["status"], "pages_done": payload["pages_done"],
+           "pages_total": payload["pages_total"], "message": payload["message"]}
+    if mirrored["status"] == "done":
+        out["result"] = payload["result"]
+    if mirrored["status"] == "error":
+        out["error"] = payload["error"]
+    return out
 
 @app.post("/admin/scan-pdf/job")
 def admin_scan_pdf_job(req: ScanPdfRequest, role: str = Depends(verify_admin_or_contractor_pdf), __: None = Depends(rate_limit(10, 300, by="ip"))):
@@ -14704,6 +15046,7 @@ def admin_scan_pdf_job(req: ScanPdfRequest, role: str = Depends(verify_admin_or_
                              mock_name=req.mock_name.strip() if req.layout == "mock_exam" else None)
     if processed_pdf_id is not None:
         _pdf_live_jobs[processed_pdf_id] = ("scan", job_id)
+        _admin_job_mirror_set_sync("pdf_live", str(processed_pdf_id), "live", {"kind": "scan", "job_id": job_id})
     return {"job_id": job_id, "pages_total": page_count, "processed_pdf_id": processed_pdf_id}
 
 @app.get("/admin/scan-pdf/job/{job_id}")
@@ -16307,8 +16650,9 @@ def _free_mock_positions(taken: set) -> list:
 # concurrent "Add question above/below" submissions for the same mock (confirmed live: without
 # this, both can pass the occupied-position check before either one's insert lands, creating two
 # rows at the same mock_position) can't both win the same free slot. Scoped per mock_name, not
-# global, so unrelated mocks are never blocked by each other. Same single-process-worker caveat as
-# _scan_jobs above -- this does not protect against two separate server processes/replicas.
+# global, so unrelated mocks are never blocked by each other. On its own this only protects one
+# worker process against itself -- _mock_db_lock (nested inside it below, see that function's own
+# comment) is what extends the same guarantee across several uvicorn workers.
 _mock_add_locks: dict = {}
 
 def _get_mock_add_lock(mock_name: str) -> asyncio.Lock:
@@ -16366,19 +16710,22 @@ async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str,
         item["has_diagram"] = True
     try:
         # Holds the position check and the insert together under one lock -- see
-        # _get_mock_add_lock's own comment for why this is needed.
+        # _get_mock_add_lock's own comment for why this is needed. _mock_db_lock is nested INSIDE
+        # it, not the other way round, so a single worker can never contend with itself for the
+        # DB-backed lease (see that function's own comment for why that makes it safe to add here).
         async with _get_mock_add_lock(name):
-            try:
-                existing = await _pyq_mock_rows(name)
-            except RuntimeError as e:
-                return {"error": str(e)}
-            if body.mock_position in _occupied_mock_positions(existing):
-                return {"error": f'Position {body.mock_position} is already used in "{name}". Choose a free position.'}
-            resp = await async_client.post(
-                f"{SUPABASE_URL}/rest/v1/pyq",
-                headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
-                json=item
-            )
+            async with _mock_db_lock(name):
+                try:
+                    existing = await _pyq_mock_rows(name)
+                except RuntimeError as e:
+                    return {"error": str(e)}
+                if body.mock_position in _occupied_mock_positions(existing):
+                    return {"error": f'Position {body.mock_position} is already used in "{name}". Choose a free position.'}
+                resp = await async_client.post(
+                    f"{SUPABASE_URL}/rest/v1/pyq",
+                    headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+                    json=item
+                )
         if resp.status_code >= 400:
             return {"error": resp.text}
         created = resp.json()[0]
@@ -16391,6 +16738,8 @@ async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str,
         if created.get("uploader_name") == CONTRACTOR_UPLOADER_NAME:
             asyncio.create_task(_log_pyq_upload(created["id"], CONTRACTOR_UPLOADER_NAME, _pyq_row_has_diagram(created)))
         return {"created": created}
+    except _MockLockBusy:
+        return {"error": f'"{name}" is busy right now -- another request is adding a question to it. Try again in a moment.'}
     except Exception as e:
         print(f"MOCK QUESTION ADD ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
@@ -16660,10 +17009,10 @@ def _pdf_row_interrupted_reason(row: dict, effective_status: str) -> Optional[st
         return None
     return "No activity for over 30 minutes." if row["status"] == "processing" else row.get("error_message")
 
-def _bare_pdf_row(row: dict) -> dict:
+async def _bare_pdf_row(row: dict) -> dict:
     """Used only when even the fallback per-PDF count queries raise -- still shows every row
     (filename/status/subject), just with counts genuinely unknown rather than wrong."""
-    effective_status = _effective_pdf_status(row)
+    effective_status = await _effective_pdf_status(row)
     return {
         **row,
         "status": effective_status,
@@ -16682,7 +17031,7 @@ async def _enrich_page(rows: list, stats_map: Optional[dict]) -> list:
                      "with_diagram": 0, "without_diagram": 0, "uploader_name": None}
 
     async def enrich_one(row):
-        effective_status = _effective_pdf_status(row)
+        effective_status = await _effective_pdf_status(row)
         if stats_map is not None:
             counts = dict(stats_map.get(row["filename"]) or _ZERO_COUNTS)
         else:
@@ -16727,7 +17076,7 @@ async def admin_processed_pdfs(force: bool = False, offset: int = 0, limit: int 
         pdfs = await _enrich_page(page, _PROCESSED_PDFS_CACHE["stats_map"])
         counts_unavailable = False
     except Exception:
-        pdfs = [_bare_pdf_row(r) for r in page]
+        pdfs = [await _bare_pdf_row(r) for r in page]
         counts_unavailable = True
     if role != "admin":
         # The contractor key gets this same list (for the Processed PDFs popup in its own
@@ -18395,17 +18744,21 @@ NCERT_CONTENT_ALL_PENDING_COST_CAP = 0.10  # DeepSeek spend cap for one whole al
 NCERT_CONTENT_ALL_PENDING_SECTION_CAP = 300  # section-count cap for one whole all-pending run
 
 # preview_id -> {class, subject, chapter_title, sections, flags, verify, pdf_bytes, edited,
-# created_at}. In-memory only (one worker today, same caveat as _scan_jobs/_admin_login_attempts
-# elsewhere in this file) -- gone on a restart/redeploy, past NCERT_CONTENT_PREVIEW_TTL_SECONDS, or
-# past NCERT_CONTENT_MAX_PREVIEW_SESSIONS concurrent previews, whichever comes first. This used to
-# mean Apply would hard-fail with "preview expired" in all of those cases even though the admin
-# page still holds every edited section in memory -- admin_ncert_content_apply below now treats
-# this dict as an optional cache (its pdf_bytes/verify let a *present* preview keep re-running the
-# PDF cross-check, same as always) and falls back to writing straight from the request body's own
-# class/subject/chapter_title/sections when the preview is gone, re-validating exactly as if it
-# still had it. Losing a pending preview is still never a data-correctness issue: nothing here is
-# written to disk/database, never logged, and it's gone the moment it's pruned, applied, or
-# evicted regardless.
+# created_at}. In-memory on whichever worker created it, plus a metadata-only mirror in admin_jobs
+# (kind="ncert_preview", everything here EXCEPT pdf_bytes -- see admin_jobs' own module comment:
+# it never holds large binary payloads, so the mirror alone can never serve a full preview/reverify
+# or replace pdf_bytes for verify_text_coverage) -- gone on a restart/redeploy, past
+# NCERT_CONTENT_PREVIEW_TTL_SECONDS, or past NCERT_CONTENT_MAX_PREVIEW_SESSIONS concurrent
+# previews, whichever comes first. This used to mean Apply would hard-fail with "preview expired"
+# in all of those cases even though the admin page still holds every edited section in memory --
+# admin_ncert_content_apply below now treats this dict as an optional cache (its pdf_bytes/verify
+# let a *present* preview keep re-running the PDF cross-check, same as always) and falls back to
+# writing straight from the request body's own class/subject/chapter_title/sections when the
+# preview is gone, re-validating exactly as if it still had it; admin_ncert_content_preview_edit
+# falls back to the admin_jobs mirror instead (no request-body fallback of its own -- see that
+# endpoint's own comment). Losing a pending preview (and its mirror) is still never a
+# data-correctness issue: nothing here is written to disk/database, never logged, and it's gone
+# the moment it's pruned, applied, or evicted regardless.
 _ncert_content_previews = {}
 
 def _prune_ncert_content_previews(now: float):
@@ -18418,6 +18771,28 @@ def _evict_oldest_ncert_content_preview_if_full():
     while len(_ncert_content_previews) >= NCERT_CONTENT_MAX_PREVIEW_SESSIONS:
         oldest_pid = min(_ncert_content_previews, key=lambda p: _ncert_content_previews[p]["created_at"])
         del _ncert_content_previews[oldest_pid]
+
+async def _mirror_ncert_preview(preview_id: str, preview: dict):
+    """Mirrors an NCERT content preview's metadata -- everything except pdf_bytes, which never
+    leaves whichever worker created it. Lets admin_ncert_content_preview_edit keep working (minus
+    the PDF cross-check -- see its own comment) when it lands on a different worker than the one
+    holding the full local preview."""
+    await _admin_job_mirror_set_async("ncert_preview", preview_id, "active", {
+        "class": preview["class"], "subject": preview["subject"], "chapter_title": preview["chapter_title"],
+        "sections": preview["sections"], "flags": preview["flags"], "pages": preview.get("pages"),
+        "extract_seconds": preview.get("extract_seconds"), "verify": preview.get("verify"),
+        "edited": preview.get("edited", False),
+    }, ttl_seconds=NCERT_CONTENT_PREVIEW_TTL_SECONDS)
+
+def _ncert_verify_unavailable_fallback() -> dict:
+    """Same placeholder verify shape admin_ncert_content_preview_edit has always returned when
+    verify_text_coverage itself raises -- reused for the "no pdf_bytes available on this worker"
+    case too, since both mean the same thing to the caller: no PDF cross-check this time."""
+    return {
+        "status": "FAIL", "summary": "Could not run the text cross-check.",
+        "total_words": 0, "kept_words": 0, "coverage_pct": 0.0, "word_diff": 0, "word_diff_pct": 0.0,
+        "dropped_lines_count": 0, "differences": [], "counts": {"real": 0, "harmless": 0, "informational": 0, "by_type": {}},
+    }
 
 def _invalidate_ncert_content_sections_cache():
     """Forces the next /chat's NCERT-section picker to re-read ncert_sections instead of serving
@@ -18857,6 +19232,7 @@ async def admin_ncert_content_preview(request: Request, _: None = Depends(verify
         "pages": result["pages"], "extract_seconds": result["extract_seconds"], "verify": None,
         "pdf_bytes": pdf_bytes, "edited": False,
     }
+    await _mirror_ncert_preview(preview_id, _ncert_content_previews[preview_id])
     avg_section_cost = await _ncert_avg_section_cost()
     estimated_cost = round(result["section_count"] * avg_section_cost, 4)
     return {
@@ -19313,6 +19689,7 @@ async def admin_ncert_content_preview_reverify(request: Request, _: None = Depen
     _apply_verify_decisions(verify, decided_keys)
     if preview:
         preview["verify"] = verify
+        await _mirror_ncert_preview(preview_id, preview)
     return {"preview_id": preview_id, "verify": verify}
 
 
@@ -19338,32 +19715,41 @@ async def admin_ncert_content_preview_edit(request: Request, _: None = Depends(v
     now = time.time()
     _prune_ncert_content_previews(now)
     preview = _ncert_content_previews.get(preview_id)
+    has_pdf_bytes = bool(preview)
     if not preview:
-        return {"error": "This preview has expired or was not found. Upload and preview the PDF again."}
+        # Not on THIS worker -- try the admin_jobs mirror (see _mirror_ncert_preview) before
+        # giving up. The mirror never carries pdf_bytes (admin_jobs never holds large binary
+        # payloads -- see its own module comment), so an edit recovered this way still applies to
+        # the current sections, just with the PDF cross-check skipped below, same degraded shape
+        # the `except` branch already returns when verify_text_coverage itself fails.
+        mirrored = await _admin_job_mirror_get_async("ncert_preview", preview_id)
+        if not mirrored:
+            return {"error": "This preview has expired or was not found. Upload and preview the PDF again."}
+        preview = dict(mirrored["payload"])
 
     new_sections, err = _apply_section_edit_action(preview["sections"], action, index, heading, text)
     if err:
         return {"error": err}
 
     flags = ncert_ingest_core_mod.validate_sections(new_sections)
-    verify = None
-    try:
-        loop = asyncio.get_event_loop()
-        verify = await loop.run_in_executor(
-            None, ncert_verify_mod.verify_text_coverage, preview["pdf_bytes"], _sections_for_verify(new_sections), True,
-        )
-    except Exception as e:
-        print(f"ADMIN NCERT CONTENT PREVIEW EDIT ERROR: {e}", flush=True)
-        verify = {
-            "status": "FAIL", "summary": "Could not run the text cross-check.",
-            "total_words": 0, "kept_words": 0, "coverage_pct": 0.0, "word_diff": 0, "word_diff_pct": 0.0,
-            "dropped_lines_count": 0, "differences": [], "counts": {"real": 0, "harmless": 0, "informational": 0, "by_type": {}},
-        }
+    if has_pdf_bytes:
+        try:
+            loop = asyncio.get_event_loop()
+            verify = await loop.run_in_executor(
+                None, ncert_verify_mod.verify_text_coverage, preview["pdf_bytes"], _sections_for_verify(new_sections), True,
+            )
+        except Exception as e:
+            print(f"ADMIN NCERT CONTENT PREVIEW EDIT ERROR: {e}", flush=True)
+            verify = _ncert_verify_unavailable_fallback()
+    else:
+        verify = _ncert_verify_unavailable_fallback()
 
     preview["sections"] = new_sections
     preview["flags"] = flags
     preview["verify"] = verify
     preview["edited"] = True
+    if not has_pdf_bytes:
+        await _mirror_ncert_preview(preview_id, preview)
 
     words = sum(len((s.get("text") or "").split()) for s in new_sections)
     return {
@@ -19858,6 +20244,7 @@ async def admin_ncert_content_apply(request: Request, _: None = Depends(verify_a
 
     if preview:
         del _ncert_content_previews[preview_id]
+    await _admin_job_mirror_delete_async("ncert_preview", preview_id)
     _invalidate_ncert_content_sections_cache()
 
     verify_to_log = dict(verify) if verify else None
@@ -19997,4 +20384,21 @@ if __name__ == "__main__":
     # timeout_graceful_shutdown: on SIGTERM (a Railway deploy replacing this instance), uvicorn
     # stops accepting new connections but gives in-flight requests -- including a long-running
     # streaming /chat answer -- up to this many seconds to finish before it force-closes them.
-    uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False, timeout_graceful_shutdown=25)
+    #
+    # UVICORN_WORKERS unset or "1" (the default -- nothing on Railway sets this today): behavior
+    # is byte-for-byte what it always was, passing the already-built `app` object straight to
+    # uvicorn.run. Above 1, uvicorn needs an import string ("server:app") instead -- it re-imports
+    # the module once per worker subprocess, which a live object can't be handed across -- and
+    # every in-memory store this file has (_scan_jobs, _mock_add_locks, the rate limiter, etc.)
+    # becomes per-worker; see create_admin_jobs_and_locks.sql and this file's own "Multi-worker
+    # shared admin job/lock state" section for which of those are made safe for that, and which
+    # (the rate limiter, the duplicate-request guard) are deliberately left per-worker.
+    try:
+        workers = int(os.environ.get("UVICORN_WORKERS") or "1")
+    except ValueError:
+        workers = 1
+    if workers > 1:
+        uvicorn.run("server:app", host="0.0.0.0", port=port, proxy_headers=False,
+                    timeout_graceful_shutdown=25, workers=workers)
+    else:
+        uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False, timeout_graceful_shutdown=25)

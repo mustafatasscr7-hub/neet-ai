@@ -305,28 +305,31 @@ def client(fake):
 # ---------------------------------------------------------------- unit tests (no HTTP)
 def test_effective_status():
     print("\n# _effective_pdf_status: processing/failed -> interrupted only when actually stuck")
+    # _effective_pdf_status is async (it may fall through to the admin_jobs mirror on a
+    # _pdf_live_jobs miss -- see server.py's own comment) -- asyncio.run per call, same pattern
+    # test_repair_stuck_processed_pdfs below already uses for _repair_stuck_processed_pdfs.
     fresh_processing = pdf_row(1, "a.pdf", "processing", age_minutes=5)
-    check("fresh 'processing' (5 min) stays processing", server._effective_pdf_status(fresh_processing) == "processing")
+    check("fresh 'processing' (5 min) stays processing", asyncio.run(server._effective_pdf_status(fresh_processing)) == "processing")
 
     stale_no_job = pdf_row(2, "b.pdf", "processing", age_minutes=45)
-    check("stale 'processing' (45 min), no live job -> interrupted", server._effective_pdf_status(stale_no_job) == "interrupted")
+    check("stale 'processing' (45 min), no live job -> interrupted", asyncio.run(server._effective_pdf_status(stale_no_job)) == "interrupted")
 
     stale_with_job = pdf_row(3, "c.pdf", "processing", age_minutes=45)
     server._pdf_live_jobs[3] = ("scan", "job-3")
     server._scan_jobs["job-3"] = {"status": "running"}
-    check("stale 'processing' WITH a live job -> stays processing", server._effective_pdf_status(stale_with_job) == "processing")
+    check("stale 'processing' WITH a live job -> stays processing", asyncio.run(server._effective_pdf_status(stale_with_job)) == "processing")
     server._scan_jobs["job-3"] = {"status": "done"}
-    check("same row once its job finished -> interrupted", server._effective_pdf_status(stale_with_job) == "interrupted")
+    check("same row once its job finished -> interrupted", asyncio.run(server._effective_pdf_status(stale_with_job)) == "interrupted")
     check("_pdf_job_is_live prunes the finished entry", 3 not in server._pdf_live_jobs)
 
     marked_failed = pdf_row(4, "d.pdf", "failed", error_message="Interrupted: the server restarted while this PDF was still processing.")
-    check("startup-repair-written 'failed' shows as interrupted", server._effective_pdf_status(marked_failed) == "interrupted")
+    check("startup-repair-written 'failed' shows as interrupted", asyncio.run(server._effective_pdf_status(marked_failed)) == "interrupted")
 
     real_failure = pdf_row(5, "e.pdf", "failed", error_message="Claude Vision returned malformed JSON")
-    check("a genuine scan failure stays failed", server._effective_pdf_status(real_failure) == "failed")
+    check("a genuine scan failure stays failed", asyncio.run(server._effective_pdf_status(real_failure)) == "failed")
 
     completed = pdf_row(6, "f.pdf", "completed")
-    check("completed stays completed", server._effective_pdf_status(completed) == "completed")
+    check("completed stays completed", asyncio.run(server._effective_pdf_status(completed)) == "completed")
 
 
 def test_repair_stuck_processed_pdfs():
