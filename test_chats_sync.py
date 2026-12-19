@@ -20,7 +20,9 @@ import sys
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 
 _passed = []
@@ -61,6 +63,25 @@ class FakeSupabase:
             matches.sort(key=lambda r: r["updated_at"], reverse=True)
             return httpx.Response(200, json=matches)
         return httpx.Response(200, json=[])
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_chats_sync.py`'s __main__ below) also run under plain `pytest`, without changing the
+# tests or __main__ themselves.
+@pytest.fixture
+def fake():
+    before = len(_failed)
+    f = FakeSupabase()
+    yield f
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture
+def client(fake):
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
+    server._rate_buckets.clear()
+    server._rate_windows.clear()
+    return TestClient(server.app)
 
 
 def auth(token):

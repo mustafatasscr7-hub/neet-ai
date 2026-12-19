@@ -20,7 +20,9 @@ import sys
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 
 _passed = []
@@ -117,6 +119,24 @@ class KeyPointsColumnMissingSupabase:
                 self.rows[uid] = existing
                 return httpx.Response(201, json=[existing])
         return httpx.Response(200, json=[])
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_me_settings.py`'s __main__ below) also run under plain `pytest`. Picks the same backend
+# per test that __main__ already hard-codes by call order -- here keyed by test name instead --
+# so nothing about the tests themselves or __main__ needs to change.
+@pytest.fixture
+def client(request):
+    if request.node.name == "test_missing_table":
+        backend = MissingTableSupabase()
+    elif request.node.name == "test_key_points_column_missing":
+        backend = KeyPointsColumnMissingSupabase()
+    else:
+        backend = FakeSupabase()
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(backend.handle))
+    before = len(_failed)
+    yield TestClient(server.app)
+    assert_no_new_check_failures(_failed, before)
 
 
 def auth(token):

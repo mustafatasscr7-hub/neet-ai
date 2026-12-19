@@ -18,7 +18,9 @@ from contextlib import redirect_stdout
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -124,6 +126,27 @@ def reset():
     server._rate_buckets.clear()
     server._rate_windows.clear()
     server._chat_upload_url_cache.clear()
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_chat_uploads_private.py`'s __main__ below) also run under plain `pytest`, without
+# changing the tests or __main__ themselves. Function-scoped is safe -- each test already
+# resets/overwrites whatever fake.objects/fake.chats state it needs at its own start (the
+# distinct HEX[n] ranges between tests are just shared-instance hygiene, not a real dependency
+# on an earlier test's data). The async_client wiring lives on `fake` itself (not `client`) --
+# test_refetch below takes only `fake`, and still needs server.async_client pointed at it.
+@pytest.fixture
+def fake():
+    before = len(_failed)
+    f = FakeSupabase()
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(f.handle))
+    yield f
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture
+def client(fake):
+    return TestClient(server.app)
 
 
 # ---------------------------------------------------------------- tests

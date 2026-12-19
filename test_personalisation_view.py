@@ -19,7 +19,9 @@ import sys
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 
 _passed = []
@@ -83,6 +85,19 @@ class FakeSupabase:
 
 def auth(token):
     return {"Authorization": f"Bearer {token}", "X-Real-IP": "203.0.113.30"}
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_personalisation_view.py`'s __main__ below) also run under plain `pytest`, without
+# changing the tests or __main__ themselves. FakeSupabase here is static/read-only (no per-test
+# state to isolate), so function-scoped is trivially safe.
+@pytest.fixture
+def client():
+    before = len(_failed)
+    fake = FakeSupabase()
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
+    yield TestClient(server.app)
+    assert_no_new_check_failures(_failed, before)
 
 
 def test_logged_out(client):

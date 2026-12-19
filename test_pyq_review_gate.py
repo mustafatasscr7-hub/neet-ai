@@ -34,7 +34,9 @@ from datetime import datetime, timedelta, timezone
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 
 _passed = []
@@ -249,6 +251,43 @@ def ids_of(rows):
 
 def visible_ids(fake):
     return {r["id"] for r in fake.tables["pyq"] if r["review_status"] == "approved" and r["is_active"]}
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_pyq_review_gate.py`'s main() below) also run under plain `pytest`, without changing the
+# tests or main() themselves. module-scoped (not function-scoped) because, exactly like main(),
+# test_student_paths/test_uploads/test_review_flow/test_warnings_and_summary all run against the
+# one seeded fake/client main() builds once -- a fresh fake per test would change what later
+# tests see (e.g. test_uploads' own uploads landing in the same seeded Biology chapter).
+@pytest.fixture(scope="module")
+def _seeded():
+    before = len(_failed)
+    f = FakeSupabase()
+    h = seed(f)
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(f.handle))
+    server.ADMIN_PASSWORD = ADMIN_KEY
+    server.CONTRACTOR_PDF_KEY = CONTRACTOR_KEY
+
+    async def fake_embedding(text):
+        return [0.1] * 4
+    server.get_embedding = fake_embedding
+    yield f, h
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture(scope="module")
+def fake(_seeded):
+    return _seeded[0]
+
+
+@pytest.fixture(scope="module")
+def hidden(_seeded):
+    return _seeded[1]
+
+
+@pytest.fixture(scope="module")
+def client(fake):
+    return TestClient(server.app)
 
 
 # ---------------------------------------------------------------- student paths

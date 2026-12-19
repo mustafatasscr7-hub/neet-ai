@@ -35,7 +35,9 @@ import sys
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 
 _passed = []
@@ -211,6 +213,24 @@ def reset(fake):
     # number, not real throttling behavior) deliberately never calls reset(), so it's unaffected.
     server._rate_buckets.clear()
     server._rate_windows.clear()
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_chat_shares.py`'s __main__ below) also run under plain `pytest`, without changing the
+# tests or __main__ themselves. Function-scoped is safe -- every test that needs clean state
+# already calls reset(fake) itself at the start (see reset()'s own comment on why that matters).
+@pytest.fixture
+def fake():
+    before = len(_failed)
+    f = FakeSupabase()
+    yield f
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture
+def client(fake):
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
+    return TestClient(server.app)
 
 
 def test_unauthenticated(client):

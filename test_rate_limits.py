@@ -18,7 +18,9 @@ import uuid
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi import Depends
 from fastapi.testclient import TestClient
 
@@ -145,6 +147,25 @@ async def _t_item(item_id: int, _: None = Depends(server.rate_limit(3, 60))):
 
 def codes(client, n, method, path, headers_fn):
     return [client.request(method, path, headers=headers_fn(i)).status_code for i in range(n)]
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_rate_limits.py`'s __main__ below) also run under plain `pytest`, without changing the
+# tests or __main__ themselves. reset() here (rather than once globally, as __main__ does) gives
+# each test a clean rate-limit state regardless of pytest's own run order.
+@pytest.fixture
+def fake():
+    before = len(_failed)
+    f = FakeSupabase()
+    yield f
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture
+def client(fake):
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
+    reset()
+    return TestClient(server.app)
 
 
 # ---------------------------------------------------------------- tests

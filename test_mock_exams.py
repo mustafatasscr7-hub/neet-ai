@@ -21,7 +21,9 @@ from datetime import datetime, timezone
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 
 server.ADMIN_PASSWORD = "test-admin-key"  # pragma: allowlist secret -- ADMIN_PASSWORD has no hardcoded default anymore
@@ -179,6 +181,27 @@ def admin_post(client, path, body, key=None):
 def status_for(client, mock_name):
     data = admin_get(client, "/admin/mock-exams-status").json()
     return next(m for m in data["mocks"] if m["mock_name"] == mock_name)
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_mock_exams.py`'s __main__ below) also run under plain `pytest`, without changing the
+# tests or __main__ themselves. module-scoped (not function-scoped) -- unlike most other files
+# here, these tests build on each other's state across the whole run (test_isolation_from_pyq_bank
+# at the bottom checks the mock rows earlier tests already inserted into fake.tables["pyq"], the
+# same way __main__ runs them all against one shared fake/client), so a fresh fake per test would
+# make it see nothing to check.
+@pytest.fixture(scope="module")
+def fake():
+    before = len(_failed)
+    f = FakeSupabase()
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(f.handle))
+    yield f
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture(scope="module")
+def client(fake):
+    return TestClient(server.app)
 
 
 # ---------------------------------------------------------------- admin: readiness + publish

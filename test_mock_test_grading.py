@@ -20,7 +20,9 @@ from datetime import datetime, timedelta, timezone
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 
 _passed = []
@@ -202,6 +204,33 @@ def start(client, body, headers=AUTH_A):
 
 def submit(client, attempt_id, question_ids, answers, headers=AUTH_A):
     return client.post(f"/mock-tests/attempts/{attempt_id}/submit", json={"question_ids": question_ids, "answers": answers}, headers=headers)
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_mock_test_grading.py`'s __main__ below) also run under plain `pytest`, without changing
+# the tests or __main__ themselves. Function-scoped is safe -- every test seeds its own fresh
+# question bank and only ever checks attempts/results it created itself this same test. `started`
+# mirrors __main__'s own `started = test_start(tc, fake)` -- test_submit needs the same attempts
+# test_start creates, so its fixture runs test_start's body once more as its setup step, against
+# the SAME fake/client test_submit itself gets (test_start also still runs as its own test item).
+@pytest.fixture
+def fake():
+    before = len(_failed)
+    f = FakeSupabase()
+    seed(f)
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(f.handle))
+    yield f
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture
+def client(fake):
+    return TestClient(server.app)
+
+
+@pytest.fixture
+def started(client, fake):
+    return test_start(client, fake)
 
 
 # ---------------------------------------------------------------- tests

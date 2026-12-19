@@ -19,7 +19,9 @@ import sys
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
@@ -75,6 +77,17 @@ def railway_today(spoof=None):
 def railway_append(spoof, real=REAL):
     # 2024-style edge: client's own X-Forwarded-For kept in front of what the edge appends.
     return [("X-Real-IP", real), ("X-Forwarded-For", f"{spoof}, {real}, {EDGE}")]
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_client_ip.py`'s __main__ below) also run under plain `pytest`, without changing the tests
+# or __main__ themselves. No Supabase mock needed here -- each test already clears its own
+# relevant in-memory state at both ends (see server._admin_login_attempts/_rate_buckets above).
+@pytest.fixture
+def client():
+    before = len(_failed)
+    yield TestClient(server.app)
+    assert_no_new_check_failures(_failed, before)
 
 
 def test_helper_positions():

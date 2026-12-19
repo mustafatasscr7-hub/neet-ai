@@ -36,7 +36,9 @@ import time
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fitz
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 from test_processed_pdfs_list import FakeSupabase, FakeSyncRequests, pdf_row, ADMIN, CONTRACTOR, ADMIN_KEY, CONTRACTOR_KEY
 
@@ -82,6 +84,24 @@ def setup(fake):
 
 def get_pdf_row(fake, processed_pdf_id):
     return next(r for r in fake.tables["processed_pdfs"] if r["id"] == processed_pdf_id)
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_processed_pdf_scan_stats.py`'s main() below) also run under plain `pytest`, without
+# changing the tests or main() themselves. Function-scoped is safe here -- every test already
+# resets fake.tables["processed_pdfs"] itself at the start, same as setup() resetting the rest.
+@pytest.fixture
+def fake():
+    before = len(_failed)
+    f = FakeSupabase()
+    setup(f)
+    yield f
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture
+def client(fake):
+    return TestClient(server.app)
 
 
 def test_scanned_layout_writes_cost(client, fake):

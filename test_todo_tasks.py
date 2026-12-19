@@ -13,7 +13,9 @@ import sys
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 
 _passed = []
@@ -84,6 +86,24 @@ class FakeSupabase:
 
 def auth(token):
     return {"Authorization": f"Bearer {token}", "X-Real-IP": "203.0.113.20"}
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_todo_tasks.py`'s __main__ below) also run under plain `pytest`, without changing the
+# tests or __main__ themselves. Function-scoped is safe -- each test already uses its own user
+# id(s), so a fresh fake per test changes nothing any test actually checks.
+@pytest.fixture
+def fake():
+    before = len(_failed)
+    f = FakeSupabase()
+    yield f
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture
+def client(fake):
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
+    return TestClient(server.app)
 
 
 def test_free_plan_gate(client):

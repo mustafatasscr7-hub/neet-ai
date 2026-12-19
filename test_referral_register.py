@@ -12,7 +12,9 @@ import sys
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 
 _passed = []
@@ -61,6 +63,23 @@ def register(client, body, token=None):
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return client.post("/referral/register", json=body, headers=headers)
+
+
+# pytest-only: lets this same test_ function (written for, and still runnable via, `python
+# test_referral_register.py`'s __main__ below) also run under plain `pytest`, without changing
+# the test or __main__ itself.
+@pytest.fixture
+def fake():
+    before = len(_failed)
+    f = FakeSupabase()
+    yield f
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture
+def client(fake):
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
+    return TestClient(server.app)
 
 
 def test_register(client, fake):

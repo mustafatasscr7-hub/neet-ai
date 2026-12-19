@@ -21,7 +21,9 @@ from datetime import datetime, timedelta, timezone
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 
 _passed = []
@@ -282,6 +284,24 @@ def setup(fake):
     server._pdf_live_jobs.clear()
     server._scan_jobs.clear()
     server._PROCESSED_PDFS_CACHE.update({"at": 0.0, "base_rows": None, "gaps": None, "stats_map": None})
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_processed_pdfs_list.py`'s main() below) also run under plain `pytest`, without changing
+# the tests or main() themselves. Function-scoped is safe here -- every HTTP test already resets
+# its own fake.tables and _PROCESSED_PDFS_CACHE at the start, same as setup() resetting the rest.
+@pytest.fixture
+def fake():
+    before = len(_failed)
+    f = FakeSupabase()
+    setup(f)
+    yield f
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture
+def client(fake):
+    return TestClient(server.app)
 
 
 # ---------------------------------------------------------------- unit tests (no HTTP)

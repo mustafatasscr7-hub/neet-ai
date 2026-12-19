@@ -18,7 +18,9 @@ import sys
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import httpx
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from fastapi.testclient import TestClient
 from test_pyq_review_gate import CHAPTER, FakeSupabase, pyq_row
 
@@ -53,6 +55,38 @@ def seed(fake, n=47):
     fake.tables["pyq"].append(pyq_row(subject="Biology", chapter="Human Health and Disease", language="en"))
     fake.tables["pyq"].append(pyq_row("pending", subject="Biology", chapter=CHAPTER, uploaded_by="contractor", language="en"))
     return n
+
+
+# pytest-only: lets these same test_ functions (written for, and still runnable via, `python
+# test_pyq_browse_pagination.py`'s main() below) also run under plain `pytest`, without changing
+# the tests or main() themselves. module-scoped (not the usual function scope) because, exactly
+# like main(), every test here shares the one seeded chapter -- re-seeding per test would make
+# test_default_shape_unchanged's hardcoded len()==47 and the other tests' totals wrong.
+@pytest.fixture(scope="module")
+def _seeded():
+    before = len(_failed)
+    f = FakeSupabase()
+    count = seed(f)
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(f.handle))
+    yield f, count
+    # Module-scoped, so this only fires once, after all 5 tests in this file have run -- same
+    # aggregate-at-the-end reporting shape as main()'s own print(f"{passed} passed...") below.
+    assert_no_new_check_failures(_failed, before)
+
+
+@pytest.fixture(scope="module")
+def fake(_seeded):
+    return _seeded[0]
+
+
+@pytest.fixture(scope="module")
+def n(_seeded):
+    return _seeded[1]
+
+
+@pytest.fixture(scope="module")
+def client(fake):
+    return TestClient(server.app)
 
 
 def test_default_shape_unchanged(client):
