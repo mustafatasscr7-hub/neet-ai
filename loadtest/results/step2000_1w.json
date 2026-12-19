@@ -1,0 +1,61 @@
+{
+  "label": "step2000_1w",
+  "concurrency": 2000,
+  "duration_s": 120.0,
+  "ramp_s": 25.0,
+  "wall_s": 222.55583870003466,
+  "requests": {
+    "chat": 1009,
+    "read": 2520,
+    "pyq": 105
+  },
+  "total_requests": 3634,
+  "total_errors": 571,
+  "error_rate_pct": 15.712713263621353,
+  "errors_by_type": {
+    "read:ConnectError": 200,
+    "chat:ConnectError": 57,
+    "read:ReadError": 1,
+    "chat:timeout": 232,
+    "read:RemoteProtocolError": 4,
+    "read:timeout": 71,
+    "pyq:ConnectError": 6
+  },
+  "status_counts": {
+    "pyq:200": 99,
+    "chat:200": 720,
+    "read:200": 2244
+  },
+  "chat_ttfb_ms": {
+    "p50": 77185.02350000199,
+    "p95": 132094.19249999337,
+    "p99": 143111.01590003818,
+    "n": 720,
+    "mean": 74490.62738930742
+  },
+  "read_ms": {
+    "p50": 53170.6225000089,
+    "p95": 97199.5744999731,
+    "p99": 116565.145200002,
+    "n": 2244
+  },
+  "pyq_ms": {
+    "p50": 5673.160300008021,
+    "p95": 71271.52980002575,
+    "n": 99
+  },
+  "health_ping_ms": {
+    "p50": 157.11749996989965,
+    "p95": 1998.7127999775112,
+    "p99": 3384.429099969566,
+    "n": 224
+  },
+  "resource": {
+    "cpu_percent_mean": 99.10720720720721,
+    "cpu_percent_max": 101.7,
+    "rss_mb_mean": 415.6022311373874,
+    "rss_mb_max": 486.4453125,
+    "process_count_max": 1,
+    "samples_n": 111
+  }
+}
