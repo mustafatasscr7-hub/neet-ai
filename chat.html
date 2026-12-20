@@ -2941,6 +2941,11 @@
     let pendingSidebarSave = null;
     let isLoggedIn = false;
     let userPlan = 'free'; // kept in sync by refreshUsageBanner() whenever it re-fetches user_plan
+    // The plan's real PDF attachment limits (max_mb/max_pages), from server.py's own PDF_LIMITS --
+    // never hardcoded here. Kept in sync by refreshUsageBanner() alongside userPlan; null until its
+    // first real fetch resolves, so addPdfFile's own check below simply skips the plan-limit check
+    // (never blocks an attach) until a real number is actually known.
+    let pdfLimits = null;
 
     chatWindow.addEventListener('scroll', function() {
       const atBottom = chatWindow.scrollHeight - chatWindow.scrollTop - chatWindow.clientHeight < 50;
@@ -3393,6 +3398,12 @@ let selectedImages = [];
     // settles -- drives the composer card's spinner/error look in renderAttachmentPreview. Never
     // blocks sending either way (see uploadChatPdfForPersistence's own comment); purely cosmetic.
     let selectedPDFStatus = null;
+    // Non-null (a human-readable message) when this PDF must NOT be sent at all -- over the
+    // student's own plan limit (checked against pdfLimits, real numbers, never hardcoded), or
+    // pdf.js itself couldn't read it (corrupted/password-protected). Unlike selectedPDFStatus
+    // above, this DOES block Send (see sendMessage's own early guard) -- the card still shows it
+    // via the same error look, with Remove as the only way forward.
+    let selectedPDFRejectedReason = null;
     // Kicked off the moment a PDF is attached (see the pdfInput change handler below), same
     // timing as each image's own entry.uploadPromise -- resolves to a Storage URL or null.
     let selectedPDFUploadPromise = null;
@@ -3924,6 +3935,16 @@ let selectedImages = [];
     // Shared by the pdfInput 'change' handler below, pasting a PDF into the composer and
     // dropping one onto the chat area -- same validation, same composer card, same upload
     // kickoff no matter how the file arrived.
+    //
+    // Real numbers, from pdfLimits (server.py's own PDF_LIMITS, fetched by refreshUsageBanner --
+    // never hardcoded here). null (not yet known) never blocks -- the server's own validate_pdf_
+    // limits still enforces this authoritatively either way, same as before this check existed.
+    function pdfOverLimitMessage(sizeBytes, pages) {
+      if (!pdfLimits) return null;
+      if (sizeBytes > pdfLimits.max_mb * 1024 * 1024) return t('chat', 'pdfOverSizeLimit').replace('{size}', localizeNum(pdfLimits.max_mb));
+      if (typeof pages === 'number' && pages > pdfLimits.max_pages) return t('chat', 'pdfOverPageLimit').replace('{pages}', localizeNum(pdfLimits.max_pages));
+      return null;
+    }
     function addPdfFile(file) {
       // accept=".pdf" on the input already steers the OS picker, but nothing stopped a renamed
       // non-PDF file or an oversized one from getting this far -- both now fail fast, client-side,
@@ -3945,6 +3966,11 @@ let selectedImages = [];
         selectedPDFPages = null;
         selectedPDFMetaPending = true;
         selectedPDFThumbLocalUrl = null;
+        // The size half of the plan-limit check is known synchronously, before any upload or
+        // page-count extraction -- the page-count half (below, once extraction resolves) is the
+        // only one that can't be. A rejected PDF still gets attached (so its card -- and the
+        // reason -- stays visible with Remove), just never sent: see sendMessage's own guard.
+        selectedPDFRejectedReason = pdfOverLimitMessage(file.size, null);
         renderAttachmentPreview();
         // Captures the exact data URL this upload is for -- if the student removes/replaces the
         // attachment before this settles, selectedPDF has already moved on and this stale result
@@ -3964,6 +3990,13 @@ let selectedImages = [];
             selectedPDFPages = preview ? preview.pages : null;
             selectedPDFMetaPending = false;
             selectedPDFThumbLocalUrl = preview ? preview.thumbDataUrl : null;
+            // preview is null when pdf.js itself couldn't open the file at all -- corrupted,
+            // password-protected, or otherwise unreadable. Never silently sent as before: the
+            // server would only fail confusingly later, deep inside the Gemini call. The
+            // size-based rejection above always wins if both apply (it already blocked Send).
+            if (!selectedPDFRejectedReason) {
+              selectedPDFRejectedReason = preview ? pdfOverLimitMessage(file.size, preview.pages) : t('chat', 'pdfUnreadable');
+            }
             renderAttachmentPreview();
           }
           return preview;
@@ -4123,7 +4156,12 @@ let selectedImages = [];
       const otherContainer = document.getElementById(onWelcome ? 'attachment-preview-inner' : 'welcome-attachment-preview-inner');
       if (otherContainer) otherContainer.innerHTML = '';
       container.innerHTML = '';
-      if (selectedImages.length === 0 && !selectedPDF) { container.style.display = 'none'; return; }
+      if (selectedImages.length === 0 && !selectedPDF) {
+        container.style.display = 'none';
+        // Nothing left that could be rejected -- same guard as the real re-sync point below.
+        if (!isStreaming && !sendInProgress) sendBtn.disabled = false;
+        return;
+      }
       container.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 0;flex-wrap:wrap;' + (onWelcome ? 'width:100%;' : '');
 
       selectedImages.forEach((img, i) => {
@@ -4137,12 +4175,23 @@ let selectedImages = [];
       });
 
       if (selectedPDF) {
+        // selectedPDFRejectedReason always wins over selectedPDFStatus -- a rejected PDF (over
+        // the plan limit, or unreadable) shows that reason, in the same error look, regardless of
+        // whether its (irrelevant at that point) Storage upload separately succeeded or failed.
         container.appendChild(buildPdfCardEl({
-          name: selectedPDFName, size: selectedPDFSize, status: selectedPDFStatus,
+          name: selectedPDFName, size: selectedPDFSize,
+          status: selectedPDFRejectedReason ? 'error' : selectedPDFStatus,
+          errorMessage: selectedPDFRejectedReason || undefined,
           pages: selectedPDFPages, pagesPending: selectedPDFMetaPending, thumbRef: selectedPDFThumbLocalUrl,
           onRemove: removePdfAttachment
         }));
       }
+      // A rejected PDF must never be sendable -- see sendMessage's own early guard for the actual
+      // functional block; this is just its visible counterpart, kept in sync on every render
+      // rather than only at attach time (Remove needs to re-enable it again immediately). Guarded
+      // on !isStreaming/!sendInProgress so this never fights that unrelated, already-existing
+      // disabled state (set/cleared around the send itself, elsewhere in this file).
+      if (!isStreaming && !sendInProgress) sendBtn.disabled = !!selectedPDFRejectedReason;
 
       if (!isPro() && selectedImages.length >= maxImages()) {
         const notice = document.createElement('span');
@@ -4163,6 +4212,7 @@ let selectedImages = [];
       selectedPDFName = null;
       selectedPDFSize = null;
       selectedPDFStatus = null;
+      selectedPDFRejectedReason = null;
       selectedPDFUploadPromise = null;
       selectedPDFPages = null;
       selectedPDFMetaPending = false;
@@ -4178,6 +4228,7 @@ let selectedImages = [];
       selectedPDFName = null;
       selectedPDFSize = null;
       selectedPDFStatus = null;
+      selectedPDFRejectedReason = null;
       selectedPDFUploadPromise = null;
       selectedPDFPages = null;
       selectedPDFMetaPending = false;
@@ -9856,6 +9907,7 @@ function plainTextFromMarkdown(text) {
           const res = await fetch(`${API_BASE}/guest-usage-status`);
           const data = await res.json();
           applyUsageDisplay(data.tokens_used || 0, data.budget || DAILY_TOKEN_BUDGET_GUEST, 'guest', data.retry_after_seconds);
+          if (data.pdf_limits) pdfLimits = data.pdf_limits;
         } catch (e) {
           warningEl.style.display = 'none'; limitEl.style.display = 'none'; setSendEnabled(true);
         }
@@ -9883,6 +9935,7 @@ function plainTextFromMarkdown(text) {
             headers: { 'Authorization': `Bearer ${session.access_token}` }
           });
           const data = await res.json();
+          if (data.pdf_limits) pdfLimits = data.pdf_limits;
           applyUsageDisplay(data.today.tokens_used, data.today.budget, userPlan, data.today.blocked ? data.today.reset_in_seconds : null);
           // Pro-only pre-warning at 80%+, strictly separate from #limitBanner's 100% hard stop
           // above (applyUsageDisplay already handles that one via data.today.blocked) -- Max is
@@ -9915,6 +9968,7 @@ function plainTextFromMarkdown(text) {
           headers: { 'Authorization': `Bearer ${session.access_token}` }
         });
         const data = await res.json();
+        if (data.pdf_limits) pdfLimits = data.pdf_limits;
         applyUsageDisplay(data.today.tokens_used, data.today.budget, 'free', data.today.blocked ? data.today.reset_in_seconds : null);
       } catch (e) {
         warningEl.style.display = 'none'; limitEl.style.display = 'none'; setSendEnabled(true);
@@ -9942,6 +9996,9 @@ function plainTextFromMarkdown(text) {
       // per that feature's spec.
       if (!text && activeQuotes.length > 0 && activeQuotes.some(function(q) { return q.mode !== 'pyq_doubt' && q.mode !== 'pyq_question'; })) text = 'Please explain this.';
       if (!text && selectedImages.length === 0 && !selectedPDF) { flashEmptySendCue(); return; }
+      // Over the plan's limit, or unreadable -- never actually sent (see addPdfFile's own
+      // comment); the card's visible disabled state above is cosmetic, this is the real guard.
+      if (selectedPDFRejectedReason) { flashEmptySendCue(); return; }
 
       sendInProgress = true;
       sendBtn.disabled = true;
@@ -10396,6 +10453,25 @@ function plainTextFromMarkdown(text) {
           const m = currentConversation[idx];
           if (m && m.role === 'ai' && m.runningSummary) { runningSummary = m.runningSummary; break; }
         }
+        // Every PDF still active anywhere in this chat, not just the last couple of exchanges the
+        // sliding `history` above carries -- see server.py's ChatPdfHistoryEntry for why a PDF
+        // attached several exchanges back must still reach the model on every later turn, not
+        // just the 4-message window. currentConversation[historyLen] is THIS turn's own question
+        // (true for a fresh send, a Retry and an Edit alike -- see streamAIResponse's own
+        // aiIndex/historyLen comment above), excluded here since its own PDF, if any, travels
+        // separately via options.pdf/pdf_name/pdf_ref below, as raw bytes.
+        const currentTurnMsg = currentConversation[historyLen];
+        const pdfHistory = currentConversation
+          .filter((m, i) => i !== historyLen && m.role === 'user' && !!m.pdf)
+          .map(m => ({
+            ref: m.pdf, name: m.pdfName || '',
+            pages: typeof m.pdfPages === 'number' ? m.pdfPages : null,
+            // Round-tripped from a previous turn's own PDFINFO trailer -- see
+            // applyPdfFileInfoUpdates. Absent for a PDF never yet resolved through Gemini's Files
+            // API (its very first follow-up turn), which the server treats exactly like an
+            // expired one: a one-time re-upload, nothing visibly different to the student.
+            gemini_uri: m.pdfGeminiUri || null, gemini_expiry: m.pdfGeminiExpiry || null
+          }));
         const requestBody = {
           text: questionText,
           // Trimmed to the last 2 exchanges (4 messages) before sending -- the server enforces
@@ -10417,7 +10493,8 @@ function plainTextFromMarkdown(text) {
           skip_cache: !!options.skipCache,
           running_summary: runningSummary,
           dropped_question: droppedQ,
-          dropped_answer: droppedA
+          dropped_answer: droppedA,
+          pdf_history: pdfHistory
         };
 
         if (options.images && options.images.length > 0) {
@@ -10425,6 +10502,12 @@ function plainTextFromMarkdown(text) {
         }
         if (options.pdf) {
           requestBody.pdf = options.pdf;
+          // currentTurnMsg already carries this exact PDF's own chat-upload:// ref/filename (set
+          // at attach time, or carried forward by Retry/Edit -- see their own comments) -- sent
+          // alongside the raw bytes so the server can report a refreshed Files API uri/expiry
+          // back keyed on it, same as every pdf_history entry above.
+          requestBody.pdf_name = (currentTurnMsg && currentTurnMsg.pdfName) || '';
+          requestBody.pdf_ref = (currentTurnMsg && currentTurnMsg.pdf) || null;
         }
 
         const response = await fetchWithSingleRetry(`${API_BASE}/chat`, {
@@ -10590,6 +10673,30 @@ function plainTextFromMarkdown(text) {
             const parsed = JSON.parse(new TextDecoder('utf-8').decode(bytes));
             return (Array.isArray(parsed) && parsed.length) ? parsed : null;
           } catch (e) { return null; }
+        }
+        // PDFs staying attached for the whole chat (see server.py's _resolve_chat_pdfs): same
+        // out-of-band trailer mechanism as RSUM/NCSEC above, carrying this turn's refreshed
+        // Gemini Files API uri/expiry back, keyed by the same chat-upload:// ref each PDF message
+        // is already tracked under. Payload is base64-encoded JSON: {ref: {uri, expiry}, ...}.
+        function decodePdfFileInfoMarker() {
+          const m = runningSummaryMarkerBuffer.match(/\u0000PDFINFO\u0000([A-Za-z0-9+/=]+)\u0000?/);
+          if (!m) return null;
+          try {
+            const bytes = Uint8Array.from(atob(m[1]), c => c.charCodeAt(0));
+            const parsed = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+            return (parsed && typeof parsed === 'object' && Object.keys(parsed).length) ? parsed : null;
+          } catch (e) { return null; }
+        }
+        // Writes a refreshed uri/expiry onto every message in currentConversation whose own .pdf
+        // ref matches -- mutates the SAME objects the next client.from('chats').update(...) call
+        // already persists verbatim, so this needs no save of its own; it just has to run before
+        // that call, which every branch below already does (right after this is decoded).
+        function applyPdfFileInfoUpdates(fileInfo) {
+          if (!fileInfo) return;
+          for (const msg of currentConversation) {
+            const info = msg && msg.pdf && fileInfo[msg.pdf];
+            if (info) { msg.pdfGeminiUri = info.uri || undefined; msg.pdfGeminiExpiry = info.expiry || undefined; }
+          }
         }
         // renderNcertSectionsCardHtml is now top-level (see its own comment, near
         // extractAnswerMeta) so addMessageRow/switchVersion can render the same card on
@@ -10887,6 +10994,10 @@ function plainTextFromMarkdown(text) {
         // it already had.
         const newRunningSummary = inRunningSummaryMarker ? decodeRunningSummaryMarker() : null;
         const newNcertSectionsQuotes = inRunningSummaryMarker ? decodeNcertSectionsMarker() : null;
+        // Applied here, before any of the persistence branches below -- every one of them ends
+        // in a client.from('chats').update({ messages: currentConversation }) that must already
+        // see these refreshed uri/expiry values on whichever message(s) they belong to.
+        if (inRunningSummaryMarker) applyPdfFileInfoUpdates(decodePdfFileInfoMarker());
         removeTypingRow(); // safety net -- covers a done-with-no-value edge case (empty response)
         ensureAiRow();
 

@@ -493,7 +493,7 @@ def test_guest_budget(client, fake):
         check("fresh device on an IP past the ceiling: shown as used up until midnight",
               s["tokens_used"] == server.DAILY_TOKEN_BUDGET_GUEST and abs(s["retry_after_seconds"] - secs) <= 2, str(s))
         s = client.get("/guest-usage-status", headers=at(IP2, device=new_device())).json()
-        check("fresh device on a normal IP: nothing used", s == {"tokens_used": 0, "budget": 14000, "retry_after_seconds": None}, str(s))
+        check("fresh device on a normal IP: nothing used", s == {"tokens_used": 0, "budget": 14000, "retry_after_seconds": None, "pdf_limits": server.PDF_LIMITS["free"]}, str(s))
         s = client.get("/guest-usage-status", headers=at(ip3)).json()
         check("no device id: the IP row", s["tokens_used"] == 18000 and s["retry_after_seconds"] > 86000, str(s))
 

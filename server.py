@@ -16,6 +16,7 @@ import openai
 import redis.asyncio as redis_asyncio
 from google import genai
 from google.genai import types as genai_types
+from google.genai import errors as genai_errors
 import fitz  # PyMuPDF -- page-count check for PDF tier limits
 from PIL import Image, ImageSequence  # chat image upload -- verify + re-encode real pixel data
 import maxminddb  # DB-IP city database for the Active Sessions location label
@@ -1148,6 +1149,22 @@ class ImageAttachment(BaseModel):
     data: str
     media_type: str = "image/jpeg"
 
+# A PDF attached earlier in THIS chat -- not just the last couple of exchanges the sliding
+# `history` window carries. The client scans its own full currentConversation (never truncated
+# client-side the way `history` is) and sends one of these per distinct PDF still active in the
+# chat, oldest first, excluding whichever PDF this turn's own `pdf` field already carries fresh.
+# gemini_uri/gemini_expiry are round-tripped from a previous turn's own PDFINFO trailer (see
+# _encode_pdf_file_info_marker) -- present once Gemini's Files API has ever ingested this exact
+# PDF, letting a follow-up turn reuse it without re-touching Storage or Gemini at all. Either may
+# be missing/stale (a reloaded chat, an old client build, a prior resolve failure) -- never
+# trusted without checking expiry first.
+class ChatPdfHistoryEntry(BaseModel):
+    ref: str                              # chat-upload:// reference (see _chat_upload_path)
+    name: str = ""                        # original filename, for labeling when several are sent
+    pages: Optional[int] = None           # from the client's own pdf.js extraction, for the page-cap check below
+    gemini_uri: Optional[str] = None
+    gemini_expiry: Optional[str] = None   # ISO 8601, as Gemini returned it
+
 class Message(BaseModel):
     text: str
     answer_style: str = "detailed"
@@ -1155,6 +1172,16 @@ class Message(BaseModel):
     history: list = []
     images: List[ImageAttachment] = []
     pdf: str = None
+    # This turn's OWN attachment's filename/reference, alongside the raw bytes in `pdf` above --
+    # pdf_name only matters for labeling when pdf_history is also non-empty (see _resolve_chat_pdfs);
+    # pdf_ref is this attachment's own chat-upload:// reference, already known client-side by send
+    # time (see chat.html's sendMessage), so a refreshed Files API uri/expiry for THIS pdf can be
+    # reported back keyed on it too, same as every pdf_history entry.
+    pdf_name: str = ""
+    pdf_ref: Optional[str] = None
+    # See ChatPdfHistoryEntry's own comment -- empty for the overwhelming majority of requests
+    # (any chat that has never had a PDF attached), so this costs nothing for them.
+    pdf_history: List[ChatPdfHistoryEntry] = []
     language: str = "en"
     user_id: str = ""
     personalize: bool = True
@@ -2177,26 +2204,40 @@ def validate_doubt_length(text: str):
             "max_chars": MAX_DOUBT_LENGTH, "length": length
         })
 
+PDF_UNREADABLE_MESSAGE = "This PDF could not be read. It may be corrupted or password-protected."
+
 def _decode_pdf_and_count_pages(pdf_b64: str):
-    """CPU-heavy base64 decode + fitz page-count, run off the event loop via asyncio.to_thread."""
+    """CPU-heavy base64 decode + fitz page-count, run off the event loop via asyncio.to_thread.
+    Raises ValueError (caller turns this into a clean 413) for a PDF fitz can't open at all, or
+    one that opens but needs a password -- previously this silently fell back to "page count
+    unknown" and let the request through, so a corrupt/encrypted PDF only ever failed much later,
+    confusingly, inside the Gemini call itself."""
     pdf_bytes = base64.b64decode(pdf_b64)
     try:
-        page_count = fitz.open(stream=pdf_bytes, filetype="pdf").page_count
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        if doc.needs_pass:
+            raise ValueError("password_protected")
+        page_count = doc.page_count
+    except ValueError:
+        raise
     except Exception:
-        page_count = None  # unreadable/corrupt -- let Gemini's own error surface instead of guessing here
+        raise ValueError("unreadable")
     return pdf_bytes, page_count
 
 async def validate_pdf_limits(pdf_b64: "str | None", user_id: str):
     """Raises HTTPException(413) before any Gemini call if the PDF exceeds the user's tier
-    limit -- called from the /chat route handler (not inside stream_response's generator),
-    same timing as enforce_daily_budget, so it produces a clean error response instead of
-    failing mid-stream."""
+    limit, or can't be read at all -- called from the /chat route handler (not inside
+    stream_response's generator), same timing as enforce_daily_budget, so it produces a clean
+    error response instead of failing mid-stream."""
     if not pdf_b64:
         return
     plan = await get_user_plan(user_id)
     tier = _pdf_tier_for_plan(plan)
     limits = PDF_LIMITS[tier]
-    pdf_bytes, page_count = await asyncio.to_thread(_decode_pdf_and_count_pages, pdf_b64)
+    try:
+        pdf_bytes, page_count = await asyncio.to_thread(_decode_pdf_and_count_pages, pdf_b64)
+    except ValueError:
+        raise HTTPException(status_code=413, detail={"message": PDF_UNREADABLE_MESSAGE, "unreadable": True})
     size_mb = len(pdf_bytes) / (1024 * 1024)
     exceeds = size_mb > limits["max_mb"] or (page_count is not None and page_count > limits["max_pages"])
     if exceeds:
@@ -5939,6 +5980,208 @@ def _build_gemini_call_args(cache_name: Optional[str], extra_context: str, full_
         config = genai_types.GenerateContentConfig(system_instruction=full_system, max_output_tokens=1024)
     return contents, config
 
+# ---------- PDFs staying attached for the whole chat, not just the current turn ----------
+# A PDF was previously only ever sent to Gemini on the exact turn it was attached -- any later
+# turn in the same chat ("give Q1", "why?", a Retry/Edit of either) fell straight through to the
+# plain-text DeepSeek/Qwen branch with no access to the real document at all, since that branch
+# only ever receives NCERT retrieval text and a trimmed text-only history. The model, with
+# nothing real to point to, would describe whatever NCERT passage retrieval happened to surface
+# for the follow-up's own wording AS IF it were "the PDF" -- confirmed live (chat with a 20-page
+# PDF; "from the pdf i shared give Q1" came back describing unrelated NCERT Physics excerpts,
+# never Q1). Fixed by resolving every PDF still active anywhere in the chat (see
+# ChatPdfHistoryEntry) into a real Gemini Part on every turn, not just the one it was attached on.
+#
+# Gemini's Files API (gemini_client.aio.files) lets a PDF be uploaded once and referenced by URI
+# on every later call instead of re-sending its bytes -- the uri/expiration_time this returns are
+# round-tripped to the client (see _encode_pdf_file_info_marker) and back (ChatPdfHistoryEntry.
+# gemini_uri/gemini_expiry) so a reused PDF costs this server a Storage fetch + a fresh upload only
+# once every ~48h (Gemini's own file lifetime), never on every single follow-up turn.
+_GEMINI_FILE_MIN_REMAINING_SECONDS = 300  # reuse a Files API URI only with at least 5 minutes left on it
+
+def _is_retryable_provider_error(e: Exception) -> bool:
+    """429 (rate-limited) or 5xx (transient) from Gemini, or a network-level failure reaching it
+    or Supabase Storage -- anything else (400 bad request, a real auth failure) is never worth a
+    blind retry."""
+    if isinstance(e, genai_errors.APIError):
+        return e.code == 429 or (isinstance(e.code, int) and e.code >= 500)
+    if isinstance(e, httpx.HTTPStatusError):
+        return e.response.status_code == 429 or e.response.status_code >= 500
+    return isinstance(e, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
+
+async def _with_retry_once(fn, *args, backoff: float = 0.75, **kwargs):
+    """Calls fn once; on a retryable failure (see _is_retryable_provider_error), waits briefly and
+    tries exactly once more before letting the exception reach the caller. Every PDF-resolution
+    step below (Storage fetch, Files API upload, the Gemini call itself) goes through this -- a
+    single transient blip must never surface as a visible error or a wrong/incomplete answer."""
+    try:
+        return await fn(*args, **kwargs)
+    except Exception as e:
+        if not _is_retryable_provider_error(e):
+            raise
+        await asyncio.sleep(backoff)
+        return await fn(*args, **kwargs)
+
+async def _fetch_chat_upload_pdf_bytes(ref: str, user_id: str) -> Optional[bytes]:
+    """Downloads a previously-attached PDF's raw bytes from the private chat-uploads bucket --
+    needed only when its Files API URI is missing/expired/rejected (the common case, a reused
+    URI, never touches Storage at all). `ref` is only ever resolved inside user_id's own folder
+    (see _chat_upload_path) -- chats.messages is client-writable, so a reference is never trusted
+    to name its own owner. None if the reference doesn't resolve, or the object is gone/unreadable."""
+    path = _chat_upload_path(ref, user_id)
+    if not path or not path.endswith(".pdf"):
+        return None
+    async def _get():
+        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=ADMIN_HEADERS, timeout=30)
+        resp.raise_for_status()
+        return resp.content
+    try:
+        return await _with_retry_once(_get)
+    except Exception:
+        return None
+
+async def _upload_pdf_to_gemini_files(pdf_bytes: bytes, display_name: str):
+    """Uploads `pdf_bytes` through Gemini's Files API and waits for it to leave PROCESSING (PDFs
+    don't need the async processing step video/audio do, but a short defensive poll costs nothing
+    and guarantees the model is never handed a file that isn't ready yet). Raises on any failure
+    -- every caller below falls back to Part.from_bytes (the bytes are already in hand either way)
+    rather than ever failing the turn over a Files API outage alone."""
+    async def _upload():
+        return await gemini_client.aio.files.upload(
+            file=io.BytesIO(pdf_bytes),
+            config={"mime_type": "application/pdf", "display_name": (display_name or "document.pdf")[:200]},
+        )
+    gemini_file = await _with_retry_once(_upload)
+    for _ in range(5):
+        if gemini_file.state != genai_types.FileState.PROCESSING:
+            break
+        await asyncio.sleep(0.5)
+        gemini_file = await gemini_client.aio.files.get(name=gemini_file.name)
+    if gemini_file.state == genai_types.FileState.FAILED:
+        raise RuntimeError(f"Gemini file upload failed: {getattr(gemini_file, 'error', None)}")
+    return gemini_file
+
+def _pdf_file_info_still_fresh(expiry_iso: Optional[str]) -> bool:
+    if not expiry_iso:
+        return False
+    try:
+        expiry = datetime.fromisoformat(expiry_iso.replace("Z", "+00:00"))
+    except Exception:
+        return False
+    return (expiry - datetime.now(timezone.utc)).total_seconds() > _GEMINI_FILE_MIN_REMAINING_SECONDS
+
+def _select_pdfs_within_page_cap(candidates: list, max_pages: int) -> tuple:
+    """Pure, pre-network step of the PDF-resolution pipeline below -- kept separate so it's
+    testable without mocking Storage/Gemini. `candidates` is chronological, oldest first (most
+    recent -- this turn's own attachment, if any -- last); each is a dict with at least a `pages`
+    key (int or None; None/unknown is treated as 0 for this budget, never used to justify dropping
+    a PDF whose size genuinely isn't known). Walks backward from the most recent so the ones kept
+    are always "the most recent ones that fit" (per the feature's own spec), and ALWAYS keeps at
+    least the single most recent candidate regardless of its own page count -- that one was (or,
+    for an older one reused here, originally was) already checked against the plan's per-file cap
+    on its own; the combined cap below only ever trims OLDER ones to make room for it, never drops
+    it. Returns (kept, dropped), both in the original chronological order."""
+    if not candidates:
+        return [], []
+    keep_flags = [False] * len(candidates)
+    keep_flags[-1] = True
+    total_pages = candidates[-1].get("pages") or 0
+    for i in range(len(candidates) - 2, -1, -1):
+        pages = candidates[i].get("pages") or 0
+        if total_pages + pages <= max_pages:
+            keep_flags[i] = True
+            total_pages += pages
+    kept = [c for c, keep in zip(candidates, keep_flags) if keep]
+    dropped = [c for c, keep in zip(candidates, keep_flags) if not keep]
+    return kept, dropped
+
+class _ResolvedChatPdfs:
+    __slots__ = ("parts", "media_files", "dropped_names", "file_info_updates")
+    def __init__(self):
+        self.parts = []
+        self.media_files = []
+        self.dropped_names = []
+        self.file_info_updates = {}  # ref -> {"uri": ..., "expiry": ...}, for the PDFINFO trailer
+
+async def _resolve_chat_pdfs(pdf_b64: Optional[str], pdf_name: str, pdf_ref: Optional[str], pdf_history: list, user_id: str, tier: str) -> "_ResolvedChatPdfs":
+    """The whole "which PDFs does this turn actually send Gemini" pipeline: combines the chat's
+    older PDFs (pdf_history, resolved from client-echoed references) with this turn's own fresh
+    attachment (pdf_b64, if any) into one ordered candidate list, trims it to the plan's page cap
+    (keeping the most recent ones -- see _select_pdfs_within_page_cap), and resolves each kept one
+    to a real Gemini Part: a reused Files API URI when one is on hand and not about to expire, else
+    a fresh Storage fetch + Files API upload (recorded back into file_info_updates for the client
+    to persist -- see ChatPdfHistoryEntry), falling back to sending the bytes inline if the Files
+    API itself is unavailable. A candidate that can't be resolved at all (its Storage object is
+    gone) is silently dropped, same as one trimmed for the page cap -- both end up in dropped_names
+    so the caller can tell the student which PDF(s), if any, were left out of this answer."""
+    result = _ResolvedChatPdfs()
+    candidates = [
+        {"ref": e.ref, "name": e.name or "", "pages": e.pages, "gemini_uri": e.gemini_uri, "gemini_expiry": e.gemini_expiry, "is_current": False}
+        for e in (pdf_history or [])
+    ]
+    if pdf_b64:
+        # Real page count, not None -- /chat's own validate_pdf_limits already confirmed this
+        # exact PDF opens cleanly and decoded it once for that check, so this essentially never
+        # fails; a defensive None on the rare failure just means the cap trim below treats this
+        # (the most recent, always-kept candidate -- see _select_pdfs_within_page_cap) as free,
+        # same as an older PDF with an unknown page count would be.
+        try:
+            current_pages = (await asyncio.to_thread(_decode_pdf_and_count_pages, pdf_b64))[1]
+        except Exception:
+            current_pages = None
+        candidates.append({"ref": pdf_ref or None, "name": pdf_name or "", "pages": current_pages, "gemini_uri": None, "gemini_expiry": None, "is_current": True, "raw_b64": pdf_b64})
+
+    max_pages = PDF_LIMITS[tier]["max_pages"]
+    kept, dropped = _select_pdfs_within_page_cap(candidates, max_pages)
+    result.dropped_names = [c["name"] for c in dropped if c["name"]]
+
+    label_each = len(kept) > 1  # a single PDF (the overwhelming common case) needs no label at all -- unchanged from before this feature existed
+    for c in kept:
+        pdf_bytes = None
+        gemini_file = None
+        if c["gemini_uri"] and _pdf_file_info_still_fresh(c["gemini_expiry"]):
+            part = genai_types.Part.from_uri(file_uri=c["gemini_uri"], mime_type="application/pdf")
+        else:
+            if c.get("is_current"):
+                pdf_bytes = base64.b64decode(c["raw_b64"])
+            elif c["ref"]:
+                pdf_bytes = await _fetch_chat_upload_pdf_bytes(c["ref"], user_id)
+            if pdf_bytes is None:
+                result.dropped_names.append(c["name"])
+                continue
+            try:
+                gemini_file = await _upload_pdf_to_gemini_files(pdf_bytes, c["name"])
+                part = genai_types.Part.from_uri(file_uri=gemini_file.uri, mime_type="application/pdf")
+                if c["ref"]:
+                    result.file_info_updates[c["ref"]] = {
+                        "uri": gemini_file.uri,
+                        "expiry": gemini_file.expiration_time.isoformat() if gemini_file.expiration_time else None,
+                    }
+            except Exception as e:
+                print(f"GEMINI FILES API UPLOAD FAILED (falling back to inline bytes): {e}", flush=True)
+                part = genai_types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
+        if label_each:
+            result.parts.append(genai_types.Part.from_text(text=f"[Attached PDF: {c['name'] or 'document.pdf'}]"))
+        result.parts.append(part)
+        result.media_files.append({
+            "hash": hashlib.sha256(pdf_bytes).hexdigest() if pdf_bytes is not None else hashlib.sha256((c["ref"] or c["name"]).encode()).hexdigest(),
+            "media_type": "application/pdf",
+            "size_bytes": len(pdf_bytes) if pdf_bytes is not None else None,
+        })
+    return result
+
+PDF_FILE_INFO_MARKER_PREFIX = "\n\x00PDFINFO\x00"
+PDF_FILE_INFO_MARKER_SUFFIX = "\x00"
+
+def _encode_pdf_file_info_marker(file_info_updates: dict) -> str:
+    """Out-of-band trailer carrying this turn's refreshed Files API uri/expiry back to the client,
+    keyed by the same chat-upload:// reference chat.html already tracks each PDF under -- same NUL
+    -delimited, appended-strictly-after-the-answer design as RUNNING_SUMMARY_MARKER_PREFIX (see its
+    own comment for why a trailer, not a response header, is what survives across a /chat request
+    boundary). chat.html applies this onto the matching message(s) in currentConversation so the
+    NEXT turn can reuse the same Gemini file instead of re-uploading it."""
+    encoded = base64.b64encode(json.dumps(file_info_updates).encode("utf-8")).decode("ascii")
+    return f"{PDF_FILE_INFO_MARKER_PREFIX}{encoded}{PDF_FILE_INFO_MARKER_SUFFIX}"
+
 # The worst case this whole file's provider-routing logic can produce: every model option a given
 # request had has been exhausted and there's genuinely nothing left to answer with. Distinct from
 # Sentry's baseline auto-capture (point 1 above) two ways -- tagged/leveled so it's visually
@@ -6015,11 +6258,16 @@ async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: 
         gemini_cache_name = await _get_gemini_system_cache()
         gemini_extra_context = full_system[len(SYSTEM_PROMPT):]
         gemini_contents, gemini_config = _build_gemini_call_args(gemini_cache_name, gemini_extra_context, full_system, media_parts, user_message)
-        gemini_stream = await gemini_client.aio.models.generate_content_stream(
-            model=selected_model,
-            contents=gemini_contents,
-            config=gemini_config
-        )
+        # Retried once (see _with_retry_once) -- only covers ESTABLISHING the stream, before any
+        # chunk has reached the student, so a 429/5xx here never shows up as a half-answered or
+        # visibly broken reply; a failure after the first chunk still propagates as before.
+        async def _start_stream():
+            return await gemini_client.aio.models.generate_content_stream(
+                model=selected_model,
+                contents=gemini_contents,
+                config=gemini_config
+            )
+        gemini_stream = await _with_retry_once(_start_stream)
         full_answer = ""
         last_usage = None
         capped = False
@@ -7028,9 +7276,9 @@ def _strip_key_points_section(answer: str) -> str:
         return f"{before}\n\n{after}" if before else after
     return before
 
-def _answer_cache_skip_reason(images, pdf, history, running_summary, skip_cache) -> Optional[str]:
+def _answer_cache_skip_reason(images, pdf, history, running_summary, skip_cache, pdf_history=None) -> Optional[str]:
     """Why this request may not use the shared cache at all, or None if it may."""
-    if images or pdf:
+    if images or pdf or pdf_history:
         return "media"
     if skip_cache:
         return "retry"
@@ -7849,7 +8097,7 @@ def _neutralize_ref_data_tags(s: str) -> str:
         return s
     return _REF_DATA_TAG_RE.sub(lambda m: m.group(0).replace('<', '').replace('>', ''), s)
 
-async def stream_response(text: str, history: list = [], images: list = [], pdf: str = None, answer_style: str = "detailed", student_name: str = "", language: str = "en", user_id: str = "", personalize: bool = True, key_points: bool = True, skip_cache: bool = False, ip: str = "", running_summary: str = "", dropped_question: str = "", dropped_answer: str = ""):
+async def stream_response(text: str, history: list = [], images: list = [], pdf: str = None, answer_style: str = "detailed", student_name: str = "", language: str = "en", user_id: str = "", personalize: bool = True, key_points: bool = True, skip_cache: bool = False, ip: str = "", running_summary: str = "", dropped_question: str = "", dropped_answer: str = "", pdf_history: list = [], pdf_name: str = "", pdf_ref: str = None):
     answer_style = _normalize_answer_style(answer_style)
     images = (images or [])[:3]
 
@@ -7921,7 +8169,7 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
                 return
     # Shared answer cache -- see the rules above _answer_cache_key. Looked up before any retrieval
     # or model work so a hit costs nothing; every lookup is logged (hit / miss / skip + reason).
-    cache_skip_reason = _answer_cache_skip_reason(images, pdf, history, running_summary, skip_cache)
+    cache_skip_reason = _answer_cache_skip_reason(images, pdf, history, running_summary, skip_cache, pdf_history)
     cache_key = _answer_cache_key(text, language, answer_style)
 
     def _cache_log(event, reason=None):
@@ -8107,7 +8355,7 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
     # own attachments, unrelated to iterating over prior history, so it printed once per history
     # message (repeating the same current-request info N times) instead of once. Cosmetic only --
     # confirmed via live testing that this never affected `messages`/history construction itself.
-    print(f"Images received: {len(images)}, PDF received: {bool(pdf)}")
+    print(f"Images received: {len(images)}, PDF received: {bool(pdf)}, PDFs in history: {len(pdf_history)}")
     if images:
         content = [
             {
@@ -8122,8 +8370,8 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         ]
         content.append({"type": "text", "text": user_message})
         messages.append({"role": "user", "content": content})
-    elif pdf:
-        pass  # Gemini branch below builds its own Part.from_bytes content -- doesn't use `messages`
+    elif pdf or pdf_history:
+        pass  # Gemini branch below builds its own Part list via _resolve_chat_pdfs -- doesn't use `messages`
     else:
         messages.append({"role": "user", "content": user_message})
     try:
@@ -8199,7 +8447,7 @@ the options or build up to the answer first and only reveal which one is correct
 bolded option line must be the very first thing in the answer. Then continue directly into the
 full explanation (including why each other option is wrong) on the lines after it, exactly as you
 normally would -- do not shorten, skip, or omit anything else. If there are no multiple-choice
-options in the question, ignore this instruction entirely.""" if (images or pdf) else ""
+options in the question, ignore this instruction entirely.""" if (images or pdf or pdf_history) else ""
         full_system = SYSTEM_PROMPT + name_context + style_context + student_context + graph_context + conciseness_context + mcq_context
         if ncert_sections_active:
             full_system = full_system + _NCERT_SECTIONS_RULE
@@ -8235,16 +8483,39 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             async for chunk in _force_citation_when_no_retrieval(_stream_gemini_media(image_parts, "image", media_files, full_system, media_user_message, user_id, ip), show_old_chapter):
                 yield chunk
             return
-        elif pdf:
+        elif pdf or pdf_history:
             full_system = full_system + lang_context
             # Moved off Claude to Gemini 3.5 Flash-Lite -- same client/pattern as the images
             # branch above, confirmed working via a live standalone test (91% accuracy across
             # 3 real PDFs, ~10x cheaper input tokens than Claude Sonnet's pricing).
-            media_files = _hash_media_files(None, pdf)
-            pdf_part = genai_types.Part.from_bytes(data=base64.b64decode(pdf), mime_type="application/pdf")
+            #
+            # Every PDF still active anywhere in this chat (pdf_history), not just one freshly
+            # attached THIS turn, is resolved into a real Part here -- see _resolve_chat_pdfs's own
+            # comment for why (a follow-up with no fresh `pdf` used to fall through to the
+            # plain-text branch below with zero access to the actual document).
+            pdf_tier = _pdf_tier_for_plan(await get_user_plan(user_id))
+            resolved_pdfs = await _resolve_chat_pdfs(pdf, pdf_name, pdf_ref, pdf_history, user_id, pdf_tier)
             media_user_message = _format_recent_history_for_media(history) + user_message
-            async for chunk in _force_citation_when_no_retrieval(_stream_gemini_media([pdf_part], "pdf", media_files, full_system, media_user_message, user_id, ip), show_old_chapter):
+            if results:
+                # SYSTEM_PROMPT rule 12 already fences retrieved NCERT text in <ref_data> tags and
+                # it's labeled "NCERT Content" above (never "PDF content") -- this is the extra,
+                # PDF-specific half of that guarantee: without it, a model with both a real
+                # attached PDF AND an unrelated NCERT passage in the same prompt had nothing
+                # telling it the two aren't the same document (confirmed live: a follow-up asking
+                # about "the pdf" was answered from the retrieved NCERT text instead).
+                media_user_message += "\n\n[The text above under \"NCERT Content\" is retrieved NCERT textbook reference material, NOT the PDF the student attached -- when the student asks about \"the PDF\"/\"the document\"/\"what I shared\", answer from the actual attached PDF page(s) in this message, never from the NCERT Content text.]"
+            async for chunk in _force_citation_when_no_retrieval(_stream_gemini_media(resolved_pdfs.parts, "pdf", resolved_pdfs.media_files, full_system, media_user_message, user_id, ip), show_old_chapter):
                 yield chunk
+            if resolved_pdfs.dropped_names:
+                # Covers both reasons a candidate never made it into resolved_pdfs.parts -- trimmed
+                # for the plan's combined page cap (_select_pdfs_within_page_cap), or its Storage
+                # object couldn't be retrieved at all -- one neutral notice either way rather than
+                # guessing which applied to which name.
+                names = ", ".join(resolved_pdfs.dropped_names)
+                noun = "PDF was" if len(resolved_pdfs.dropped_names) == 1 else "PDFs were"
+                yield f"\n\n_Note: this {noun} left out of this answer: {names}._"
+            if resolved_pdfs.file_info_updates:
+                yield _encode_pdf_file_info_marker(resolved_pdfs.file_info_updates)
             return
         else:
             # Running-summary layer -- fired here, as early as possible (before the main model
@@ -9119,7 +9390,7 @@ async def chat(message: Message, request: Request, _: None = Depends(rate_limit(
     await enforce_daily_budget(message.user_id, ip)
     await validate_pdf_limits(message.pdf, message.user_id)
     return StreamingResponse(
-       stream_response(message.text, message.history, message.images, message.pdf, message.answer_style, message.student_name, message.language, message.user_id, message.personalize, message.key_points, message.skip_cache, ip, message.running_summary, message.dropped_question, message.dropped_answer),
+       stream_response(message.text, message.history, message.images, message.pdf, message.answer_style, message.student_name, message.language, message.user_id, message.personalize, message.key_points, message.skip_cache, ip, message.running_summary, message.dropped_question, message.dropped_answer, message.pdf_history, message.pdf_name, message.pdf_ref),
         media_type="text/plain"
     )
 
@@ -9255,7 +9526,10 @@ async def guest_usage_status(request: Request, _: None = Depends(rate_limit(30, 
     if column == "device_id" and retry_after_seconds is None:
         if await _guest_ip_tokens_today(_ip_key(_client_ip(request))) >= GUEST_IP_DAILY_CEILING:
             used, retry_after_seconds = DAILY_TOKEN_BUDGET_GUEST, _seconds_until_ist_midnight()
-    return {"tokens_used": used, "budget": DAILY_TOKEN_BUDGET_GUEST, "retry_after_seconds": retry_after_seconds}
+    # Guests are always the "free" tier for PDF attachment limits (get_user_plan("") -> "free")
+    # -- exposed here, not hardcoded client-side, so chat.html can reject an over-limit PDF at
+    # attach time instead of only after a 413 round trip.
+    return {"tokens_used": used, "budget": DAILY_TOKEN_BUDGET_GUEST, "retry_after_seconds": retry_after_seconds, "pdf_limits": PDF_LIMITS["free"]}
 
 # Called once a session exists (see chat.html on load): folds today's guest usage from this
 # browser's device (or IP, for old clients) into the now-known user's usage_log, so logging in
@@ -10066,6 +10340,9 @@ async def usage_summary(verified_user_id: str = Depends(_get_verified_user_id)):
 
         return {
             "plan": plan,
+            # Real numbers for chat.html's attach-time PDF check, never hardcoded client-side --
+            # see PDF_LIMITS/_pdf_tier_for_plan above.
+            "pdf_limits": PDF_LIMITS[_pdf_tier_for_plan(plan)],
             "today": {
                 "tokens_used": tokens_used, "budget": budget, "percent_used": percent_used,
                 "doubts_today": doubts_today, "reset_in_seconds": max(0, reset_in_seconds), "unlimited": False,
