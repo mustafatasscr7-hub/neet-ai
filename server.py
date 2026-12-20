@@ -5921,7 +5921,7 @@ _GEMINI_ADDENDUM_WRAPPER = "[ADDITIONAL SYSTEM INSTRUCTIONS -- follow exactly, t
 _MEDIA_HISTORY_MAX_TURNS = 4
 _MEDIA_HISTORY_TURN_MAX_CHARS = 300
 
-def _format_recent_history_for_media(history: list) -> str:
+def _format_recent_history_for_media(history: list, fresh_attachment: bool = True) -> str:
     """The images/pdf branches send Gemini a single flat user_message, not the multi-turn
     `messages` array the text-only branches build from `history` (see _build_gemini_call_args's
     own docstring for why -- Gemini's cached_content mode can't take a multi-turn `contents` list
@@ -5939,7 +5939,19 @@ def _format_recent_history_for_media(history: list) -> str:
     what topic thread a new image is arriving in, without turning this into a second full
     transcript. Skips any turn with empty/whitespace-only text (e.g. an earlier image-only turn
     with no caption) since it adds nothing to summarize. Returns '' when there's no usable history
-    at all, so the caller's user_message is completely unchanged for a genuinely fresh chat."""
+    at all, so the caller's user_message is completely unchanged for a genuinely fresh chat.
+
+    fresh_attachment is True whenever THIS turn itself just brought a new piece of media (every
+    image doubt, and a PDF turn where the student just attached one) -- that's the dicotyledon
+    case above, and the caveat below ("never just on what was already being discussed") is exactly
+    right there: a brand-new attachment must be read for what it actually shows, not assumed to be
+    about whatever topic the chat happened to be on. It's False only for a PDF follow-up turn with
+    no fresh attachment at all (pdf_history only -- the same document already attached earlier in
+    this chat, see _resolve_chat_pdfs) -- the exact opposite case, confirmed live: a student asked
+    about Q4 of an attached PDF, got the right answer, then asked the bare follow-up "why" and was
+    answered from a DIFFERENT, unrelated question in the same PDF instead of the reasoning behind
+    the answer just given, because this same caveat told the model to prefer the (unchanged,
+    already-seen) document over the conversation that was asking about it."""
     if not history:
         return ""
     lines = []
@@ -5953,12 +5965,29 @@ def _format_recent_history_for_media(history: list) -> str:
         lines.append(f"{role_label}: {text}")
     if not lines:
         return ""
-    return (
-        "[Recent conversation before this image/PDF, for context only -- use it to understand "
-        "what topic the student is likely asking about, but base your actual answer on what the "
-        "media itself genuinely shows, never just on what was already being discussed]\n"
-        + "\n".join(lines) + "\n\n"
-    )
+    if fresh_attachment:
+        header = (
+            "[Recent conversation before this image/PDF, for context only -- use it to understand "
+            "what topic the student is likely asking about, but base your actual answer on what the "
+            "media itself genuinely shows, never just on what was already being discussed]\n"
+        )
+    else:
+        # This document was already attached earlier in the chat -- this turn is a continuation of
+        # the SAME conversation shown below, not a fresh attachment to read cold.
+        header = (
+            "[Recent conversation in this chat -- the document was already attached earlier, so "
+            "this turn is a continuation of it, not a new attachment. If the student's current "
+            "message is short or ambiguous (\"why\", \"explain\", \"how\", \"explain more\", \"next\", "
+            "\"option c\", \"solve it\", or a Hinglish equivalent like \"kyun\"/\"kaise\"/\"samjhao\") "
+            "and does not itself name or clearly ask for a different question/page/section, answer "
+            "it as a follow-up about the most recent exchange shown below -- explain the reasoning "
+            "behind the answer you already gave, concisely, in your normal answer style, WITHOUT a "
+            "\"Correct option:\"/\"Final Answer:\" lead line (that already happened) and WITHOUT "
+            "picking a different question from the document. Only pick a new question from the "
+            "document when the student's own message clearly names or asks for one (e.g. a question "
+            "number, a page, \"next question\").]\n"
+        )
+    return header + "\n".join(lines) + "\n\n"
 
 def _build_gemini_call_args(cache_name: Optional[str], extra_context: str, full_system: str, media_parts: list, user_message):
     """Shared by the images and PDF branches below. Gemini rejects cached_content combined with
@@ -8495,7 +8524,11 @@ options in the question, ignore this instruction entirely.""" if (images or pdf 
             # plain-text branch below with zero access to the actual document).
             pdf_tier = _pdf_tier_for_plan(await get_user_plan(user_id))
             resolved_pdfs = await _resolve_chat_pdfs(pdf, pdf_name, pdf_ref, pdf_history, user_id, pdf_tier)
-            media_user_message = _format_recent_history_for_media(history) + user_message
+            # fresh_attachment=bool(pdf): False on a follow-up turn with no new attachment of its
+            # own (relying only on pdf_history for a document attached earlier) -- see
+            # _format_recent_history_for_media's own docstring for why that turn needs the
+            # opposite framing from a genuinely new PDF.
+            media_user_message = _format_recent_history_for_media(history, fresh_attachment=bool(pdf)) + user_message
             if results:
                 # SYSTEM_PROMPT rule 12 already fences retrieved NCERT text in <ref_data> tags and
                 # it's labeled "NCERT Content" above (never "PDF content") -- this is the extra,

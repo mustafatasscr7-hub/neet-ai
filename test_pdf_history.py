@@ -4,6 +4,12 @@ server.py. Covers the actual reported bug (a follow-up turn with no fresh `pdf` 
 reach the model with zero access to the real document) plus the page-cap trim and the Files API
 reuse/re-upload/fallback paths, all without touching real Storage or Gemini.
 
+Also covers a second, later bug in the same feature: _format_recent_history_for_media's own
+"base your answer on the media, never just on what was already being discussed" caveat -- right
+for a genuinely new attachment, wrong for a follow-up turn with no new attachment of its own,
+where it told the model to ignore the conversation and re-solve a different question out of the
+already-seen PDF instead of explaining the answer it just gave. See its fresh_attachment param.
+
 Run with: python test_pdf_history.py
 """
 import asyncio
@@ -139,8 +145,31 @@ def test_resolve_chat_pdfs_multiple_labeled_most_recent_last(mocked_io):
           len(asyncio.run(server._resolve_chat_pdfs(current_b64, "solo.pdf", "chat-upload://u1/pdfs/f.pdf", [], "u1", "pro")).parts) == 1)
 
 
+def test_format_recent_history_for_media_followup_vs_fresh():
+    print("\n# _format_recent_history_for_media: follow-up (no fresh attachment) vs a genuinely new one")
+    history = [
+        {"role": "user", "text": "Q4"},
+        {"role": "assistant", "text": "Correct option: b) Mitochondria\n\nMitochondria are the site of aerobic respiration..."},
+    ]
+    fresh = server._format_recent_history_for_media(history, fresh_attachment=True)
+    followup = server._format_recent_history_for_media(history, fresh_attachment=False)
+    check("fresh attachment keeps the original 'read the media itself' caveat",
+          "never just on what was already being discussed" in fresh)
+    check("follow-up framing drops that caveat (it's backwards for a continuation turn)",
+          "never just on what was already being discussed" not in followup)
+    check("follow-up framing tells the model to explain, not re-solve, for a short/ambiguous message",
+          "WITHOUT a" in followup and "Correct option" in followup)
+    check("follow-up framing still only skips a new question when the student doesn't name one",
+          "Only pick a new question from the document when the student's own message clearly "
+          "names or asks for one" in followup)
+    check("both still carry the actual turn-1 exchange", all(s in fresh and s in followup for s in ("Q4", "Mitochondria")))
+    check("default stays fresh_attachment=True (images branch call site is unchanged)",
+          server._format_recent_history_for_media(history) == fresh)
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
+    test_format_recent_history_for_media_followup_vs_fresh()
     test_select_pdfs_within_page_cap()
     for fn in (test_resolve_chat_pdfs_reuses_fresh_uri, test_resolve_chat_pdfs_follow_up_without_fresh_attachment,
                test_resolve_chat_pdfs_missing_object_is_dropped_not_fatal, test_resolve_chat_pdfs_files_api_failure_falls_back_to_inline_bytes,
