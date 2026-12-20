@@ -1412,6 +1412,10 @@
        already fits well under 500px on any screen this narrow. */
     .message-bubble.user { background: #1e1e2e; border: 1px solid #2a2a3a; color: #ececec; max-width: min(500px, calc(100vw - 64px)); white-space: pre-wrap; }
     .message-bubble.ai { background: transparent; color: #d4d4d4; padding: 4px 0; font-family: var(--chat-font-family, 'Inter', sans-serif); }
+    /* Transient failed-request bubble (streamAIResponse's showErrorBubble) -- never saved to
+       currentConversation, replaced in place the moment Retry succeeds. Same red as the rest of
+       the app's error/destructive chrome (.pyq-opt-wrong, .item-menu-option.delete). */
+    .bubble-text.error-text { color: #ef4444; }
     /* KaTeX ships its own @font-face rules targeting .katex/.katex * directly, so inheriting a
        chat-font change from an ancestor never actually overrides them in practice (an element's
        own explicit rule always wins over an inherited value, regardless of source order) -- this
@@ -6828,6 +6832,64 @@ let selectedImages = [];
       return actions;
     }
 
+    // Actions row for a transient failed-request bubble (see showErrorBubble) and for the
+    // "last message has no answer yet" reload case (see renderMessageRange) -- Retry only, never
+    // Copy/thumbs/Share/version-nav, since there is no real answer underneath either to act on.
+    // Matches Claude.ai's own failed-message treatment: one error state, one way out.
+    function buildRetryOnlyActionsDiv(timeStr) {
+      const actions = document.createElement('div');
+      actions.className = 'message-actions';
+      actions.innerHTML = `
+        <span class="message-time">${timeStr}</span>
+        <button class="action-btn" title="Retry" onclick="retryMessage(this)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-4.95"/></svg>
+        </button>
+      `;
+      return actions;
+    }
+
+    // Single entry point for every "this /chat attempt failed" UI state (a non-2xx response, a
+    // dropped stream, a retry that itself fails) -- replaces streamAIResponse's old three separate
+    // addMessageRow('ai', 'Something went wrong...', ...) call sites, none of which distinguished
+    // a fresh failure from a retry-of-a-failure. That gap meant retrying an already-failed message
+    // and having the retry ALSO fail appended a second, stacked error row below the first (both
+    // sharing the same dataset.msgIndex) instead of replacing it -- this always updates the one
+    // row/bubble for aiIndex in place. Never writes to currentConversation: an error is never part
+    // of chat history, only ever a live DOM state Retry can replace with a real answer.
+    //
+    // retryTarget with a REAL stored answer already at aiIndex (retrying a good answer, e.g. for
+    // a different phrasing, and that regenerate itself fails) is the one case this deliberately
+    // does nothing: streamAIResponse's own removeTypingRow already un-dims the bubble back to the
+    // original answer it was before the retry (see its "regenerating" class comment -- "a failed/
+    // aborted retry leaves the original answer intact rather than an empty bubble"), and that
+    // original answer's own actions row (Copy/thumbs/Share/Retry/version-nav) was never touched.
+    // Overwriting a working answer with "Something went wrong" here would destroy real content
+    // over a regenerate that simply didn't pan out -- Claude.ai's own retry does the same silent
+    // revert in this exact case.
+    function showErrorBubble(text, aiIndex, retryTarget) {
+      if (retryTarget && currentConversation[aiIndex]) return;
+      const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      let row, bubble;
+      if (retryTarget) {
+        row = retryTarget.row;
+        bubble = retryTarget.bubble;
+        bubble.classList.remove('regenerating');
+      } else {
+        // addMessageRow('ai', '', ...) still builds an (empty) .bubble-text div and a full
+        // actions row -- both cleared/replaced below, same as the retryTarget path.
+        bubble = addMessageRow('ai', '', undefined, aiIndex);
+        row = bubble.closest('.message-row');
+      }
+      bubble.innerHTML = '';
+      const textDiv = document.createElement('div');
+      textDiv.className = 'bubble-text error-text';
+      textDiv.textContent = text;
+      bubble.appendChild(textDiv);
+      const oldActions = row.querySelector('.message-actions');
+      const newActions = buildRetryOnlyActionsDiv(timeStr);
+      if (oldActions) oldActions.replaceWith(newActions); else row.querySelector('.message-content').appendChild(newActions);
+    }
+
     // Share mode's own minimal actions row -- just the muted time + a copy icon, reusing
     // .message-actions/.action-btn/.message-time verbatim so the same hover-to-reveal CSS
     // (.message-row:hover, .message-content:hover) applies with no extra rules needed. Never
@@ -9456,6 +9518,22 @@ function plainTextFromMarkdown(text) {
           addMessageRow('ai', msg.text, lastUserText, i, msg.diagram, msg, beforeNode);
         }
       }
+      // A /chat failure is never saved to currentConversation (see showErrorBubble) -- if the
+      // page gets reloaded (or a different chat opened and back) right after one, or after a tab
+      // closed mid-request, the student's own question is the last thing actually persisted, with
+      // no answer ever written. Previously this just rendered as a bare, dead-looking user bubble
+      // with no indication anything needs to happen; Claude's own chat offers Retry here instead.
+      // Guarded to the tail-render call only (beforeNode null, ending at the real array end) --
+      // loadOlderMessages prepends older history with a real anchor and never reaches this message.
+      // Never in SHARE_MODE: a shared snapshot has no live chat behind it for its (possibly
+      // anonymous) viewer to retry, same reasoning as every other action this view already hides.
+      if (!SHARE_MODE && !beforeNode && endIndexExclusive === messages.length && messages.length > 0 &&
+          messages[messages.length - 1].role === 'user') {
+        const bubble = addMessageRow('ai', '', undefined, messages.length);
+        const row = bubble.closest('.message-row');
+        const oldActions = row.querySelector('.message-actions');
+        if (oldActions) oldActions.replaceWith(buildRetryOnlyActionsDiv(''));
+      }
     }
 
     // Scrolling near the top calls this (see the chatWindow 'scroll' listener). Everything is
@@ -10365,13 +10443,13 @@ function plainTextFromMarkdown(text) {
 
         if (!response.ok) {
           removeTypingRow();
-          // addMessageRow's 4th arg (msgIndex) is what buildActionsDiv's Retry button reads via
-          // row.dataset.msgIndex -- omitting it (as these three calls used to) leaves the button
-          // fully rendered but permanently dead: retryMessage() reads NaN from the unset dataset,
-          // fails its `isNaN(aiIndex)` guard, and returns before ever calling streamAIResponse, so
-          // clicking Retry on any failed answer fired no request at all, no console error either.
-          // aiIndex is already the right value here regardless of retryTarget -- it's exactly
-          // where this failed attempt's answer would have landed.
+          // showErrorBubble's aiIndex/retryTarget args are what let its Retry button work AND
+          // keep updating the same row in place on a repeated failure, instead of (as a plain
+          // addMessageRow call here used to) leaving Retry permanently dead (retryMessage() read
+          // NaN from an unset dataset.msgIndex and bailed before ever calling streamAIResponse)
+          // or, once that was fixed, stacking a second error row under the first every time a
+          // retry failed again. aiIndex is already the right value here regardless of retryTarget
+          // -- it's exactly where this failed attempt's answer would have landed.
           if (response.status === 402) {
             await refreshUsageBanner(); // updates userPlan too, so the check below reflects the real plan
             // Weekly limit shares this same 402 path (see server.py's enforce_daily_budget) --
@@ -10381,7 +10459,7 @@ function plainTextFromMarkdown(text) {
             try { limitDetail = (await response.json()).detail || {}; } catch (e) {}
             const msgKey = limitDetail.reset_at_monday_ist ? 'weeklyLimitReachedMessage' :
               (!session ? 'guestLimitReachedMessage' : (userPlan === 'pro' ? 'proLimitReachedMessage' : (userPlan === 'max' ? 'maxLimitReachedMessage' : 'limitReachedMessage')));
-            addMessageRow('ai', t('chat', msgKey), undefined, aiIndex);
+            showErrorBubble(t('chat', msgKey), aiIndex, retryTarget);
           } else if (response.status === 413) {
             let detail = {};
             try { detail = (await response.json()).detail || {}; } catch (e) {}
@@ -10403,9 +10481,9 @@ function plainTextFromMarkdown(text) {
                 msg += ' ' + t('chat', 'pdfLimitUpgrade').replace('{tier}', detail.next_tier);
               }
             }
-            addMessageRow('ai', msg, undefined, aiIndex);
+            showErrorBubble(msg, aiIndex, retryTarget);
           } else {
-            addMessageRow('ai', 'Something went wrong. Please try again.', undefined, aiIndex);
+            showErrorBubble(t('chat', 'genericErrorRetry'), aiIndex, retryTarget);
           }
           isStreaming = false;
           tryApplyPendingOpenChatAction();
@@ -11146,7 +11224,7 @@ function plainTextFromMarkdown(text) {
       } catch (error) {
         removeTypingRow();
         if (error.name !== 'AbortError') {
-          addMessageRow('ai', 'Something went wrong. Please try again.', undefined, aiIndex);
+          showErrorBubble(t('chat', 'genericErrorRetry'), aiIndex, retryTarget);
         }
       }
 

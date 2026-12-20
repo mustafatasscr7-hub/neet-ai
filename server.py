@@ -277,10 +277,16 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://neet-ai-jet.vercel.app"],
     allow_origin_regex=_LOCALHOST_OR_PREVIEW_ORIGIN_REGEX,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    # PUT: PUT /me/settings (added later than this list) was never added here, so every
+    # cross-origin PUT to it has failed preflight with "Disallowed CORS method" since that route
+    # shipped.
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     # X-Device-Id: api-device.js adds it to every website call for per-device rate limits -- same
     # preflight trap as Authorization above if it were missing.
-    allow_headers=["Content-Type", "X-Admin-Key", "Authorization", "X-Device-Id"],
+    # X-Request-Id: chat.html's /chat retry (added later than this list) sends it on every /chat
+    # call, not just retries, so every cross-origin /chat call has failed preflight with
+    # "Disallowed CORS headers" since that commit shipped.
+    allow_headers=["Content-Type", "X-Admin-Key", "Authorization", "X-Device-Id", "X-Request-Id"],
     expose_headers=["X-Cache"],
 )
 
