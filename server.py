@@ -1337,6 +1337,10 @@ class ChatPdfUploadRequest(BaseModel):
     data: str  # base64-encoded PDF bytes
     user_id: str
 
+class ChatPdfThumbUploadRequest(BaseModel):
+    pdf_ref: str  # the chat-upload:// reference /chat-pdf-upload already returned for this PDF
+    data: str     # base64-encoded JPEG bytes
+
 class DiagramCreate(BaseModel):
     subject: str
     class_: Optional[int] = Field(None, alias="class")
@@ -9364,16 +9368,18 @@ def _share_url(share_id: str) -> str:
     return f"/share/{share_id}"
 
 def _build_share_snapshot(title, messages) -> dict:
-    """Strips a chat's messages down to {role, text, time} per message, plus hasPdf/pdfName when
-    the original carried a PDF attachment -- no images, the pdf storage reference itself,
-    diagram, versions, plannerCard/plannerUpgrade, ncertQuotes, runningSummary or any other field
-    a live message object carries. `text` is copied verbatim (never re-formatted or
-    name-stripped) -- only which fields travel is filtered here, not their content.
+    """Strips a chat's messages down to {role, text, time} per message, plus hasPdf/pdfName/
+    pdfPages when the original carried a PDF attachment -- no images, the pdf storage reference
+    itself, pdfThumb, diagram, versions, plannerCard/plannerUpgrade, ncertQuotes, runningSummary
+    or any other field a live message object carries. `text` is copied verbatim (never
+    re-formatted or name-stripped) -- only which fields travel is filtered here, not their
+    content.
 
-    hasPdf/pdfName let a shared chat still show the same file card a live chat does (name only,
-    see chat.html's addMessageRow), without handing a stranger anything that resolves to the
-    private file: pdf (the chat-upload:// reference /chat-uploads/sign would sign) never travels,
-    and pdfName is just whatever filename the student's own browser reported at attach time."""
+    hasPdf/pdfName/pdfPages let a shared chat still show the same file card a live chat does
+    (name + page count, see chat.html's addMessageRow), without handing a stranger anything that
+    resolves to the private file: pdf (the chat-upload:// reference /chat-uploads/sign would
+    sign) and pdfThumb (ditto, for the thumbnail) never travel -- pdfName/pdfPages are just
+    whatever the student's own browser recorded at attach time, no reference to open."""
     out = []
     for m in (messages or []):
         if not isinstance(m, dict):
@@ -9383,6 +9389,8 @@ def _build_share_snapshot(title, messages) -> dict:
             out_m["hasPdf"] = True
             if m.get("pdfName"):
                 out_m["pdfName"] = m["pdfName"]
+            if isinstance(m.get("pdfPages"), int):
+                out_m["pdfPages"] = m["pdfPages"]
         out.append(out_m)
     return {"title": title or "Untitled chat", "messages": out}
 
@@ -15393,9 +15401,10 @@ async def admin_convert_krutidev(req: KrutiDevConvertRequest, _: None = Depends(
 # Students' images and PDFs live in a PRIVATE bucket (since 2026-10-16, created by
 # create_chat_uploads_bucket.sql). They used to sit in the public DIAGRAMS_BUCKET under
 # chat-uploads/, where anyone holding the URL could open a student's photo. Objects are keyed
-# <user_id>/<hex>.<ext> (PDFs under <user_id>/pdfs/) and only the service key can read them:
-# clients get short-lived signed URLs from /chat-uploads/sign, which only ever signs paths inside
-# the caller's own folder.
+# <user_id>/<hex>.<ext> (PDFs under <user_id>/pdfs/, and a PDF's own rendered first-page
+# thumbnail, if any, right next to it under the SAME hex as <user_id>/pdfs/<hex>.thumb.jpg -- see
+# /chat-pdf-thumb-upload) and only the service key can read them: clients get short-lived signed
+# URLs from /chat-uploads/sign, which only ever signs paths inside the caller's own folder.
 #
 # chats.messages stores a stable reference, chat-upload://<user_id>/[pdfs/]<hex>.<ext>, never a
 # URL that expires. Two older forms are still in real chats and are accepted wherever a reference
@@ -15420,7 +15429,11 @@ _CHAT_UPLOAD_REF_RE = re.compile(
     rf"(?:chat-upload://(?P<uid>{_CHAT_UPLOAD_UUID})/"
     rf"|{re.escape(SUPABASE_URL or '')}/storage/v1/object/public/{DIAGRAMS_BUCKET}/chat-uploads/(?:(?P<pub_uid>{_CHAT_UPLOAD_UUID})/)?"
     rf"|{re.escape(SUPABASE_URL or '')}/storage/v1/object/sign/{CHAT_UPLOADS_BUCKET}/(?P<sign_uid>{_CHAT_UPLOAD_UUID})/)"
-    r"(?P<pdfs>pdfs/)?(?P<hex>[0-9a-f]{32})\.(?P<ext>jpg|jpeg|png|webp|gif|pdf)(?:\?\S*)?"  # .jpeg: Sept 2026 uploads
+    # (?P<thumb>\.thumb)? -- a PDF's own first-page thumbnail, stored next to it as
+    # <hex>.thumb.jpg (same hex, see /chat-pdf-thumb-upload). The `?` is safe to backtrack over:
+    # for a ref with no ".thumb" this group just matches empty and ext still anchors on the
+    # literal "." immediately before it, same as before this existed.
+    r"(?P<pdfs>pdfs/)?(?P<hex>[0-9a-f]{32})(?P<thumb>\.thumb)?\.(?P<ext>jpg|jpeg|png|webp|gif|pdf)(?:\?\S*)?"  # .jpeg: Sept 2026 uploads
 )
 
 def _chat_upload_path(ref, user_id: str) -> Optional[str]:
@@ -15430,12 +15443,19 @@ def _chat_upload_path(ref, user_id: str) -> Optional[str]:
     if not user_id or not isinstance(ref, str):
         return None
     m = _CHAT_UPLOAD_REF_RE.fullmatch(ref.strip())
-    if not m or (m["ext"] == "pdf") != bool(m["pdfs"]):
+    if not m:
+        return None
+    if m["thumb"]:
+        # Always a small JPEG living under pdfs/, next to the PDF it previews -- a bare (non-
+        # thumbnail) image inside pdfs/ is still rejected below, same as before this existed.
+        if not m["pdfs"] or m["ext"] not in ("jpg", "jpeg"):
+            return None
+    elif (m["ext"] == "pdf") != bool(m["pdfs"]):
         return None
     owner = m["uid"] or m["pub_uid"] or m["sign_uid"] or user_id
     if owner != user_id:
         return None
-    return f"{owner}/{m['pdfs'] or ''}{m['hex']}.{m['ext']}"
+    return f"{owner}/{m['pdfs'] or ''}{m['hex']}{m['thumb'] or ''}.{m['ext']}"
 
 async def _sign_chat_upload_paths(paths) -> Dict[str, tuple]:
     """{path: (signed url, expires at)} for every path that exists; missing objects are left out.
@@ -15684,6 +15704,34 @@ async def chat_pdf_upload(body: ChatPdfUploadRequest, _: None = Depends(rate_lim
         return await _store_chat_upload(path, file_bytes, "application/pdf")
     except Exception as e:
         print(f"CHAT PDF UPLOAD ERROR (user_id={body.user_id}): {e}", flush=True)
+        return {"error": "Something went wrong. Please try again."}
+
+# A PDF's own first-page thumbnail, rendered client-side (chat.html's extractPdfPreview) and
+# stored next to it under the SAME hex, as <hex>.thumb.jpg -- so chat.html's buildPdfCardEl can
+# show the real file card after a reload, not just the generic icon /chat-pdf-upload alone left
+# it with. pdf_ref must already name a PDF this student owns (never a fresh hex of the caller's
+# choosing) so a thumbnail can only ever attach itself to a PDF that's actually theirs.
+MAX_CHAT_PDF_THUMB_BYTES = 40 * 1024  # the client aims for ~30 KB; this just leaves it headroom
+@app.post("/chat-pdf-thumb-upload")
+async def chat_pdf_thumb_upload(body: ChatPdfThumbUploadRequest, _: None = Depends(rate_limit(10, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    pdf_path = _chat_upload_path(body.pdf_ref, verified_user_id)
+    if not pdf_path or not pdf_path.startswith(f"{verified_user_id}/pdfs/") or not pdf_path.endswith(".pdf"):
+        return {"error": "Invalid PDF reference"}
+    try:
+        file_bytes = base64.b64decode(body.data)
+    except Exception:
+        return {"error": "Could not decode thumbnail data"}
+    if len(file_bytes) > MAX_CHAT_PDF_THUMB_BYTES:
+        return {"error": "Thumbnail too large"}
+    if not file_bytes.startswith(b"\xff\xd8\xff"):  # JPEG magic -- same spirit as the PDF upload's own %PDF- check
+        return {"error": "Only JPEG thumbnails can be uploaded"}
+    thumb_path = pdf_path[:-len(".pdf")] + ".thumb.jpg"
+    try:
+        return await _store_chat_upload(thumb_path, file_bytes, "image/jpeg")
+    except Exception as e:
+        print(f"CHAT PDF THUMB UPLOAD ERROR (user_id={verified_user_id}): {e}", flush=True)
         return {"error": "Something went wrong. Please try again."}
 
 # ---------- Account deletion (Play Store requirement) ----------

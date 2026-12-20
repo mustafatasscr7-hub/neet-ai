@@ -1362,8 +1362,13 @@
     .welcome-greeting-row { display: flex; align-items: center; gap: 12px; }
     .welcome-logo { width: 32px; height: 32px; flex-shrink: 0; }
 
-    .welcome-search { max-width: 580px; width: 100%; background: #111; border: 1px solid #2a2a2a; border-radius: 12px; display: flex; align-items: flex-end; gap: 8px; padding: 12px 16px; transition: border-color 0.2s; }
+    /* Column now (was a single row) so an attached PDF/image preview can sit INSIDE this box,
+       above the actual search row, the same way .input-wrapper/.input-row already does for the
+       open-chat composer -- see #welcome-attachment-preview-inner's new position in the markup
+       and .welcome-search-row below for the row that used to be this element's entire content. */
+    .welcome-search { max-width: 580px; width: 100%; background: #111; border: 1px solid #2a2a2a; border-radius: 12px; display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 12px 16px; transition: border-color 0.2s; }
     .welcome-search:focus-within { border-color: #4f8ef740; }
+    .welcome-search-row { display: flex; align-items: flex-end; gap: 8px; width: 100%; }
     .welcome-search input, .welcome-search textarea { flex: 1; background: transparent; border: none; color: #ececec; font-size: var(--chat-font-size, 14px); font-family: 'Inter', sans-serif; outline: none; }
     .welcome-search input::placeholder, .welcome-search textarea::placeholder { color: #444; }
     /* Same auto-grow cap as the main composer's #userInput (.input-wrapper textarea) -- this is
@@ -1772,35 +1777,39 @@
     /* Stands in for a sent image whose file can't be loaded any more (setChatUploadImage). */
     .chat-img-unavailable { width: 160px; height: 110px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; text-align: center; padding: 8px; border: 1px solid #2a2a3a; border-radius: 12px; color: #999; font-size: 12px; }
     body.light-mode .chat-img-unavailable { border-color: #e2e2e8 !important; color: #777 !important; }
-    /* Stands in for a user message sent with a PDF attachment -- addMessageRow only ever
-       appended the images/quote UI for a user turn, never anything for msgObj.pdf, so a
-       caption-less PDF send rendered as an empty gap (see addMessageRow's user branch). Mirrors
-       .chat-img-unavailable's box language rather than the pre-send compose-bar chip
-       (renderAttachmentPreview), which uses emoji + inline hex and isn't meant to persist in
-       history. */
-    .chat-pdf-chip { display: inline-flex; align-items: center; gap: 10px; width: fit-content; max-width: 240px; border: 1px solid #2a2a3a; border-radius: 12px; padding: 8px 12px; margin-bottom: 6px; color: #ccc; font-size: 12px; background: rgba(255,255,255,0.03); }
-    .chat-pdf-chip svg { width: 20px; height: 20px; flex-shrink: 0; color: #999; }
+    /* PDF/image attachment card -- shared by the pre-send composer preview, a sent message's own
+       card and a shared-chat snapshot's read-only card (addMessageRow only ever appended the
+       images/quote UI for a user turn before this existed, never anything for msgObj.pdf, so a
+       caption-less PDF send rendered as an empty gap). Styled after Claude.ai's own composer
+       attachment chip: a small paper-look thumbnail on the left, filename (extension dropped --
+       the card is already unambiguously a PDF) and a muted page count on the right. Full
+       filename + file size live in the card's title tooltip instead, never on the card face. */
+    .chat-pdf-chip { position: relative; display: inline-flex; align-items: center; gap: 10px; width: 260px; max-width: 100%; box-sizing: border-box; border: 1px solid #2a2a2a; border-radius: 12px; padding: 8px 10px; margin: 0 10px 8px 0; color: #e6e6e8; font-size: 13px; background: #0b0b0e; }
+    .chat-pdf-chip-thumb { width: 48px; height: 48px; flex-shrink: 0; border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center; background: #fff; border: 1px solid rgba(0,0,0,0.14); }
+    .chat-pdf-chip-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .chat-pdf-chip-thumb svg { width: 22px; height: 22px; color: #9a9aa2; }
+    .chat-pdf-chip-thumb.chat-pdf-chip-thumb-loading { background: transparent; border-color: transparent; }
     .chat-pdf-chip-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-    .chat-pdf-chip .chat-pdf-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: inherit; }
-    .chat-pdf-chip .chat-pdf-chip-sub { font-size: 11px; color: #888; white-space: nowrap; }
+    .chat-pdf-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; color: inherit; }
+    .chat-pdf-chip-sub { font-size: 12px; color: #8c8c92; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     /* Owner's own sent card / a composer card still uploading or signed through: clickable
        affordance uses the site's blue accent (.send-btn's own #4f8ef7), never the purple the
        diagram modal elsewhere uses, so a file card never reads as "the same thing as a diagram". */
     .chat-pdf-chip.chat-pdf-chip-clickable { cursor: pointer; transition: border-color 0.15s, background 0.15s; }
     .chat-pdf-chip.chat-pdf-chip-clickable:hover { border-color: #4f8ef7; background: rgba(79,142,247,0.08); }
-    .chat-pdf-chip.chat-pdf-chip-clickable:hover svg { color: #4f8ef7; }
-    .chat-pdf-chip-remove { background: transparent; border: none; color: #666; cursor: pointer; font-size: 14px; line-height: 1; padding: 2px; margin-left: 2px; flex-shrink: 0; border-radius: 4px; }
-    .chat-pdf-chip-remove:hover { color: #ccc; background: rgba(255,255,255,0.08); }
-    .chat-pdf-chip.chat-pdf-chip-uploading { opacity: 0.7; }
-    .chat-pdf-chip-spinner { width: 20px; height: 20px; flex-shrink: 0; border: 2px solid #444; border-top-color: #4f8ef7; border-radius: 50%; animation: chatPdfSpin 0.7s linear infinite; }
+    /* Round badge overlapping the card's top-right corner -- always visible (not hover-revealed),
+       a real <button> so it's keyboard-reachable in normal tab order without extra JS. */
+    .chat-pdf-chip-remove { position: absolute; top: -7px; right: -7px; width: 20px; height: 20px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; background: #303034; border: none; color: #fff; border-radius: 50%; cursor: pointer; font-size: 11px; line-height: 1; padding: 0; box-shadow: 0 1px 3px rgba(0,0,0,0.4); }
+    .chat-pdf-chip-remove:hover { background: #1c1c1f; }
+    .chat-pdf-chip.chat-pdf-chip-uploading { opacity: 0.85; }
+    .chat-pdf-chip-spinner { width: 20px; height: 20px; flex-shrink: 0; border: 2px solid #3a3a3e; border-top-color: #4f8ef7; border-radius: 50%; animation: chatPdfSpin 0.7s linear infinite; }
     @keyframes chatPdfSpin { to { transform: rotate(360deg); } }
     .chat-pdf-chip.chat-pdf-chip-error { border-color: #a33; }
     .chat-pdf-chip.chat-pdf-chip-error .chat-pdf-chip-sub { color: #e07a7a; }
-    body.light-mode .chat-pdf-chip { border-color: #e2e2e8 !important; color: #444 !important; background: rgba(0,0,0,0.02) !important; }
-    body.light-mode .chat-pdf-chip svg { color: #777 !important; }
-    body.light-mode .chat-pdf-chip .chat-pdf-chip-sub { color: #888 !important; }
-    body.light-mode .chat-pdf-chip-remove { color: #999 !important; }
-    body.light-mode .chat-pdf-chip-remove:hover { color: #444 !important; background: rgba(0,0,0,0.06) !important; }
+    body.light-mode .chat-pdf-chip { border-color: #e2e2e8 !important; color: #28282b !important; background: #f1f1f4 !important; }
+    body.light-mode .chat-pdf-chip-thumb { border-color: rgba(0,0,0,0.12) !important; }
+    body.light-mode .chat-pdf-chip-thumb svg { color: #8a8a90 !important; }
+    body.light-mode .chat-pdf-chip-sub { color: #7c7c84 !important; }
     body.light-mode .chat-pdf-chip.chat-pdf-chip-clickable:hover { border-color: #4f8ef7 !important; background: rgba(79,142,247,0.06) !important; }
     body.light-mode .chat-pdf-chip-spinner { border-color: #ccc; border-top-color: #4f8ef7; }
 
@@ -2490,8 +2499,9 @@
           <img src="/assets/logo.svg" alt="NEET-AI" class="welcome-logo" />
           <h2 id="welcomeGreeting">What do you want to learn today?</h2>
         </div>
-        <div id="welcome-attachment-preview-inner" style="display:none;width:100%;max-width:580px;"></div>
         <div class="welcome-search">
+          <div id="welcome-attachment-preview-inner" style="display:none;"></div>
+          <div class="welcome-search-row">
           <button id="welcomePlusBtn" onclick="togglePlusMenu(this)" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Add attachment" data-i18n-title="chat.addAttachment">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           </button>
@@ -2502,6 +2512,7 @@
           <button class="welcome-send" id="welcomeSend">
             <svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.59 5.58L20 12l-8-8-8 8z"/></svg>
           </button>
+          </div>
         </div>
         <div class="input-hint" data-i18n="chat.disclaimerMistakes">NEET-AI can make mistakes.</div>
         <div class="input-hint input-hint-source" data-i18n="chat.disclaimerSource">Based on NCERT textbook content</div>
@@ -3385,6 +3396,18 @@ let selectedImages = [];
     // all, so an oversized pick fails instantly instead of after a slow FileReader pass only to
     // be rejected by /chat-pdf-upload's own identical cap.
     const MAX_CHAT_PDF_BYTES = 20 * 1024 * 1024;
+    // Page count + thumbnail, read client-side with pdf.js once the file is attached (see
+    // extractPdfPreview/addPdfFile). selectedPDFPages/selectedPDFThumbLocalUrl drive the live
+    // composer card the instant extraction settles; selectedPDFMetaPending just tells the card
+    // whether to show "PDF" (pending/never resolved a page count) or lean on selectedPDFPages.
+    let selectedPDFPages = null;
+    let selectedPDFMetaPending = false;
+    let selectedPDFThumbLocalUrl = null;
+    // Resolves once extraction AND (if a thumbnail came out of it) the thumbnail's own upload to
+    // the private bucket have both settled, to {pages, thumbRef}. sendMessage awaits this the
+    // same way it awaits selectedPDFUploadPromise -- see its own comment for why that never
+    // meaningfully delays a send: both start together, the instant the file is attached.
+    let selectedPDFMetaPromise = null;
 
     // Claude-style compact file card, shared by the composer preview, a sent message's own card
     // and a shared-chat snapshot's read-only card -- same markup everywhere, just with different
@@ -3411,7 +3434,32 @@ let selectedImages = [];
       return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
     }
 
-    // opts: { name, size, status: 'uploading'|'error'|undefined, onClick, onRemove }
+    // "1 page" vs "{n} pages" -- localizeNum (i18n.js) gives the count itself Devanagari digits
+    // in Hindi the same way every other on-screen number does; t()'s own digit pass only ever
+    // touches the STATIC template text, never a value substituted in afterward.
+    function formatPdfPages(n) {
+      return t('chat', n === 1 ? 'pdfPageSingular' : 'pdfPagesPlural').replace('{n}', localizeNum(n));
+    }
+
+    // Swaps a card's generic icon for the real first-page thumbnail once it's resolved -- ref is
+    // either a chat-upload:// reference (a persisted/sent card, needs a signed URL first, see
+    // resolveChatUpload) or a plain data: URL (the live composer preview, already resolved,
+    // passed straight through by resolveChatUpload unchanged). Unlike setChatUploadImage, a
+    // thumbnail is purely decorative: on any failure the icon already in `thumbEl` just stays,
+    // no "unavailable" box, no retry -- the card is never worse than it was before this ran.
+    function setChatPdfCardThumb(thumbEl, ref) {
+      resolveChatUpload(ref).then(url => {
+        if (!url || !thumbEl.isConnected) return;
+        const img = document.createElement('img');
+        img.alt = '';
+        img.onload = function() { thumbEl.innerHTML = ''; thumbEl.appendChild(img); };
+        img.src = url;
+      });
+    }
+
+    // opts: { name, size, status: 'uploading'|'error'|undefined, errorMessage,
+    //         pages: number|undefined, pagesPending: boolean, thumbRef: string|undefined,
+    //         onClick, onRemove }
     function buildPdfCardEl(opts) {
       const chip = document.createElement('div');
       chip.className = 'chat-pdf-chip';
@@ -3419,41 +3467,57 @@ let selectedImages = [];
       if (opts.status === 'error') chip.classList.add('chat-pdf-chip-error');
       if (opts.onClick) { chip.classList.add('chat-pdf-chip-clickable'); chip.onclick = opts.onClick; }
 
+      const fullName = opts.name || t('chat', 'pdfAttachment');
+      const sizeStr = opts.size != null ? formatFileSize(opts.size) : '';
+      // Full filename + size live here instead of on the card face (see the CSS comment).
+      chip.title = sizeStr ? `${fullName} · ${sizeStr}` : fullName;
+
+      const thumb = document.createElement('div');
+      thumb.className = 'chat-pdf-chip-thumb';
       if (opts.status === 'uploading') {
+        thumb.classList.add('chat-pdf-chip-thumb-loading');
         const spinner = document.createElement('div');
         spinner.className = 'chat-pdf-chip-spinner';
-        chip.appendChild(spinner);
+        thumb.appendChild(spinner);
       } else {
         const iconWrap = document.createElement('span');
         iconWrap.innerHTML = CHAT_PDF_ICON_SVG;
-        chip.appendChild(iconWrap.firstChild);
+        thumb.appendChild(iconWrap.firstChild);
+        if (opts.thumbRef) setChatPdfCardThumb(thumb, opts.thumbRef);
       }
+      chip.appendChild(thumb);
 
       const meta = document.createElement('div');
       meta.className = 'chat-pdf-chip-meta';
       const nameSpan = document.createElement('span');
       nameSpan.className = 'chat-pdf-chip-name';
-      const fullName = opts.name || t('chat', 'pdfAttachment');
-      nameSpan.textContent = truncateMiddle(fullName, 28);
-      nameSpan.title = fullName;
+      // Extension dropped -- the card's own icon/thumbnail already says "this is a PDF", so the
+      // name line can spend its width on the part that actually distinguishes one file from
+      // another.
+      const displayName = opts.name ? fullName.replace(/\.pdf$/i, '') : fullName;
+      nameSpan.textContent = truncateMiddle(displayName, 26);
       // No real filename known (a message sent before filenames were tracked, or a shared
       // snapshot of one) -- the fallback is short enough it's never truncated, so a language
       // switch can safely re-translate it in place like every other data-i18n element.
       if (!opts.name) nameSpan.setAttribute('data-i18n', 'chat.pdfAttachment');
       meta.appendChild(nameSpan);
 
-      const subParts = ['PDF'];
-      if (opts.status === 'uploading') subParts.push(t('chat', 'pdfUploading'));
-      else if (opts.status === 'error') subParts.push(opts.errorMessage || t('chat', 'pdfUploadFailed'));
-      else if (opts.size != null) subParts.push(formatFileSize(opts.size));
       const sub = document.createElement('span');
       sub.className = 'chat-pdf-chip-sub';
-      sub.textContent = subParts.join(' · ');
+      if (opts.status === 'uploading') sub.textContent = [t('chat', 'pdfAttachment'), t('chat', 'pdfUploading')].join(' · ');
+      else if (opts.status === 'error') sub.textContent = [t('chat', 'pdfAttachment'), opts.errorMessage || t('chat', 'pdfUploadFailed')].join(' · ');
+      else if (typeof opts.pages === 'number') sub.textContent = formatPdfPages(opts.pages);
+      // Page count never came through (pdf.js still working on it, or it tried and failed, or
+      // this is older data from before page counts existed) -- the size shown in that last case
+      // is the one place this card's face falls back to it, since there is nothing better to say.
+      else if (!opts.pagesPending && sizeStr) sub.textContent = [t('chat', 'pdfAttachment'), sizeStr].join(' · ');
+      else sub.textContent = t('chat', 'pdfAttachment');
       meta.appendChild(sub);
       chip.appendChild(meta);
 
       if (opts.onRemove) {
         const rm = document.createElement('button');
+        rm.type = 'button';
         rm.className = 'chat-pdf-chip-remove';
         rm.textContent = '✕';
         rm.setAttribute('aria-label', 'Remove');
@@ -3471,7 +3535,7 @@ let selectedImages = [];
     function flashPdfError(name, errorMessage) {
       const onWelcome = !!document.getElementById('welcome');
       const container = document.getElementById(onWelcome ? 'welcome-attachment-preview-inner' : 'attachment-preview-inner');
-      container.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 0;flex-wrap:wrap;' + (onWelcome ? 'width:100%;max-width:580px;' : '');
+      container.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 0;flex-wrap:wrap;' + (onWelcome ? 'width:100%;' : '');
       const card = buildPdfCardEl({ name, status: 'error', errorMessage, onRemove: function() { card.remove(); } });
       container.appendChild(card);
       setTimeout(function() { if (card.isConnected) card.remove(); }, 5000);
@@ -3752,6 +3816,107 @@ let selectedImages = [];
       this.value = '';
     });
 
+    // pdf.js, vendored under /vendor/pdfjs (no CDN -- vercel.json's CSP only ever had to allow
+    // 'self' for it) and loaded lazily: a student who never attaches a PDF never pays for either
+    // file. GlobalWorkerOptions.workerSrc is set exactly once, on the first attach.
+    let pdfJsLibPromise = null;
+    function loadPdfJsLib() {
+      if (!pdfJsLibPromise) {
+        pdfJsLibPromise = import('/vendor/pdfjs/pdf.min.mjs').then(function(lib) {
+          lib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
+          return lib;
+        });
+      }
+      return pdfJsLibPromise;
+    }
+
+    function dataUrlToBytes(dataUrl) {
+      const binary = atob(dataUrl.split(',')[1]);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return bytes;
+    }
+
+    // First-page thumbnail (rendered to a small JPEG) + page count, entirely client-side. The
+    // two are split into separate try/catches below: doc.numPages comes straight from the file's
+    // own structure, so a page that fails to RENDER (an embedded font/CMap this slim vendored
+    // build doesn't carry) still leaves the page count intact -- only the thumbnail is lost.
+    // Returns null only if the document itself can't even be opened (corrupt/encrypted/not
+    // actually a PDF) -- the card still attaches and sends fine either way (see addPdfFile),
+    // just as a generic "PDF" card with no page count.
+    const PDF_THUMB_WIDTH = 160;        // matches the ~160px-wide thumbnail the task asks to upload
+    const PDF_THUMB_MAX_BYTES = 30 * 1024;
+    async function extractPdfPreview(dataUrl) {
+      let doc = null, pages = null;
+      try {
+        const pdfjsLib = await loadPdfJsLib();
+        doc = await pdfjsLib.getDocument({ data: dataUrlToBytes(dataUrl) }).promise;
+        pages = doc.numPages;
+      } catch (e) {
+        return null;
+      }
+      let thumbDataUrl = null, thumbBlob = null;
+      try {
+        const page = await doc.getPage(1);
+        const base = page.getViewport({ scale: 1 });
+        const viewport = page.getViewport({ scale: PDF_THUMB_WIDTH / base.width });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport: viewport }).promise;
+        // A dense textbook page can render heavier than a photo at the same pixel size --
+        // step quality down until it fits the upload budget, or give up on uploading it (the
+        // local preview below still uses whatever came out of the last attempt either way).
+        let blob = null;
+        for (const quality of [0.75, 0.55, 0.4, 0.25]) {
+          blob = await new Promise(function(resolve) { canvas.toBlob(resolve, 'image/jpeg', quality); });
+          if (!blob || blob.size <= PDF_THUMB_MAX_BYTES) break;
+        }
+        if (blob) {
+          thumbDataUrl = await new Promise(function(resolve) {
+            const fr = new FileReader();
+            fr.onload = function() { resolve(fr.result); };
+            fr.onerror = function() { resolve(null); };
+            fr.readAsDataURL(blob);
+          });
+          if (blob.size <= PDF_THUMB_MAX_BYTES) thumbBlob = blob;
+        }
+      } catch (e) {
+        // Page count above still stands -- see this function's own comment.
+      } finally {
+        doc.destroy();
+      }
+      return { pages: pages, thumbDataUrl: thumbDataUrl, thumbBlob: thumbBlob };
+    }
+
+    // Uploads the rendered thumbnail next to its PDF in the same private bucket -- pdfRef is the
+    // chat-upload:// reference /chat-pdf-upload already returned, which /chat-pdf-thumb-upload
+    // uses server-side to place this under the SAME hex, just as <hex>.thumb.jpg (see its own
+    // comment in server.py). Never awaited before a PDF upload itself resolves -- a reference
+    // for a PDF that doesn't exist yet has nothing to attach next to.
+    async function uploadChatPdfThumbForPersistence(pdfRef, blob) {
+      try {
+        const { data: { session } } = await client.auth.getSession();
+        if (!session) return null;
+        const base64 = await new Promise(function(resolve) {
+          const fr = new FileReader();
+          fr.onload = function() { resolve(fr.result.split(',')[1]); };
+          fr.onerror = function() { resolve(null); };
+          fr.readAsDataURL(blob);
+        });
+        if (!base64) return null;
+        const res = await fetch(`${API_BASE}/chat-pdf-thumb-upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
+          body: JSON.stringify({ pdf_ref: pdfRef, data: base64 })
+        });
+        const json = await res.json();
+        return json.ref || null;
+      } catch (e) {
+        return null;
+      }
+    }
+
     // Shared by the pdfInput 'change' handler below, pasting a PDF into the composer and
     // dropping one onto the chat area -- same validation, same composer card, same upload
     // kickoff no matter how the file arrived.
@@ -3773,6 +3938,9 @@ let selectedImages = [];
         selectedPDFName = file.name;
         selectedPDFSize = file.size;
         selectedPDFStatus = 'uploading';
+        selectedPDFPages = null;
+        selectedPDFMetaPending = true;
+        selectedPDFThumbLocalUrl = null;
         renderAttachmentPreview();
         // Captures the exact data URL this upload is for -- if the student removes/replaces the
         // attachment before this settles, selectedPDF has already moved on and this stale result
@@ -3781,6 +3949,29 @@ let selectedImages = [];
         selectedPDFUploadPromise = uploadChatPdfForPersistence(selectedPDF).then(function(ref) {
           if (selectedPDF === forPDF) { selectedPDFStatus = ref ? 'ok' : 'error'; renderAttachmentPreview(); }
           return ref;
+        });
+        // Started here, right after the upload above -- never queued behind it -- so the CPU
+        // work of rendering a page never holds up that network request from firing. The
+        // composer card is updated the moment extraction itself settles (fast, client-only);
+        // the slower thumbnail upload below runs after, gated on selectedPDFUploadPromise since
+        // it needs that PDF's own reference to place the thumbnail next to.
+        const extractionPromise = extractPdfPreview(selectedPDF).then(function(preview) {
+          if (selectedPDF === forPDF) {
+            selectedPDFPages = preview ? preview.pages : null;
+            selectedPDFMetaPending = false;
+            selectedPDFThumbLocalUrl = preview ? preview.thumbDataUrl : null;
+            renderAttachmentPreview();
+          }
+          return preview;
+        });
+        selectedPDFMetaPromise = extractionPromise.then(async function(preview) {
+          if (!preview) return { pages: null, thumbRef: null };
+          let thumbRef = null;
+          if (preview.thumbBlob) {
+            const pdfRef = await selectedPDFUploadPromise;
+            if (pdfRef) thumbRef = await uploadChatPdfThumbForPersistence(pdfRef, preview.thumbBlob);
+          }
+          return { pages: preview.pages, thumbRef: thumbRef };
         });
       };
       reader.readAsDataURL(file);
@@ -3929,7 +4120,7 @@ let selectedImages = [];
       if (otherContainer) otherContainer.innerHTML = '';
       container.innerHTML = '';
       if (selectedImages.length === 0 && !selectedPDF) { container.style.display = 'none'; return; }
-      container.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 0;flex-wrap:wrap;' + (onWelcome ? 'width:100%;max-width:580px;' : '');
+      container.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 0;flex-wrap:wrap;' + (onWelcome ? 'width:100%;' : '');
 
       selectedImages.forEach((img, i) => {
         const wrap = document.createElement('div');
@@ -3944,6 +4135,7 @@ let selectedImages = [];
       if (selectedPDF) {
         container.appendChild(buildPdfCardEl({
           name: selectedPDFName, size: selectedPDFSize, status: selectedPDFStatus,
+          pages: selectedPDFPages, pagesPending: selectedPDFMetaPending, thumbRef: selectedPDFThumbLocalUrl,
           onRemove: removePdfAttachment
         }));
       }
@@ -3968,6 +4160,10 @@ let selectedImages = [];
       selectedPDFSize = null;
       selectedPDFStatus = null;
       selectedPDFUploadPromise = null;
+      selectedPDFPages = null;
+      selectedPDFMetaPending = false;
+      selectedPDFThumbLocalUrl = null;
+      selectedPDFMetaPromise = null;
       document.getElementById('pdfInput').value = '';
       renderAttachmentPreview();
     }
@@ -3979,6 +4175,10 @@ let selectedImages = [];
       selectedPDFSize = null;
       selectedPDFStatus = null;
       selectedPDFUploadPromise = null;
+      selectedPDFPages = null;
+      selectedPDFMetaPending = false;
+      selectedPDFThumbLocalUrl = null;
+      selectedPDFMetaPromise = null;
       document.getElementById('imageInput').value = '';
       document.getElementById('pdfInput').value = '';
       renderAttachmentPreview();
@@ -6800,12 +7000,14 @@ let selectedImages = [];
         // real Storage upload resolves, same idea as the images.data seeding above) so a fresh
         // PDF-only send shows this immediately; msgObj.pdf (the persisted ref) is what survives a
         // reload and is what makes the card clickable (opens showPdfViewer, see below). A shared
-        // snapshot (SHARE_MODE) only ever carries hasPdf/pdfName, never msgObj.pdf (see
-        // _build_share_snapshot server-side) -- so its card renders here too, by name only, but
-        // with no onClick and nothing to resolve: there is no reference in the snapshot to open.
+        // snapshot (SHARE_MODE) only ever carries hasPdf/pdfName/pdfPages, never msgObj.pdf or
+        // pdfThumb (see _build_share_snapshot server-side) -- so its card renders here too, with
+        // a page count when one was ever recorded, but no thumbnail, no onClick and nothing to
+        // resolve: there is no reference in the snapshot to open.
         if (msgObj && (msgObj.pdf || msgObj.pdfName || msgObj.hasPdf)) {
           contentWrapper.appendChild(buildPdfCardEl({
-            name: msgObj.pdfName, size: msgObj.pdfSize,
+            name: msgObj.pdfName, size: msgObj.pdfSize, pages: msgObj.pdfPages,
+            thumbRef: (!SHARE_MODE && msgObj.pdfThumb) ? msgObj.pdfThumb : undefined,
             onClick: (!SHARE_MODE && msgObj.pdf) ? function() { showPdfViewer(msgObj.pdf, msgObj.pdfName); } : undefined
           }));
         }
@@ -7473,6 +7675,12 @@ function plainTextFromMarkdown(text) {
         }
         if (originalUserMsg && originalUserMsg.pdfSize != null) {
           newMsgObj.pdfSize = originalUserMsg.pdfSize;
+        }
+        if (originalUserMsg && originalUserMsg.pdfPages != null) {
+          newMsgObj.pdfPages = originalUserMsg.pdfPages;
+        }
+        if (originalUserMsg && originalUserMsg.pdfThumb) {
+          newMsgObj.pdfThumb = originalUserMsg.pdfThumb;
         }
         if (images.length > 0 || pdf) {
           rawAttachmentCache.set(newMsgObj, { images, pdf });
@@ -9321,7 +9529,7 @@ function plainTextFromMarkdown(text) {
       const welcome = document.createElement('div');
       welcome.className = 'welcome';
       welcome.id = 'welcome';
-      welcome.innerHTML = `<div class="welcome-greeting-row"><img src="/assets/logo.svg" alt="NEET-AI" class="welcome-logo" /><h2 id="welcomeGreeting">${t('chat','welcomeHeading')}</h2></div><div id="welcome-attachment-preview-inner" style="display:none;width:100%;max-width:580px;"></div><div class="welcome-search"><button id="welcomePlusBtn" onclick="togglePlusMenu(this)" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Add attachment"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button><textarea id="welcomeInput" rows="1" placeholder="${t('chat','askPlaceholder')}"></textarea><button id="welcomeVoiceBtn" class="voice-btn" onclick="toggleVoice()" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Voice input"><svg class="voice-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button class="welcome-send" id="welcomeSend"><svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.59 5.58L20 12l-8-8-8 8z"/></svg></button></div><div class="input-hint">${t('chat','disclaimerMistakes')}</div><div class="input-hint input-hint-source">${t('chat','disclaimerSource')}</div>`;
+      welcome.innerHTML = `<div class="welcome-greeting-row"><img src="/assets/logo.svg" alt="NEET-AI" class="welcome-logo" /><h2 id="welcomeGreeting">${t('chat','welcomeHeading')}</h2></div><div class="welcome-search"><div id="welcome-attachment-preview-inner" style="display:none;"></div><div class="welcome-search-row"><button id="welcomePlusBtn" onclick="togglePlusMenu(this)" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Add attachment"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button><textarea id="welcomeInput" rows="1" placeholder="${t('chat','askPlaceholder')}"></textarea><button id="welcomeVoiceBtn" class="voice-btn" onclick="toggleVoice()" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Voice input"><svg class="voice-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button class="welcome-send" id="welcomeSend"><svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.59 5.58L20 12l-8-8-8 8z"/></svg></button></div></div><div class="input-hint">${t('chat','disclaimerMistakes')}</div><div class="input-hint input-hint-source">${t('chat','disclaimerSource')}</div>`;
       chatWindow.appendChild(welcome);
       renderWelcomeGreeting();
       document.getElementById('welcomeInput').addEventListener('keydown', function(e) {
@@ -9728,10 +9936,16 @@ function plainTextFromMarkdown(text) {
       }
       // Same immediate-render idea as images.data above, for the PDF chip (see addMessageRow) --
       // the real Storage ref isn't resolved yet at this point, but the filename is already known
-      // and persists verbatim into chats.messages, so it also survives a reload.
+      // and persists verbatim into chats.messages, so it also survives a reload. pdfPages/
+      // pdfThumb are seeded too when extraction already finished by now (the common case --
+      // see addPdfFile) so the card renders with its real page count/thumbnail on the very first
+      // paint instead of waiting on the await below; pdfThumb is a local data: URL at this point,
+      // which setChatPdfCardThumb (via buildPdfCardEl) already knows how to show directly.
       if (selectedPDF) {
         userMsgObj.pdfName = selectedPDFName || undefined;
         userMsgObj.pdfSize = selectedPDFSize || undefined;
+        if (typeof selectedPDFPages === 'number') userMsgObj.pdfPages = selectedPDFPages;
+        if (selectedPDFThumbLocalUrl) userMsgObj.pdfThumb = selectedPDFThumbLocalUrl;
       }
       addMessageRow('user', text, undefined, userIndex, undefined, userMsgObj);
       input.value = '';
@@ -9748,6 +9962,7 @@ function plainTextFromMarkdown(text) {
       // Captured into a local before clearAttachments() below nulls the module-level variable --
       // same reason imagesPayload/pdfData are captured up here rather than read again later.
       const pdfUploadPromise = selectedPDFUploadPromise;
+      const pdfMetaPromise = selectedPDFMetaPromise;
 
       // Retry/Edit resend these exact bytes later, for the current session, without needing a
       // network re-fetch -- see getResendAttachments's own comment for why this can't just live
@@ -9778,6 +9993,17 @@ function plainTextFromMarkdown(text) {
       if (pdfData) {
         const pdfUrl = await pdfUploadPromise;
         userMsgObj.pdf = pdfUrl || undefined;
+        // pdfMetaPromise started the instant the file was attached (same timing as pdfUploadPromise
+        // above, see addPdfFile) so by now it's almost always already settled too -- this is what
+        // makes the page count/thumbnail survive a reload the same way pdfUrl just did. Not
+        // awaiting it at all would risk the chat's first save (saveToSidebar, just below) landing
+        // before either ever resolves; a fire-and-forget .then here would eventually still mutate
+        // this same userMsgObj, but only in time for a LATER save, not this message's first one.
+        if (pdfMetaPromise) {
+          const meta = await pdfMetaPromise;
+          if (typeof meta.pages === 'number') userMsgObj.pdfPages = meta.pages;
+          if (meta.thumbRef) userMsgObj.pdfThumb = meta.thumbRef;
+        }
       }
 
       // Captured into imagesPayload/pdfData/activeQuotes above already, so clearing the compose-box

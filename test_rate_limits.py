@@ -176,6 +176,7 @@ def test_route_table():
         ("POST", "/report-question"): (20, 60, "account"), ("POST", "/report-diagram"): (20, 60, "account"),
         ("POST", "/mock-tests/attempts"): (20, 60, "account"), ("POST", "/mock-tests/attempts/{attempt_id}/submit"): (30, 60, "account"),
         ("POST", "/chat-image-upload"): (10, 60, "account"), ("POST", "/chat-pdf-upload"): (10, 60, "account"),
+        ("POST", "/chat-pdf-thumb-upload"): (10, 60, "account"),
         ("POST", "/session-feedback"): (10, 60, "account"), ("POST", "/account/delete"): (3, 3600, "account"),
         ("POST", "/pyq"): (15, 60, "device"), ("POST", "/diagram-match"): (15, 60, "device"),
         ("POST", "/classify-difficulty"): (30, 60, "device"), ("POST", "/ensure-correct-answer"): (30, 60, "device"),
