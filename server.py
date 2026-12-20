@@ -9364,15 +9364,26 @@ def _share_url(share_id: str) -> str:
     return f"/share/{share_id}"
 
 def _build_share_snapshot(title, messages) -> dict:
-    """Strips a chat's messages down to exactly {role, text, time} per message -- no images, pdf,
-    pdfName, diagram, versions, plannerCard/plannerUpgrade, ncertQuotes, runningSummary or any
-    other field a live message object carries. `text` is copied verbatim (never re-formatted or
-    name-stripped) -- only which fields travel is filtered here, not their content."""
+    """Strips a chat's messages down to {role, text, time} per message, plus hasPdf/pdfName when
+    the original carried a PDF attachment -- no images, the pdf storage reference itself,
+    diagram, versions, plannerCard/plannerUpgrade, ncertQuotes, runningSummary or any other field
+    a live message object carries. `text` is copied verbatim (never re-formatted or
+    name-stripped) -- only which fields travel is filtered here, not their content.
+
+    hasPdf/pdfName let a shared chat still show the same file card a live chat does (name only,
+    see chat.html's addMessageRow), without handing a stranger anything that resolves to the
+    private file: pdf (the chat-upload:// reference /chat-uploads/sign would sign) never travels,
+    and pdfName is just whatever filename the student's own browser reported at attach time."""
     out = []
     for m in (messages or []):
         if not isinstance(m, dict):
             continue
-        out.append({"role": m.get("role"), "text": m.get("text") or "", "time": m.get("time")})
+        out_m = {"role": m.get("role"), "text": m.get("text") or "", "time": m.get("time")}
+        if m.get("pdf") or m.get("pdfName"):
+            out_m["hasPdf"] = True
+            if m.get("pdfName"):
+                out_m["pdfName"] = m["pdfName"]
+        out.append(out_m)
     return {"title": title or "Untitled chat", "messages": out}
 
 def _share_list_fields(row: dict, invite_counts: dict = None) -> dict:
@@ -15593,6 +15604,14 @@ async def chat_pdf_upload(body: ChatPdfUploadRequest, _: None = Depends(rate_lim
         return {"error": "Could not decode PDF data"}
     if len(file_bytes) > MAX_CHAT_PDF_BYTES:
         return {"error": "PDF too large"}
+    # Unlike the image endpoint above (which fully decodes through Pillow), this never checked
+    # the bytes were actually a PDF at all -- a renamed/relabeled non-PDF file sailed straight
+    # into the private bucket. The %PDF- magic header (every real PDF starts with it, optionally
+    # after a byte-order mark) is a cheap, sufficient gate here: this attachment is never parsed
+    # as a PDF server-side (the /chat vision path reads it as opaque bytes for the model), so
+    # there's no deeper structural check worth the cost the image path's full re-encode pays for.
+    if not file_bytes.lstrip(b"\xef\xbb\xbf").startswith(b"%PDF-"):
+        return {"error": "Only PDF attachments can be uploaded"}
     # Per-user folder -- see /chat-image-upload's identical comment above.
     path = f"{verified_user_id}/pdfs/{uuid.uuid4().hex}.pdf"
     try:

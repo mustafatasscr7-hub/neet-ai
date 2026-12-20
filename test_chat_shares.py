@@ -3,8 +3,9 @@ GET /shares (list), GET /public/shares/{id}. Offline-mock shape like test_chats_
 Supabase is an httpx.MockTransport, nothing here ever reaches the real Supabase project.
 
 Checks:
-1. Create: snapshot excludes attachments/diagram/NCERT-quote data, keeps role/text/time, text
-   unaltered verbatim, chat ownership enforced (other user's chat -> 404).
+1. Create: snapshot excludes attachment/diagram/NCERT-quote data except a PDF's own filename
+   (hasPdf/pdfName, never the storage reference), keeps role/text/time, text unaltered verbatim,
+   chat ownership enforced (other user's chat -> 404).
 2. Create is idempotent: a chat that already has an active share returns that same share, no
    second insert.
 3. Caps: >300 messages and a snapshot over 500 KB are both rejected (400), no row written.
@@ -256,13 +257,20 @@ def test_create_snapshot_fields(client, fake):
     check("snapshot has exactly as many messages as the chat", len(snap["messages"]) == 3, snap)
     original = fake.chats[CHAT_1]["messages"]
     for i, m in enumerate(snap["messages"]):
-        check(f"message {i}: only role/text/time present", set(m.keys()) == {"role", "text", "time"}, m)
+        # Only the user messages in make_messages() carry a pdf/pdfName -- those two extra keys
+        # are the one deliberate exception to the strip (see _build_share_snapshot): a shared
+        # chat still shows the file-attachment card, by name only.
+        want_keys = {"role", "text", "time", "hasPdf", "pdfName"} if original[i].get("pdf") else {"role", "text", "time"}
+        check(f"message {i}: only role/text/time(/hasPdf/pdfName for a PDF message) present", set(m.keys()) == want_keys, m)
         check(f"message {i}: text is byte-for-byte unaltered", m["text"] == original[i]["text"], (m["text"], original[i]["text"]))
         check(f"message {i}: role/time preserved", m["role"] == original[i]["role"] and m["time"] == original[i]["time"], m)
-    check("no image/pdf/diagram/ncertQuotes/versions/plannerCard field anywhere in the snapshot",
+        if original[i].get("pdf"):
+            check(f"message {i}: pdfName carried through, hasPdf set", m["pdfName"] == original[i]["pdfName"] and m["hasPdf"] is True, m)
+    check("no image/diagram/ncertQuotes/versions/plannerCard field, nor the pdf storage reference, anywhere in the snapshot",
           "image" not in json.dumps(snap) and "ncertQuotes" not in json.dumps(snap)
           and "plannerCard" not in json.dumps(snap) and "private-upload" not in json.dumps(snap)
           and "private.pdf" not in json.dumps(snap), snap)
+    check("the PDF's filename IS visible in the snapshot (the one deliberate exception)", "notes.pdf" in json.dumps(snap), snap)
 
 
 def test_ownership_enforced(client, fake):

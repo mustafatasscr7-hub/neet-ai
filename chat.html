@@ -1778,11 +1778,46 @@
        .chat-img-unavailable's box language rather than the pre-send compose-bar chip
        (renderAttachmentPreview), which uses emoji + inline hex and isn't meant to persist in
        history. */
-    .chat-pdf-chip { display: inline-flex; align-items: center; gap: 8px; width: fit-content; max-width: 220px; border: 1px solid #2a2a3a; border-radius: 12px; padding: 8px 12px; margin-bottom: 6px; color: #ccc; font-size: 12px; }
-    .chat-pdf-chip svg { width: 16px; height: 16px; flex-shrink: 0; color: #999; }
-    .chat-pdf-chip .chat-pdf-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    body.light-mode .chat-pdf-chip { border-color: #e2e2e8 !important; color: #444 !important; }
+    .chat-pdf-chip { display: inline-flex; align-items: center; gap: 10px; width: fit-content; max-width: 240px; border: 1px solid #2a2a3a; border-radius: 12px; padding: 8px 12px; margin-bottom: 6px; color: #ccc; font-size: 12px; background: rgba(255,255,255,0.03); }
+    .chat-pdf-chip svg { width: 20px; height: 20px; flex-shrink: 0; color: #999; }
+    .chat-pdf-chip-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .chat-pdf-chip .chat-pdf-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: inherit; }
+    .chat-pdf-chip .chat-pdf-chip-sub { font-size: 11px; color: #888; white-space: nowrap; }
+    /* Owner's own sent card / a composer card still uploading or signed through: clickable
+       affordance uses the site's blue accent (.send-btn's own #4f8ef7), never the purple the
+       diagram modal elsewhere uses, so a file card never reads as "the same thing as a diagram". */
+    .chat-pdf-chip.chat-pdf-chip-clickable { cursor: pointer; transition: border-color 0.15s, background 0.15s; }
+    .chat-pdf-chip.chat-pdf-chip-clickable:hover { border-color: #4f8ef7; background: rgba(79,142,247,0.08); }
+    .chat-pdf-chip.chat-pdf-chip-clickable:hover svg { color: #4f8ef7; }
+    .chat-pdf-chip-remove { background: transparent; border: none; color: #666; cursor: pointer; font-size: 14px; line-height: 1; padding: 2px; margin-left: 2px; flex-shrink: 0; border-radius: 4px; }
+    .chat-pdf-chip-remove:hover { color: #ccc; background: rgba(255,255,255,0.08); }
+    .chat-pdf-chip.chat-pdf-chip-uploading { opacity: 0.7; }
+    .chat-pdf-chip-spinner { width: 20px; height: 20px; flex-shrink: 0; border: 2px solid #444; border-top-color: #4f8ef7; border-radius: 50%; animation: chatPdfSpin 0.7s linear infinite; }
+    @keyframes chatPdfSpin { to { transform: rotate(360deg); } }
+    .chat-pdf-chip.chat-pdf-chip-error { border-color: #a33; }
+    .chat-pdf-chip.chat-pdf-chip-error .chat-pdf-chip-sub { color: #e07a7a; }
+    body.light-mode .chat-pdf-chip { border-color: #e2e2e8 !important; color: #444 !important; background: rgba(0,0,0,0.02) !important; }
     body.light-mode .chat-pdf-chip svg { color: #777 !important; }
+    body.light-mode .chat-pdf-chip .chat-pdf-chip-sub { color: #888 !important; }
+    body.light-mode .chat-pdf-chip-remove { color: #999 !important; }
+    body.light-mode .chat-pdf-chip-remove:hover { color: #444 !important; background: rgba(0,0,0,0.06) !important; }
+    body.light-mode .chat-pdf-chip.chat-pdf-chip-clickable:hover { border-color: #4f8ef7 !important; background: rgba(79,142,247,0.06) !important; }
+    body.light-mode .chat-pdf-chip-spinner { border-color: #ccc; border-top-color: #4f8ef7; }
+
+    /* PDF viewer -- opened by clicking a sent/own PDF card (never in share mode, which never has
+       a signable reference to open). Mirrors showImageLightbox/showDiagramModal's own modal
+       pattern (fixed overlay + Escape-to-close), sized for a document instead of a photo. */
+    .pdf-viewer-box { background: #1e1e2e; border-radius: 12px; padding: 16px; width: min(94vw, 900px); height: min(90vh, 1100px); display: flex; flex-direction: column; }
+    body.light-mode .pdf-viewer-box { background: #fff !important; }
+    .pdf-viewer-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-shrink: 0; }
+    .pdf-viewer-title { margin: 0; color: #4f8ef7; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pdf-viewer-close { background: none; border: none; color: #888; font-size: 20px; cursor: pointer; flex-shrink: 0; }
+    .pdf-viewer-body { flex: 1; min-height: 0; border-radius: 8px; overflow: hidden; background: #141420; display: flex; align-items: center; justify-content: center; }
+    body.light-mode .pdf-viewer-body { background: #f3f3f6 !important; }
+    .pdf-viewer-body iframe { width: 100%; height: 100%; border: none; }
+    .pdf-viewer-state { color: #999; font-size: 13px; text-align: center; padding: 20px; }
+    .pdf-viewer-state button { margin-top: 12px; background: #4f8ef7; border: none; color: #fff; font-size: 13px; padding: 7px 16px; border-radius: 7px; cursor: pointer; }
+    .pdf-viewer-state button:hover { background: #3b7de8; }
     .quoted-context-box { position: relative; width: fit-content; max-width: 220px; max-height: 92px; overflow: hidden; background: rgba(255,255,255,0.06); border-left: 2px solid #8a8a8a; border-radius: 10px; padding: 8px 22px 8px 10px; font-size: 12px; line-height: 1.45; color: #999; margin-bottom: 6px; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
     .quoted-context-box .quote-text { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; text-overflow: ellipsis; }
     .quoted-context-box .quote-dismiss { position: absolute; top: 4px; right: 5px; background: transparent; border: none; color: #666; cursor: pointer; font-size: 12px; line-height: 1; padding: 2px; opacity: 0.7; }
@@ -3329,9 +3364,109 @@ function toggleSearchChats() {
 let selectedImages = [];
     let selectedPDF = null;
     let selectedPDFName = null;
+    let selectedPDFSize = null;
+    // 'uploading' while selectedPDFUploadPromise is in flight, then 'ok' or 'error' once it
+    // settles -- drives the composer card's spinner/error look in renderAttachmentPreview. Never
+    // blocks sending either way (see uploadChatPdfForPersistence's own comment); purely cosmetic.
+    let selectedPDFStatus = null;
     // Kicked off the moment a PDF is attached (see the pdfInput change handler below), same
     // timing as each image's own entry.uploadPromise -- resolves to a Storage URL or null.
     let selectedPDFUploadPromise = null;
+    // Mirrors server.py's MAX_CHAT_PDF_BYTES -- checked before reading the file into memory at
+    // all, so an oversized pick fails instantly instead of after a slow FileReader pass only to
+    // be rejected by /chat-pdf-upload's own identical cap.
+    const MAX_CHAT_PDF_BYTES = 20 * 1024 * 1024;
+
+    // Claude-style compact file card, shared by the composer preview, a sent message's own card
+    // and a shared-chat snapshot's read-only card -- same markup everywhere, just with different
+    // affordances layered on by the caller (a remove button, a click-to-view handler, or neither).
+    // Document icon mirrors .chat-img-unavailable's sibling comment: built fresh, no prior art.
+    const CHAT_PDF_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>';
+
+    // Truncates in the MIDDLE (keeping the start and the extension visible) rather than CSS
+    // text-overflow's end-only ellipsis -- "thermodynamics_ch...pdf" tells you less than
+    // "thermodynam…napter12.pdf" once a real filename runs past the card's fixed width.
+    function truncateMiddle(name, maxChars) {
+      name = name || '';
+      if (name.length <= maxChars) return name;
+      const keep = maxChars - 1; // reserve 1 char for the ellipsis itself
+      const head = Math.ceil(keep * 0.6);
+      const tail = keep - head;
+      return tail > 0 ? name.slice(0, head) + '…' + name.slice(name.length - tail) : name.slice(0, keep) + '…';
+    }
+
+    function formatFileSize(bytes) {
+      if (!bytes && bytes !== 0) return '';
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(0) + ' KB';
+      return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    // opts: { name, size, status: 'uploading'|'error'|undefined, onClick, onRemove }
+    function buildPdfCardEl(opts) {
+      const chip = document.createElement('div');
+      chip.className = 'chat-pdf-chip';
+      if (opts.status === 'uploading') chip.classList.add('chat-pdf-chip-uploading');
+      if (opts.status === 'error') chip.classList.add('chat-pdf-chip-error');
+      if (opts.onClick) { chip.classList.add('chat-pdf-chip-clickable'); chip.onclick = opts.onClick; }
+
+      if (opts.status === 'uploading') {
+        const spinner = document.createElement('div');
+        spinner.className = 'chat-pdf-chip-spinner';
+        chip.appendChild(spinner);
+      } else {
+        const iconWrap = document.createElement('span');
+        iconWrap.innerHTML = CHAT_PDF_ICON_SVG;
+        chip.appendChild(iconWrap.firstChild);
+      }
+
+      const meta = document.createElement('div');
+      meta.className = 'chat-pdf-chip-meta';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'chat-pdf-chip-name';
+      const fullName = opts.name || t('chat', 'pdfAttachment');
+      nameSpan.textContent = truncateMiddle(fullName, 28);
+      nameSpan.title = fullName;
+      // No real filename known (a message sent before filenames were tracked, or a shared
+      // snapshot of one) -- the fallback is short enough it's never truncated, so a language
+      // switch can safely re-translate it in place like every other data-i18n element.
+      if (!opts.name) nameSpan.setAttribute('data-i18n', 'chat.pdfAttachment');
+      meta.appendChild(nameSpan);
+
+      const subParts = ['PDF'];
+      if (opts.status === 'uploading') subParts.push(t('chat', 'pdfUploading'));
+      else if (opts.status === 'error') subParts.push(opts.errorMessage || t('chat', 'pdfUploadFailed'));
+      else if (opts.size != null) subParts.push(formatFileSize(opts.size));
+      const sub = document.createElement('span');
+      sub.className = 'chat-pdf-chip-sub';
+      sub.textContent = subParts.join(' · ');
+      meta.appendChild(sub);
+      chip.appendChild(meta);
+
+      if (opts.onRemove) {
+        const rm = document.createElement('button');
+        rm.className = 'chat-pdf-chip-remove';
+        rm.textContent = '✕';
+        rm.setAttribute('aria-label', 'Remove');
+        rm.onclick = function(e) { e.stopPropagation(); opts.onRemove(); };
+        chip.appendChild(rm);
+      }
+      return chip;
+    }
+
+    // A rejected pick (wrong type / too large) never touches selectedPDF -- nothing is attached,
+    // so sendMessage can't accidentally send it -- it's just a few-second error card dropped into
+    // whichever attachment-preview container is currently visible (same onWelcome idiom as
+    // renderAttachmentPreview itself), self-dismissing so it doesn't linger after the student
+    // moves on.
+    function flashPdfError(name, errorMessage) {
+      const onWelcome = !!document.getElementById('welcome');
+      const container = document.getElementById(onWelcome ? 'welcome-attachment-preview-inner' : 'attachment-preview-inner');
+      container.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 0;flex-wrap:wrap;' + (onWelcome ? 'width:100%;max-width:580px;' : '');
+      const card = buildPdfCardEl({ name, status: 'error', errorMessage, onRemove: function() { card.remove(); } });
+      container.appendChild(card);
+      setTimeout(function() { if (card.isConnected) card.remove(); }, 5000);
+    }
 
     // Must match server.py's own IMAGE_ONLY_PLACEHOLDER_TEXT constant exactly -- sendMessage's
     // own questionForModel fallback already uses this literal; retryMessage needs the same
@@ -3610,13 +3745,34 @@ let selectedImages = [];
 
     document.getElementById('pdfInput').addEventListener('change', function(e) {
       const file = e.target.files[0];
+      this.value = ''; // same spot every other attachment input resets at -- lets picking the same file twice in a row re-fire 'change'
       if (!file) return;
+      // accept=".pdf" on the input already steers the OS picker, but nothing stopped a renamed
+      // non-PDF file or an oversized one from getting this far -- both now fail fast, client-side,
+      // the same way /chat-pdf-upload itself would reject them, instead of only surfacing on send.
+      if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name || '')) {
+        flashPdfError(file.name, t('chat', 'pdfInvalidType'));
+        return;
+      }
+      if (file.size > MAX_CHAT_PDF_BYTES) {
+        flashPdfError(file.name, t('chat', 'pdfTooLarge'));
+        return;
+      }
       const reader = new FileReader();
       reader.onload = function(event) {
         selectedPDF = event.target.result;
         selectedPDFName = file.name;
-        selectedPDFUploadPromise = uploadChatPdfForPersistence(selectedPDF);
+        selectedPDFSize = file.size;
+        selectedPDFStatus = 'uploading';
         renderAttachmentPreview();
+        // Captures the exact data URL this upload is for -- if the student removes/replaces the
+        // attachment before this settles, selectedPDF has already moved on and this stale result
+        // must not overwrite its (unrelated) status.
+        const forPDF = selectedPDF;
+        selectedPDFUploadPromise = uploadChatPdfForPersistence(selectedPDF).then(function(ref) {
+          if (selectedPDF === forPDF) { selectedPDFStatus = ref ? 'ok' : 'error'; renderAttachmentPreview(); }
+          return ref;
+        });
       };
       reader.readAsDataURL(file);
     });
@@ -3681,18 +3837,10 @@ let selectedImages = [];
       });
 
       if (selectedPDF) {
-        const chip = document.createElement('div');
-        chip.style.cssText = 'display:flex;align-items:center;gap:8px;background:#1a1a1a;border:1px solid #2a2a2a;border-radius:8px;padding:6px 10px;';
-        const nameSpan = document.createElement('span');
-        nameSpan.style.cssText = 'font-size:12px;color:#ccc;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-        nameSpan.textContent = selectedPDFName || 'PDF';
-        const rm = document.createElement('button');
-        rm.textContent = '✕';
-        rm.style.cssText = 'background:transparent;border:none;color:#666;cursor:pointer;font-size:13px;';
-        rm.onclick = removePdfAttachment;
-        chip.appendChild(nameSpan);
-        chip.appendChild(rm);
-        container.appendChild(chip);
+        container.appendChild(buildPdfCardEl({
+          name: selectedPDFName, size: selectedPDFSize, status: selectedPDFStatus,
+          onRemove: removePdfAttachment
+        }));
       }
 
       if (!isPro() && selectedImages.length >= maxImages()) {
@@ -3712,6 +3860,8 @@ let selectedImages = [];
     function removePdfAttachment() {
       selectedPDF = null;
       selectedPDFName = null;
+      selectedPDFSize = null;
+      selectedPDFStatus = null;
       selectedPDFUploadPromise = null;
       document.getElementById('pdfInput').value = '';
       renderAttachmentPreview();
@@ -3721,6 +3871,8 @@ let selectedImages = [];
       selectedImages = [];
       selectedPDF = null;
       selectedPDFName = null;
+      selectedPDFSize = null;
+      selectedPDFStatus = null;
       selectedPDFUploadPromise = null;
       document.getElementById('imageInput').value = '';
       document.getElementById('pdfInput').value = '';
@@ -5894,6 +6046,90 @@ let selectedImages = [];
       document.addEventListener('keydown', _imageLightboxEscHandler);
     }
 
+    // Viewer for a student's own sent PDF card (never shown in SHARE_MODE -- see addMessageRow's
+    // onClick gate, and _build_share_snapshot server-side for why a snapshot has no reference to
+    // open in the first place). Same three-close-paths pattern as showImageLightbox, sized for a
+    // document instead of a photo, using the browser's own built-in PDF viewer inside an iframe
+    // rather than shipping a PDF.js build of our own.
+    function _pdfViewerEscHandler(e) {
+      if (e.key === 'Escape') closePdfViewer();
+    }
+
+    function closePdfViewer() {
+      const existing = document.getElementById('pdf-viewer-modal');
+      if (existing) existing.remove();
+      document.removeEventListener('keydown', _pdfViewerEscHandler);
+    }
+
+    function showPdfViewer(ref, name) {
+      closePdfViewer();
+
+      const modal = document.createElement('div');
+      modal.id = 'pdf-viewer-modal';
+      modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.75);z-index:1100;display:flex;align-items:center;justify-content:center;';
+      modal.onclick = function(e) { if (e.target === modal) closePdfViewer(); };
+
+      const box = document.createElement('div');
+      box.className = 'pdf-viewer-box';
+
+      const header = document.createElement('div');
+      header.className = 'pdf-viewer-header';
+      const title = document.createElement('h3');
+      title.className = 'pdf-viewer-title';
+      title.textContent = name || t('chat', 'pdfAttachment');
+      if (!name) title.setAttribute('data-i18n', 'chat.pdfAttachment');
+      header.appendChild(title);
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'pdf-viewer-close';
+      closeBtn.textContent = '✕';
+      closeBtn.setAttribute('aria-label', 'Close');
+      closeBtn.onclick = closePdfViewer;
+      header.appendChild(closeBtn);
+      box.appendChild(header);
+
+      const body = document.createElement('div');
+      body.className = 'pdf-viewer-body';
+      box.appendChild(body);
+
+      modal.appendChild(box);
+      document.body.appendChild(modal);
+      document.addEventListener('keydown', _pdfViewerEscHandler);
+
+      // Re-signs on every open (resolveChatUpload's own cache skips the network call when an
+      // already-fetched URL still has >5 minutes left) rather than reusing whatever the sent
+      // card last showed, so a card opened long after the message was sent still gets a fresh,
+      // valid link instead of one that already expired while the tab sat open.
+      function load(force) {
+        body.innerHTML = '';
+        const loading = document.createElement('div');
+        loading.className = 'pdf-viewer-state';
+        loading.textContent = t('common', 'loading');
+        body.appendChild(loading);
+        resolveChatUpload(ref, force).then(function(url) {
+          if (!document.getElementById('pdf-viewer-modal')) return; // closed while this was in flight
+          body.innerHTML = '';
+          if (!url) {
+            const state = document.createElement('div');
+            state.className = 'pdf-viewer-state';
+            const msg = document.createElement('div');
+            msg.textContent = t('chat', 'pdfOpenFailed');
+            state.appendChild(msg);
+            const retryBtn = document.createElement('button');
+            retryBtn.textContent = t('chat', 'retry');
+            retryBtn.onclick = function() { load(true); };
+            state.appendChild(retryBtn);
+            body.appendChild(state);
+            return;
+          }
+          const iframe = document.createElement('iframe');
+          iframe.src = url;
+          iframe.title = name || t('chat', 'pdfAttachment');
+          body.appendChild(iframe);
+        });
+      }
+      load(false);
+    }
+
     // Collapsed to match the base RPC floor (server.py's DIAGRAM_MATCH_THRESHOLD) -- any match
     // at all, combined with VISUAL_INTENT: yes, now auto-embeds. There's no longer a distinct
     // "matched but not confident enough" tier: since match_diagrams itself never returns a row
@@ -6455,21 +6691,18 @@ let selectedImages = [];
           });
           contentWrapper.appendChild(imgWrap);
         }
-        // PDF attachment chip -- msgObj.pdfName is set synchronously at send time (before the
+        // PDF attachment card -- msgObj.pdfName is set synchronously at send time (before the
         // real Storage upload resolves, same idea as the images.data seeding above) so a fresh
         // PDF-only send shows this immediately; msgObj.pdf (the persisted ref) is what survives a
-        // reload, falling back to a generic label since the original filename was never stored
-        // server-side for an attachment sent before this fix existed.
-        if (msgObj && (msgObj.pdf || msgObj.pdfName)) {
-          const chip = document.createElement('div');
-          chip.className = 'chat-pdf-chip';
-          chip.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>';
-          const nameSpan = document.createElement('span');
-          nameSpan.className = 'chat-pdf-chip-name';
-          nameSpan.textContent = msgObj.pdfName || t('chat', 'pdfAttachment');
-          if (!msgObj.pdfName) nameSpan.setAttribute('data-i18n', 'chat.pdfAttachment');
-          chip.appendChild(nameSpan);
-          contentWrapper.appendChild(chip);
+        // reload and is what makes the card clickable (opens showPdfViewer, see below). A shared
+        // snapshot (SHARE_MODE) only ever carries hasPdf/pdfName, never msgObj.pdf (see
+        // _build_share_snapshot server-side) -- so its card renders here too, by name only, but
+        // with no onClick and nothing to resolve: there is no reference in the snapshot to open.
+        if (msgObj && (msgObj.pdf || msgObj.pdfName || msgObj.hasPdf)) {
+          contentWrapper.appendChild(buildPdfCardEl({
+            name: msgObj.pdfName, size: msgObj.pdfSize,
+            onClick: (!SHARE_MODE && msgObj.pdf) ? function() { showPdfViewer(msgObj.pdf, msgObj.pdfName); } : undefined
+          }));
         }
         // A quoted "Ask about this" selection used to vanish the moment the message sent --
         // it only ever lived in the pre-send preview box (clearQuotedContext() wipes it right
@@ -7132,6 +7365,9 @@ function plainTextFromMarkdown(text) {
         }
         if (originalUserMsg && originalUserMsg.pdfName) {
           newMsgObj.pdfName = originalUserMsg.pdfName;
+        }
+        if (originalUserMsg && originalUserMsg.pdfSize != null) {
+          newMsgObj.pdfSize = originalUserMsg.pdfSize;
         }
         if (images.length > 0 || pdf) {
           rawAttachmentCache.set(newMsgObj, { images, pdf });
@@ -9390,6 +9626,7 @@ function plainTextFromMarkdown(text) {
       // and persists verbatim into chats.messages, so it also survives a reload.
       if (selectedPDF) {
         userMsgObj.pdfName = selectedPDFName || undefined;
+        userMsgObj.pdfSize = selectedPDFSize || undefined;
       }
       addMessageRow('user', text, undefined, userIndex, undefined, userMsgObj);
       input.value = '';

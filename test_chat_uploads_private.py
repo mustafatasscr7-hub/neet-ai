@@ -199,6 +199,8 @@ def test_uploads(client, fake):
     r = client.post("/chat-pdf-upload", json={"data": base64.b64encode(b"%PDF-1.4 test").decode(), "user_id": UID_A}, headers=AUTH_A).json()
     check("pdf: ref is chat-upload://<own id>/pdfs/<hex>.pdf", r.get("ref", "").startswith(f"chat-upload://{UID_A}/pdfs/") and r["ref"].endswith(".pdf")
           and fake.objects["chat-uploads"][r["ref"][14:]][1] == "application/pdf", str(r))
+    r = client.post("/chat-pdf-upload", json={"data": base64.b64encode(b"not actually a pdf").decode(), "user_id": UID_A}, headers=AUTH_A).json()
+    check("pdf: non-PDF bytes are rejected, nothing stored", "error" in r and len(fake.objects["chat-uploads"]) == 2, str(r))
     check("no token -> 401 (image and pdf)", client.post("/chat-image-upload", json={"data": jpeg_b64(), "user_id": UID_A}).status_code == 401
           and client.post("/chat-pdf-upload", json={"data": "JVBERg==", "user_id": UID_A}).status_code == 401)
     fake.fail_sign = True
