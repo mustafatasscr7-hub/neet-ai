@@ -10037,8 +10037,12 @@ function plainTextFromMarkdown(text) {
         type: img.data.split(';')[0].split(':')[1]
       }));
       const pdfData = selectedPDF;
-      // Captured into a local before clearAttachments() below nulls the module-level variable --
-      // same reason imagesPayload/pdfData are captured up here rather than read again later.
+      // Captured into locals before clearAttachments() below empties/nulls these module-level
+      // variables -- same reason imagesPayload/pdfData are captured up here rather than read
+      // again later. imageUploadPromises specifically (not just imagesPayload, which drops each
+      // entry's .uploadPromise) is what the image persistence step further down now needs, since
+      // it used to read the live `selectedImages` directly and that array is now empty by then.
+      const imageUploadPromises = selectedImages.map(img => img.uploadPromise);
       const pdfUploadPromise = selectedPDFUploadPromise;
       const pdfMetaPromise = selectedPDFMetaPromise;
 
@@ -10048,6 +10052,20 @@ function plainTextFromMarkdown(text) {
       if (imagesPayload.length > 0 || pdfData) {
         rawAttachmentCache.set(userMsgObj, { images: imagesPayload, pdf: pdfData ? pdfData.split(',')[1] : null });
       }
+
+      // Captured into imagesPayload/pdfData/activeQuotes above already, so clearing the compose-box
+      // UI state (attachment thumbnail, quoted-context box) here is safe. This must happen BEFORE
+      // the persistence-upload awaits below, not after: those awaits (Storage upload, thumbnail
+      // upload) can still be in flight here even though the message has already rendered on screen
+      // above, and the composer card is reactively driven by the same selectedPDF*/selectedImages
+      // state those awaits' own .then callbacks still update -- leaving the clear until after them
+      // let the composer card flicker (reappearing with "Uploading..."/a spinner, or changing
+      // status under the user's eyes) for however long those uploads took, after the message was
+      // already sent. Clearing first also nulls selectedPDF immediately, so the forPDF/selectedPDF
+      // equality guards inside addPdfFile's own .then callbacks (now resolving for an attachment
+      // that's no longer selected) are no-ops instead of racing to repaint an already-cleared card.
+      clearAttachments();
+      clearQuotedContext();
 
       // Resolves the Storage URL(s) kicked off back when each image was attached (see
       // addImageFiles) -- by now they're almost always already settled, so this rarely adds real
@@ -10060,8 +10078,8 @@ function plainTextFromMarkdown(text) {
       // left as-is) so a failed upload never leaves raw base64 sitting in the object that gets
       // saved to chats.messages -- rawAttachmentCache above is what keeps Retry working for this
       // session regardless of whether the persisted URL ever materializes.
-      if (selectedImages.length > 0) {
-        const uploadedUrls = await Promise.all(selectedImages.map(img => img.uploadPromise));
+      if (imageUploadPromises.length > 0) {
+        const uploadedUrls = await Promise.all(imageUploadPromises);
         const validUrls = uploadedUrls.filter(Boolean);
         userMsgObj.images = validUrls.length > 0 ? validUrls : undefined;
       }
@@ -10083,19 +10101,6 @@ function plainTextFromMarkdown(text) {
           if (meta.thumbRef) userMsgObj.pdfThumb = meta.thumbRef;
         }
       }
-
-      // Captured into imagesPayload/pdfData/activeQuotes above already, so clearing the compose-box
-      // UI state (attachment thumbnail, quoted-context box) here is safe -- and it needs to happen
-      // here, before the request even goes out, not after streamAIResponse resolves below. That
-      // await doesn't return until the ENTIRE response has finished streaming, so the previous
-      // clear-after-await left the attachment preview sitting in the input box for the whole
-      // answer's generation time instead of disappearing the instant the message was actually
-      // sent. streamAIResponse catches its own errors internally (shows an inline "Something went
-      // wrong" message rather than rejecting), so this isn't gated on the request succeeding either
-      // way -- once a message is sent, its compose-box state is done regardless of what happens to
-      // the response.
-      clearAttachments();
-      clearQuotedContext();
 
       // When a quote is active, the model needs to see it as explicit context rather than just
       // the student's follow-up alone -- the PYQ search button, though, should still search on
