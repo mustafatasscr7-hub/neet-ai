@@ -9474,16 +9474,24 @@ async def delete_chats(req: ChatsDeleteRequest, _: None = Depends(rate_limit(60,
         raise HTTPException(status_code=400, detail="Too many chats in one request")
     ids_csv = ",".join(chat_ids)
     try:
+        # return=representation (not minimal) so the deleted rows' own messages come back --
+        # that's what _cleanup_deleted_chat_uploads below needs to find their chat-upload refs,
+        # with no separate read-then-delete round trip (and no race against a concurrent edit).
         resp = await async_client.delete(
-            f"{SUPABASE_URL}/rest/v1/chats", headers={**ADMIN_HEADERS, "Prefer": "return=minimal,count=exact"},
+            f"{SUPABASE_URL}/rest/v1/chats", headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
             params={"id": f"in.({ids_csv})", "user_id": f"eq.{verified_user_id}"}
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"chats delete: {resp.status_code} {resp.text[:200]}")
-        deleted = _account_rows_affected(resp)
+        deleted_rows = resp.json()
+        deleted = len(deleted_rows)
         # Scoped by user_id too, not just chat_id -- chat_ids came from the request body, so this
         # can never touch a share that belongs to a DIFFERENT student even if an id collided.
         revoked = await _revoke_chat_shares({"chat_id": f"in.({ids_csv})", "user_id": f"eq.{verified_user_id}"})
+        # Fire-and-forget, same asyncio.create_task pattern used elsewhere in this file -- the
+        # chat rows are already gone, so a slow or failed storage cleanup must never hold up or
+        # fail this response. See _cleanup_deleted_chat_uploads for the cross-chat reference check.
+        asyncio.create_task(_cleanup_deleted_chat_uploads(verified_user_id, [row.get("messages") for row in deleted_rows]))
         return {"deleted": deleted, "shares_revoked": revoked}
     except HTTPException:
         raise
@@ -15462,6 +15470,64 @@ async def _sign_chat_upload_paths(paths) -> Dict[str, tuple]:
 def _forget_chat_upload_urls(user_id: str):
     for path in [p for p in _chat_upload_url_cache if p.startswith(f"{user_id}/")]:
         del _chat_upload_url_cache[path]
+
+async def _chat_upload_paths_in(messages, user_id: str) -> set:
+    """CHAT_UPLOADS_BUCKET keys referenced anywhere in one chat's messages, scoped to user_id the
+    same way _chat_upload_path always is (a path in someone else's folder is never returned)."""
+    paths = set()
+    for m in _CHAT_UPLOAD_REF_RE.finditer(json.dumps(messages)):
+        path = _chat_upload_path(m.group(0), user_id)
+        if path:
+            paths.add(path)
+    return paths
+
+async def _cleanup_deleted_chat_uploads(user_id: str, deleted_messages: list) -> None:
+    """Best-effort: deletes CHAT_UPLOADS_BUCKET objects that ONLY the just-deleted chats
+    referenced. Always called via asyncio.create_task from POST /chats/delete, after that
+    response is already built -- the chat rows are gone either way, so nothing here may ever
+    raise into, slow down, or fail that request. Every exception is caught and logged as a
+    single warning with no file paths or other user data.
+
+    Before deleting anything, every chat the user has LEFT is re-scanned for the same paths --
+    a retry/edit can leave one stored file referenced from more than one chat, or from more than
+    one message version (versions[]) in the same chat, so a path is only ever deleted when
+    nothing remaining still points at it."""
+    try:
+        candidates = set()
+        for messages in deleted_messages:
+            candidates |= await _chat_upload_paths_in(messages, user_id)
+        if not candidates:
+            return
+        still_referenced = set()
+        offset = 0
+        while True:
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/chats", headers=ADMIN_HEADERS, timeout=30,
+                params={"user_id": f"eq.{user_id}", "select": "messages", "order": "id.asc", "limit": 100, "offset": offset}
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"chats read: {resp.status_code}")
+            rows = resp.json()
+            for row in rows:
+                still_referenced |= await _chat_upload_paths_in(row.get("messages"), user_id)
+            if len(rows) < 100:
+                break
+            offset += 100
+        to_delete = sorted(candidates - still_referenced)
+        if not to_delete:
+            return
+        # Batched, same 100-per-call shape as /account/delete's own storage cleanup below.
+        for i in range(0, len(to_delete), 100):
+            resp = await async_client.request(
+                "DELETE", f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}", headers=ADMIN_HEADERS, timeout=30,
+                json={"prefixes": to_delete[i:i + 100]}
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"storage delete: {resp.status_code}")
+        for path in to_delete:
+            _chat_upload_url_cache.pop(path, None)
+    except Exception as e:
+        print(f"CHAT UPLOAD CLEANUP WARNING: {type(e).__name__}", flush=True)
 
 async def _store_chat_upload(path: str, file_bytes: bytes, media_type: str) -> dict:
     """Writes one attachment to the private bucket and returns what both upload endpoints answer:
