@@ -1,0 +1,122 @@
+"""Regression test for images staying attached for the whole chat (not just the turn they were
+attached on) -- see _resolve_chat_images, ChatImageHistoryEntry and the combined images/pdf
+dispatch branch in server.py. Mirrors test_pdf_history.py's structure for the equivalent PDF
+feature. Covers the actual reported-class bug (a follow-up turn like "why"/"explain step 3" with
+no fresh `images` field used to reach the model with zero access to the photo) plus the count-cap
+trim and the missing-Storage-object fallback, all without touching real Storage or Gemini.
+
+Run with: python test_image_history.py
+"""
+import asyncio
+import base64
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pytest
+import server
+from conftest import assert_no_new_check_failures
+
+_passed = []
+_failed = []
+
+
+def check(label, condition, detail=""):
+    if condition:
+        _passed.append(label)
+        print(f"  PASS: {label}")
+    else:
+        _failed.append(label)
+        print(f"  FAIL: {label}  {detail}")
+
+
+@pytest.fixture
+def mocked_fetch(monkeypatch):
+    """Stands in for the one network dependency _resolve_chat_images can reach -- Supabase
+    Storage (_fetch_chat_upload_image_bytes) -- so the resolution logic itself is exercised with
+    zero real I/O."""
+    before = len(_failed)
+    calls = {"fetch": 0}
+
+    async def fake_fetch(ref, user_id):
+        calls["fetch"] += 1
+        if ref.endswith("missing.jpg"):
+            return None
+        return (f"bytes-for-{ref}".encode(), "image/jpeg")
+
+    monkeypatch.setattr(server, "_fetch_chat_upload_image_bytes", fake_fetch)
+    yield calls
+    assert_no_new_check_failures(_failed, before)
+
+
+def _entry(ref, media_type="image/jpeg"):
+    return server.ChatImageHistoryEntry(ref=ref, media_type=media_type)
+
+
+def _fresh(data_bytes=b"fresh-image"):
+    return server.ImageAttachment(data=base64.b64encode(data_bytes).decode(), media_type="image/jpeg")
+
+
+def test_resolve_chat_images_pure_followup_no_fresh_attachment(mocked_fetch):
+    print("\n# the actual reported-class bug: a follow-up turn with NO new `images` still gets the real photo")
+    history = [_entry("chat-upload://u1/a.jpg")]
+    # Exactly what a follow-up ("why", "explain step 3") sends: no fresh images, the chat's own
+    # earlier image only in image_history.
+    result = asyncio.run(server._resolve_chat_images([], history, "u1"))
+    check("Storage was fetched for the earlier image", mocked_fetch["fetch"] == 1)
+    check("the model still gets a real Part for the photo", len(result.parts) == 1)
+    check("nothing dropped", result.dropped_count == 0)
+
+
+def test_resolve_chat_images_missing_object_is_dropped_not_fatal(mocked_fetch):
+    print("\n# an image whose Storage object is gone is silently dropped, never a crash/visible error")
+    history = [_entry("chat-upload://u1/missing.jpg")]
+    result = asyncio.run(server._resolve_chat_images([], history, "u1"))
+    check("no Part built for it", result.parts == [])
+    check("counted in dropped_count", result.dropped_count == 1)
+
+
+def test_resolve_chat_images_fresh_always_kept_history_fills_remaining_room(mocked_fetch):
+    print("\n# fresh images are always kept; history fills whatever room is left, most-recent-first")
+    history = [_entry(f"chat-upload://u1/old{i}.jpg") for i in range(5)]  # oldest..newest
+    fresh = [_fresh(b"fresh-1"), _fresh(b"fresh-2")]
+    result = asyncio.run(server._resolve_chat_images(fresh, history, "u1"))
+    check("capped at _CHAT_IMAGE_HISTORY_MAX_TOTAL total (6)", len(result.parts) == server._CHAT_IMAGE_HISTORY_MAX_TOTAL, len(result.parts))
+    # room for history = 6 - 2 fresh = 4, so the single oldest ("old0") is the one trimmed
+    check("the single oldest history image was trimmed to make room", result.dropped_count == 1)
+    check("fresh images are always kept regardless of trim", len(fresh) == 2)
+
+
+def test_resolve_chat_images_no_media_is_a_noop(mocked_fetch):
+    print("\n# no fresh images and no image_history -- nothing to resolve, no Storage calls")
+    result = asyncio.run(server._resolve_chat_images([], [], "u1"))
+    check("no parts", result.parts == [])
+    check("no Storage fetch attempted", mocked_fetch["fetch"] == 0)
+    check("nothing dropped", result.dropped_count == 0)
+
+
+def test_answer_cache_skip_reason_covers_image_history():
+    print("\n# the shared text-answer cache must never serve a cached reply over a real image/PDF")
+    check("image_history alone forces a cache skip",
+          server._answer_cache_skip_reason([], None, [], "", False, pdf_history=None, image_history=[_entry("chat-upload://u1/a.jpg")]) == "media")
+    check("no media at all does not force a skip",
+          server._answer_cache_skip_reason([], None, [], "", False) is None)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    test_answer_cache_skip_reason_covers_image_history()
+    for fn in (test_resolve_chat_images_pure_followup_no_fresh_attachment, test_resolve_chat_images_missing_object_is_dropped_not_fatal,
+               test_resolve_chat_images_fresh_always_kept_history_fills_remaining_room, test_resolve_chat_images_no_media_is_a_noop):
+        calls = {"fetch": 0}
+
+        async def fake_fetch(ref, user_id, _c=calls):
+            _c["fetch"] += 1
+            if ref.endswith("missing.jpg"):
+                return None
+            return (f"bytes-for-{ref}".encode(), "image/jpeg")
+
+        server._fetch_chat_upload_image_bytes = fake_fetch
+        fn(calls)
+    print(f"\nTOTAL: {len(_passed)} passed, {len(_failed)} failed")
+    sys.exit(1 if _failed else 0)

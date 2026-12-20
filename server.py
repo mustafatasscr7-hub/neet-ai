@@ -1165,6 +1165,16 @@ class ChatPdfHistoryEntry(BaseModel):
     gemini_uri: Optional[str] = None
     gemini_expiry: Optional[str] = None   # ISO 8601, as Gemini returned it
 
+# An image attached earlier in THIS chat -- same idea as ChatPdfHistoryEntry, just simpler:
+# images are always sent inline (no Files-API-style upload/reuse), so the only thing a follow-up
+# turn needs back is the chat-upload:// reference to re-fetch, nothing round-tripped from a prior
+# response. The client scans its own full currentConversation (never truncated the way `history`
+# is) and sends one of these per image still active in the chat, oldest first, excluding this
+# turn's own fresh `images` (if any).
+class ChatImageHistoryEntry(BaseModel):
+    ref: str                              # chat-upload:// reference (see _chat_upload_path)
+    media_type: str = "image/jpeg"        # best-effort; _fetch_chat_upload_image_bytes trusts Storage's own content-type over this
+
 class Message(BaseModel):
     text: str
     answer_style: str = "detailed"
@@ -1182,6 +1192,9 @@ class Message(BaseModel):
     # See ChatPdfHistoryEntry's own comment -- empty for the overwhelming majority of requests
     # (any chat that has never had a PDF attached), so this costs nothing for them.
     pdf_history: List[ChatPdfHistoryEntry] = []
+    # See ChatImageHistoryEntry's own comment -- empty for the overwhelming majority of requests
+    # (any chat that has never had an image attached), so this costs nothing for them.
+    image_history: List[ChatImageHistoryEntry] = []
     language: str = "en"
     user_id: str = ""
     personalize: bool = True
@@ -5941,17 +5954,20 @@ def _format_recent_history_for_media(history: list, fresh_attachment: bool = Tru
     with no caption) since it adds nothing to summarize. Returns '' when there's no usable history
     at all, so the caller's user_message is completely unchanged for a genuinely fresh chat.
 
-    fresh_attachment is True whenever THIS turn itself just brought a new piece of media (every
-    image doubt, and a PDF turn where the student just attached one) -- that's the dicotyledon
-    case above, and the caveat below ("never just on what was already being discussed") is exactly
-    right there: a brand-new attachment must be read for what it actually shows, not assumed to be
-    about whatever topic the chat happened to be on. It's False only for a PDF follow-up turn with
-    no fresh attachment at all (pdf_history only -- the same document already attached earlier in
-    this chat, see _resolve_chat_pdfs) -- the exact opposite case, confirmed live: a student asked
-    about Q4 of an attached PDF, got the right answer, then asked the bare follow-up "why" and was
-    answered from a DIFFERENT, unrelated question in the same PDF instead of the reasoning behind
-    the answer just given, because this same caveat told the model to prefer the (unchanged,
-    already-seen) document over the conversation that was asking about it."""
+    fresh_attachment is True whenever THIS turn itself just brought a new piece of media (an image
+    or PDF the student just attached) -- that's the dicotyledon case above, and the caveat below
+    ("never just on what was already being discussed") is exactly right there: a brand-new
+    attachment must be read for what it actually shows, not assumed to be about whatever topic the
+    chat happened to be on. It's False only for a follow-up turn with no fresh attachment at all,
+    relying purely on image_history/pdf_history (the same image(s)/document already attached
+    earlier in this chat, see _resolve_chat_images/_resolve_chat_pdfs) -- the exact opposite case,
+    confirmed live for PDFs: a student asked about Q4 of an attached PDF, got the right answer,
+    then asked the bare follow-up "why" and was answered from a DIFFERENT, unrelated question in
+    the same PDF instead of the reasoning behind the answer just given, because this same caveat
+    told the model to prefer the (unchanged, already-seen) document over the conversation that was
+    asking about it. Images had the identical bug (a photo's follow-up, e.g. "explain step 3",
+    lost the image entirely since there was no image_history at all before _resolve_chat_images) --
+    now fixed the same way."""
     if not history:
         return ""
     lines = []
@@ -5972,20 +5988,20 @@ def _format_recent_history_for_media(history: list, fresh_attachment: bool = Tru
             "media itself genuinely shows, never just on what was already being discussed]\n"
         )
     else:
-        # This document was already attached earlier in the chat -- this turn is a continuation of
-        # the SAME conversation shown below, not a fresh attachment to read cold.
+        # This image/document was already attached earlier in the chat -- this turn is a
+        # continuation of the SAME conversation shown below, not a fresh attachment to read cold.
         header = (
-            "[Recent conversation in this chat -- the document was already attached earlier, so "
-            "this turn is a continuation of it, not a new attachment. If the student's current "
-            "message is short or ambiguous (\"why\", \"explain\", \"how\", \"explain more\", \"next\", "
-            "\"option c\", \"solve it\", or a Hinglish equivalent like \"kyun\"/\"kaise\"/\"samjhao\") "
-            "and does not itself name or clearly ask for a different question/page/section, answer "
-            "it as a follow-up about the most recent exchange shown below -- explain the reasoning "
-            "behind the answer you already gave, concisely, in your normal answer style, WITHOUT a "
-            "\"Correct option:\"/\"Final Answer:\" lead line (that already happened) and WITHOUT "
-            "picking a different question from the document. Only pick a new question from the "
-            "document when the student's own message clearly names or asks for one (e.g. a question "
-            "number, a page, \"next question\").]\n"
+            "[Recent conversation in this chat -- the image(s)/document were already attached "
+            "earlier, so this turn is a continuation of it, not a new attachment. If the student's "
+            "current message is short or ambiguous (\"why\", \"explain\", \"how\", \"explain more\", "
+            "\"next\", \"option c\", \"solve it\", or a Hinglish equivalent like \"kyun\"/\"kaise\"/"
+            "\"samjhao\") and does not itself name or clearly ask for a different question/page/"
+            "section/image, answer it as a follow-up about the most recent exchange shown below -- "
+            "explain the reasoning behind the answer you already gave, concisely, in your normal "
+            "answer style, WITHOUT a \"Correct option:\"/\"Final Answer:\" lead line (that already "
+            "happened) and WITHOUT picking a different question from the image/document. Only pick "
+            "a new question when the student's own message clearly names or asks for one (e.g. a "
+            "question number, a page, \"next question\").]\n"
         )
     return header + "\n".join(lines) + "\n\n"
 
@@ -6196,6 +6212,74 @@ async def _resolve_chat_pdfs(pdf_b64: Optional[str], pdf_name: str, pdf_ref: Opt
             "media_type": "application/pdf",
             "size_bytes": len(pdf_bytes) if pdf_bytes is not None else None,
         })
+    return result
+
+# ---------- Images staying attached for the whole chat, not just the current turn ----------
+# Same bug class as the PDF one above, confirmed by reading stream_response: an image was only
+# ever sent to Gemini on the exact turn it was attached -- a follow-up ("why", "explain step 3",
+# "solve the second one") had no image_history analog to fall back on at all (unlike pdf_history),
+# so it fell straight to the plain-text branch with zero access to the actual photo, same wrong-
+# answer-from-unrelated-retrieval failure mode as the PDF bug. Simpler than PDFs: images are
+# always sent inline (Part.from_bytes) -- no Files API, no upload/reuse/expiry bookkeeping needed,
+# since every image here is already downscaled client-side (compressImageFile, <=1600px) well
+# under any inline-bytes limit.
+_CHAT_IMAGE_HISTORY_MAX_TOTAL = 6  # this turn's fresh images + resolved history images, combined
+
+async def _fetch_chat_upload_image_bytes(ref: str, user_id: str) -> Optional[tuple]:
+    """Downloads a previously-attached image's raw bytes from the private chat-uploads bucket, for
+    a follow-up turn relying on image_history (no fresh image of its own this turn) -- same
+    ref-must-resolve-inside-user_id's-own-folder guarantee as _fetch_chat_upload_pdf_bytes. Returns
+    (bytes, media_type), trusting Storage's own content-type over whatever the client echoed, or
+    None if the reference doesn't resolve or the object is gone/unreadable."""
+    path = _chat_upload_path(ref, user_id)
+    if not path or path.endswith(".pdf") or ".thumb." in path:
+        return None
+    async def _get():
+        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=ADMIN_HEADERS, timeout=30)
+        resp.raise_for_status()
+        return resp
+    try:
+        resp = await _with_retry_once(_get)
+    except Exception:
+        return None
+    media_type = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip() or "image/jpeg"
+    return resp.content, media_type
+
+class _ResolvedChatImages:
+    __slots__ = ("parts", "media_files", "dropped_count")
+    def __init__(self):
+        self.parts = []
+        self.media_files = []
+        self.dropped_count = 0
+
+async def _resolve_chat_images(images: list, image_history: list, user_id: str) -> "_ResolvedChatImages":
+    """Combines this turn's own fresh images (if any, always kept) with the chat's older ones
+    (image_history, resolved from client-echoed references) into one ordered Part list, most
+    recent first, capped at _CHAT_IMAGE_HISTORY_MAX_TOTAL total -- the same "most recent wins"
+    rule _select_pdfs_within_page_cap applies to PDFs, just by count instead of pages (images
+    carry no page count of their own). A history image that can't be resolved (its Storage object
+    is gone) is silently dropped, same as one trimmed for the count cap -- both only ever show up
+    in dropped_count, never per-file names: unlike a PDF, the chat's own thumbnails already show
+    the student which images exist, so a name-by-name notice would add nothing."""
+    result = _ResolvedChatImages()
+    fresh = [{"data": img.data, "media_type": img.media_type or "image/jpeg", "ref": None} for img in (images or [])]
+    older = list(image_history or [])  # oldest first, as the client sends it
+    room = max(0, _CHAT_IMAGE_HISTORY_MAX_TOTAL - len(fresh))
+    kept_older = older[len(older) - room:] if room else []
+    result.dropped_count = len(older) - len(kept_older)
+    candidates = [{"data": None, "media_type": e.media_type or "image/jpeg", "ref": e.ref} for e in kept_older] + fresh
+    for c in candidates:
+        if c["data"] is not None:
+            raw = base64.b64decode(c["data"])
+            media_type = c["media_type"]
+        else:
+            fetched = await _fetch_chat_upload_image_bytes(c["ref"], user_id)
+            if fetched is None:
+                result.dropped_count += 1
+                continue
+            raw, media_type = fetched
+        result.parts.append(genai_types.Part.from_bytes(data=raw, mime_type=media_type))
+        result.media_files.append({"hash": hashlib.sha256(raw).hexdigest(), "media_type": media_type, "size_bytes": len(raw)})
     return result
 
 PDF_FILE_INFO_MARKER_PREFIX = "\n\x00PDFINFO\x00"
@@ -6411,36 +6495,6 @@ async def _log_deepseek_message_usage(response, endpoint: str, user_id: str, max
         await log_provider_usage(DEEPSEEK_MODEL, is_peak, cache_miss + cache_hit, usage.output_tokens, cost, endpoint, user_id, cache_hit_tokens=cache_hit, output_capped=capped)
     except Exception:
         pass
-
-def _hash_media_files(images: list, pdf: Optional[str]) -> list:
-    """Computes hash+type+size for the raw submitted bytes, without keeping the bytes themselves
-    -- called before the Gemini call so the metadata exists even if the stream is interrupted
-    before finishing. Returns a list of {hash, media_type, size_bytes} dicts: one per image, or a
-    single entry for a PDF. Decoding is cheap relative to the model call itself (base64 is already
-    in memory), so this adds no meaningful latency."""
-    files = []
-    if images:
-        for img in images:
-            try:
-                raw = base64.b64decode(img.data)
-                files.append({
-                    "hash": hashlib.sha256(raw).hexdigest(),
-                    "media_type": img.media_type or "image/jpeg",
-                    "size_bytes": len(raw)
-                })
-            except Exception:
-                pass
-    elif pdf:
-        try:
-            raw = base64.b64decode(pdf)
-            files.append({
-                "hash": hashlib.sha256(raw).hexdigest(),
-                "media_type": "application/pdf",
-                "size_bytes": len(raw)
-            })
-        except Exception:
-            pass
-    return files
 
 async def log_media_doubt(user_id: str, ip: str, doubt_type: str, files: list, response_text: str):
     """Server-side audit trail for image/PDF doubts, written unconditionally once generation
@@ -7305,9 +7359,9 @@ def _strip_key_points_section(answer: str) -> str:
         return f"{before}\n\n{after}" if before else after
     return before
 
-def _answer_cache_skip_reason(images, pdf, history, running_summary, skip_cache, pdf_history=None) -> Optional[str]:
+def _answer_cache_skip_reason(images, pdf, history, running_summary, skip_cache, pdf_history=None, image_history=None) -> Optional[str]:
     """Why this request may not use the shared cache at all, or None if it may."""
-    if images or pdf or pdf_history:
+    if images or pdf or pdf_history or image_history:
         return "media"
     if skip_cache:
         return "retry"
@@ -8126,7 +8180,7 @@ def _neutralize_ref_data_tags(s: str) -> str:
         return s
     return _REF_DATA_TAG_RE.sub(lambda m: m.group(0).replace('<', '').replace('>', ''), s)
 
-async def stream_response(text: str, history: list = [], images: list = [], pdf: str = None, answer_style: str = "detailed", student_name: str = "", language: str = "en", user_id: str = "", personalize: bool = True, key_points: bool = True, skip_cache: bool = False, ip: str = "", running_summary: str = "", dropped_question: str = "", dropped_answer: str = "", pdf_history: list = [], pdf_name: str = "", pdf_ref: str = None):
+async def stream_response(text: str, history: list = [], images: list = [], pdf: str = None, answer_style: str = "detailed", student_name: str = "", language: str = "en", user_id: str = "", personalize: bool = True, key_points: bool = True, skip_cache: bool = False, ip: str = "", running_summary: str = "", dropped_question: str = "", dropped_answer: str = "", pdf_history: list = [], pdf_name: str = "", pdf_ref: str = None, image_history: list = []):
     answer_style = _normalize_answer_style(answer_style)
     images = (images or [])[:3]
 
@@ -8198,7 +8252,7 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
                 return
     # Shared answer cache -- see the rules above _answer_cache_key. Looked up before any retrieval
     # or model work so a hit costs nothing; every lookup is logged (hit / miss / skip + reason).
-    cache_skip_reason = _answer_cache_skip_reason(images, pdf, history, running_summary, skip_cache, pdf_history)
+    cache_skip_reason = _answer_cache_skip_reason(images, pdf, history, running_summary, skip_cache, pdf_history, image_history)
     cache_key = _answer_cache_key(text, language, answer_style)
 
     def _cache_log(event, reason=None):
@@ -8424,7 +8478,13 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         # Chapter: line), not something known before generation, so the instruction is just
         # always-on for the image branch. Harmless for non-graph images, a cheap mitigation
         # (not a fix) for the ones that are.
-        graph_context = "\n\nIMPORTANT: If this question involves matching a labeled curve, point, or line in a graph/diagram to a specific value, property, or identity (e.g. \"which curve represents gas X\", \"identify point Y on the graph\"), carefully re-examine which curve/point corresponds to which label before answering -- this type of graph-reading question has a measurably higher error rate, so double-check your reading of the labels against the image before finalizing your answer." if images else ""
+        graph_context = "\n\nIMPORTANT: If this question involves matching a labeled curve, point, or line in a graph/diagram to a specific value, property, or identity (e.g. \"which curve represents gas X\", \"identify point Y on the graph\"), carefully re-examine which curve/point corresponds to which label before answering -- this type of graph-reading question has a measurably higher error rate, so double-check your reading of the labels against the image before finalizing your answer." if (images or image_history) else ""
+        # Images/scanned PDFs are the one place a wrong answer can come from misreading the source
+        # rather than misunderstanding it -- the model has no fallback once it's committed to a
+        # misread number/option/word. Scoped to images/pdf only, same as graph_context above; never
+        # reaches the LaTeX/chemical-formula formatting rules in SYSTEM_PROMPT, which this doesn't
+        # touch.
+        legibility_context = "\n\nIMPORTANT: Read the question and every option exactly as written in the image/document before solving -- do not guess at a number, word, or option you can't actually make out. If any part of it (a digit, a symbol, a word, a whole option) is genuinely illegible or cut off, say so plainly in your answer (e.g. \"option C is unclear in the photo\") instead of silently assuming what it probably says." if (images or image_history or pdf or pdf_history) else ""
         # Tested live against 15 real image doubts (10 handwritten-style, 5 diagram) before
         # shipping: 15/15 accuracy held vs. the untightened prompt, ~20% fewer output tokens,
         # ~7% lower cost per image doubt. Scoped to images only -- text doubts (DeepSeek) weren't
@@ -8442,7 +8502,7 @@ IMPORTANT -- BE CONCISE:
   should add distinct information, not duplicate it.
 - Keep the Quick Recall line to one short sentence.
 - Never use filler transition phrases like "Let's break this down" or "To understand this, we
-  need to first" -- start directly with the substantive content.""" if images else ""
+  need to first" -- start directly with the substantive content.""" if (images or image_history) else ""
         # Gemini's image/PDF doubt flow was jumping straight into explaining the underlying
         # concept for a photographed MCQ without ever stating which option is actually correct --
         # the one thing a student photographing an MCQ needs first. This override is conditional
@@ -8476,8 +8536,8 @@ the options or build up to the answer first and only reveal which one is correct
 bolded option line must be the very first thing in the answer. Then continue directly into the
 full explanation (including why each other option is wrong) on the lines after it, exactly as you
 normally would -- do not shorten, skip, or omit anything else. If there are no multiple-choice
-options in the question, ignore this instruction entirely.""" if (images or pdf or pdf_history) else ""
-        full_system = SYSTEM_PROMPT + name_context + style_context + student_context + graph_context + conciseness_context + mcq_context
+options in the question, ignore this instruction entirely.""" if (images or image_history or pdf or pdf_history) else ""
+        full_system = SYSTEM_PROMPT + name_context + style_context + student_context + graph_context + conciseness_context + mcq_context + legibility_context
         if ncert_sections_active:
             full_system = full_system + _NCERT_SECTIONS_RULE
         if _is_mnemonic_request(text):
@@ -8490,46 +8550,38 @@ options in the question, ignore this instruction entirely.""" if (images or pdf 
             # Same call-time placement and reasoning as MNEMONIC_QUALITY_GUARD just above -- see
             # INERT_PAIR_GUARD's own comment for why this is no longer an always-on rule.
             full_system = full_system + INERT_PAIR_GUARD
-        if images:
+        if images or image_history or pdf or pdf_history:
             full_system = full_system + lang_context
-            # See the gemini_client comment above for why images specifically moved off Claude.
-            # Computed up front (before the call, not after) so it's already in hand even if the
-            # stream below is interrupted mid-way -- see log_media_doubt's own docstring for why
-            # this write can no longer depend on the client completing anything.
-            media_files = _hash_media_files(images, None)
-            image_parts = [
-                genai_types.Part.from_bytes(
-                    data=base64.b64decode(img.data),
-                    mime_type=img.media_type or "image/jpeg"
-                )
-                for img in images
-            ]
-            # Same no-fabrication guarantee the text branch below already has -- without this,
-            # an image doubt with no NCERT retrieval match could show a confidently wrong
-            # citation with nothing catching it, since this branch returns before ever reaching
-            # the text branch's own _force_citation_when_no_retrieval call.
-            media_user_message = _format_recent_history_for_media(history) + user_message
-            async for chunk in _force_citation_when_no_retrieval(_stream_gemini_media(image_parts, "image", media_files, full_system, media_user_message, user_id, ip), show_old_chapter):
-                yield chunk
-            return
-        elif pdf or pdf_history:
-            full_system = full_system + lang_context
-            # Moved off Claude to Gemini 3.5 Flash-Lite -- same client/pattern as the images
-            # branch above, confirmed working via a live standalone test (91% accuracy across
-            # 3 real PDFs, ~10x cheaper input tokens than Claude Sonnet's pricing).
-            #
-            # Every PDF still active anywhere in this chat (pdf_history), not just one freshly
-            # attached THIS turn, is resolved into a real Part here -- see _resolve_chat_pdfs's own
-            # comment for why (a follow-up with no fresh `pdf` used to fall through to the
-            # plain-text branch below with zero access to the actual document).
-            pdf_tier = _pdf_tier_for_plan(await get_user_plan(user_id))
-            resolved_pdfs = await _resolve_chat_pdfs(pdf, pdf_name, pdf_ref, pdf_history, user_id, pdf_tier)
-            # fresh_attachment=bool(pdf): False on a follow-up turn with no new attachment of its
-            # own (relying only on pdf_history for a document attached earlier) -- see
-            # _format_recent_history_for_media's own docstring for why that turn needs the
-            # opposite framing from a genuinely new PDF.
-            media_user_message = _format_recent_history_for_media(history, fresh_attachment=bool(pdf)) + user_message
-            if results:
+            # Images and PDFs used to be two separate, mutually-exclusive branches here (`if
+            # images: ... return` always ran first) -- a message carrying both an image and a PDF
+            # silently dropped the PDF entirely, never even reaching this elif. Resolved together
+            # into one combined media_parts list now, so either or both kinds can be present in
+            # the same turn, and a pure follow-up relying on image_history/pdf_history (no fresh
+            # attachment at all this turn) still gets the real media, not just NCERT retrieval text
+            # pretending to be it -- see _resolve_chat_images's own docstring for the image half of
+            # this (previously nonexistent); _resolve_chat_pdfs for the PDF half (unchanged).
+            resolved_images = await _resolve_chat_images(images, image_history, user_id) if (images or image_history) else None
+            resolved_pdfs = None
+            if pdf or pdf_history:
+                # Moved off Claude to Gemini 3.5 Flash-Lite -- confirmed working via a live
+                # standalone test (91% accuracy across 3 real PDFs, ~10x cheaper input tokens
+                # than Claude Sonnet's pricing).
+                pdf_tier = _pdf_tier_for_plan(await get_user_plan(user_id))
+                resolved_pdfs = await _resolve_chat_pdfs(pdf, pdf_name, pdf_ref, pdf_history, user_id, pdf_tier)
+            media_parts = (resolved_images.parts if resolved_images else []) + (resolved_pdfs.parts if resolved_pdfs else [])
+            media_files = (resolved_images.media_files if resolved_images else []) + (resolved_pdfs.media_files if resolved_pdfs else [])
+            if resolved_images and resolved_pdfs:
+                doubt_type = "image+pdf"
+            elif resolved_pdfs:
+                doubt_type = "pdf"
+            else:
+                doubt_type = "image"
+            # fresh_attachment=True whenever THIS turn brought a genuinely new image or PDF of its
+            # own -- False only when every image/PDF here came from history (image_history/
+            # pdf_history alone), a pure follow-up on media attached earlier in the chat. See
+            # _format_recent_history_for_media's own docstring for why that split matters.
+            media_user_message = _format_recent_history_for_media(history, fresh_attachment=bool(images) or bool(pdf)) + user_message
+            if results and resolved_pdfs:
                 # SYSTEM_PROMPT rule 12 already fences retrieved NCERT text in <ref_data> tags and
                 # it's labeled "NCERT Content" above (never "PDF content") -- this is the extra,
                 # PDF-specific half of that guarantee: without it, a model with both a real
@@ -8537,9 +8589,13 @@ options in the question, ignore this instruction entirely.""" if (images or pdf 
                 # telling it the two aren't the same document (confirmed live: a follow-up asking
                 # about "the pdf" was answered from the retrieved NCERT text instead).
                 media_user_message += "\n\n[The text above under \"NCERT Content\" is retrieved NCERT textbook reference material, NOT the PDF the student attached -- when the student asks about \"the PDF\"/\"the document\"/\"what I shared\", answer from the actual attached PDF page(s) in this message, never from the NCERT Content text.]"
-            async for chunk in _force_citation_when_no_retrieval(_stream_gemini_media(resolved_pdfs.parts, "pdf", resolved_pdfs.media_files, full_system, media_user_message, user_id, ip), show_old_chapter):
+            # Same no-fabrication guarantee the text branch below already has -- without this, a
+            # media doubt with no NCERT retrieval match could show a confidently wrong citation
+            # with nothing catching it, since this branch returns before ever reaching the text
+            # branch's own _force_citation_when_no_retrieval call.
+            async for chunk in _force_citation_when_no_retrieval(_stream_gemini_media(media_parts, doubt_type, media_files, full_system, media_user_message, user_id, ip), show_old_chapter):
                 yield chunk
-            if resolved_pdfs.dropped_names:
+            if resolved_pdfs and resolved_pdfs.dropped_names:
                 # Covers both reasons a candidate never made it into resolved_pdfs.parts -- trimmed
                 # for the plan's combined page cap (_select_pdfs_within_page_cap), or its Storage
                 # object couldn't be retrieved at all -- one neutral notice either way rather than
@@ -8547,7 +8603,10 @@ options in the question, ignore this instruction entirely.""" if (images or pdf 
                 names = ", ".join(resolved_pdfs.dropped_names)
                 noun = "PDF was" if len(resolved_pdfs.dropped_names) == 1 else "PDFs were"
                 yield f"\n\n_Note: this {noun} left out of this answer: {names}._"
-            if resolved_pdfs.file_info_updates:
+            if resolved_images and resolved_images.dropped_count:
+                noun = "image was" if resolved_images.dropped_count == 1 else "images were"
+                yield f"\n\n_Note: {resolved_images.dropped_count} earlier {noun} left out of this answer._"
+            if resolved_pdfs and resolved_pdfs.file_info_updates:
                 yield _encode_pdf_file_info_marker(resolved_pdfs.file_info_updates)
             return
         else:
@@ -9423,7 +9482,7 @@ async def chat(message: Message, request: Request, _: None = Depends(rate_limit(
     await enforce_daily_budget(message.user_id, ip)
     await validate_pdf_limits(message.pdf, message.user_id)
     return StreamingResponse(
-       stream_response(message.text, message.history, message.images, message.pdf, message.answer_style, message.student_name, message.language, message.user_id, message.personalize, message.key_points, message.skip_cache, ip, message.running_summary, message.dropped_question, message.dropped_answer, message.pdf_history, message.pdf_name, message.pdf_ref),
+       stream_response(message.text, message.history, message.images, message.pdf, message.answer_style, message.student_name, message.language, message.user_id, message.personalize, message.key_points, message.skip_cache, ip, message.running_summary, message.dropped_question, message.dropped_answer, message.pdf_history, message.pdf_name, message.pdf_ref, message.image_history),
         media_type="text/plain"
     )
 

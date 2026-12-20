@@ -3556,6 +3556,48 @@ let selectedImages = [];
       setTimeout(function() { if (card.isConnected) card.remove(); }, 5000);
     }
 
+    // Same idea as flashPdfError, for a rejected image pick (wrong type / too large) -- a rejected
+    // non-image file previously had NO check at all (see addImageFiles) and could silently attach
+    // and send as if it were a photo. Reuses the same chip classes/container as the PDF error card
+    // for visual consistency, just without a thumbnail/icon (an image-shaped icon for a file that
+    // was JUST rejected as not-really-an-image would be misleading).
+    const CHAT_IMAGE_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>';
+    function flashImageError(name, errorMessage) {
+      const onWelcome = !!document.getElementById('welcome');
+      const container = document.getElementById(onWelcome ? 'welcome-attachment-preview-inner' : 'attachment-preview-inner');
+      container.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 0;flex-wrap:wrap;' + (onWelcome ? 'width:100%;' : '');
+      const chip = document.createElement('div');
+      chip.className = 'chat-pdf-chip chat-pdf-chip-error';
+      const fullName = name || t('chat', 'imageAttachment');
+      chip.title = fullName;
+      const thumb = document.createElement('div');
+      thumb.className = 'chat-pdf-chip-thumb';
+      const iconWrap = document.createElement('span');
+      iconWrap.innerHTML = CHAT_IMAGE_ICON_SVG;
+      thumb.appendChild(iconWrap.firstChild);
+      chip.appendChild(thumb);
+      const meta = document.createElement('div');
+      meta.className = 'chat-pdf-chip-meta';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'chat-pdf-chip-name';
+      nameSpan.textContent = truncateMiddle(fullName, 26);
+      meta.appendChild(nameSpan);
+      const sub = document.createElement('span');
+      sub.className = 'chat-pdf-chip-sub';
+      sub.textContent = errorMessage;
+      meta.appendChild(sub);
+      chip.appendChild(meta);
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'chat-pdf-chip-remove';
+      rm.textContent = '✕';
+      rm.setAttribute('aria-label', 'Remove');
+      rm.onclick = function() { chip.remove(); };
+      chip.appendChild(rm);
+      container.appendChild(chip);
+      setTimeout(function() { if (chip.isConnected) chip.remove(); }, 5000);
+    }
+
     // Must match server.py's own IMAGE_ONLY_PLACEHOLDER_TEXT constant exactly -- sendMessage's
     // own questionForModel fallback already uses this literal; retryMessage needs the same
     // fallback (see its own comment) since userMsg.text for an image-only turn is the raw, often
@@ -3721,7 +3763,7 @@ let selectedImages = [];
     }
 
     const COMPRESS_MAX_EDGE = 1600; // longest edge, px
-    const COMPRESS_QUALITY = 0.8;   // JPEG quality
+    const COMPRESS_QUALITY = 0.85;  // JPEG quality
 
     function fileToDataUrl(file) {
       return new Promise((resolve, reject) => {
@@ -3814,11 +3856,29 @@ let selectedImages = [];
       }
     }
 
+    // Mirrors server.py's MAX_CHAT_IMAGE_BYTES -- checked AFTER compression (not against the
+    // original file's size the way MAX_CHAT_PDF_BYTES is), since compressImageFile already
+    // downscales anything over COMPRESS_MAX_EDGE: a large phone photo that compresses down fine
+    // must not be rejected for its original size, only for what actually gets sent.
+    const MAX_CHAT_IMAGE_BYTES = 8 * 1024 * 1024;
     async function addImageFiles(files) {
       const room = maxImages() - selectedImages.length;
       if (room <= 0) { renderAttachmentPreview(); return; }
       for (const file of files.slice(0, room)) {
+        // Previously nothing checked this: a renamed/non-image file silently fell through
+        // compressImageFile's own decode-failure fallback (raw fileToDataUrl) and attached as if
+        // it were a photo, with no error shown at all -- now caught here, same as addPdfFile's
+        // own type check.
+        if (!file.type || !file.type.startsWith('image/')) {
+          flashImageError(file.name, t('chat', 'imageInvalidType'));
+          continue;
+        }
         const data = await compressImageFile(file);
+        const approxBytes = Math.ceil((data.length - data.indexOf(',') - 1) * 0.75);
+        if (approxBytes > MAX_CHAT_IMAGE_BYTES) {
+          flashImageError(file.name, t('chat', 'imageTooLarge'));
+          continue;
+        }
         const entry = { data, name: file.name || 'Pasted image' };
         entry.uploadPromise = uploadChatImageForPersistence(data);
         selectedImages.push(entry);
@@ -10135,29 +10195,32 @@ function plainTextFromMarkdown(text) {
       // left as-is) so a failed upload never leaves raw base64 sitting in the object that gets
       // saved to chats.messages -- rawAttachmentCache above is what keeps Retry working for this
       // session regardless of whether the persisted URL ever materializes.
-      if (imageUploadPromises.length > 0) {
-        const uploadedUrls = await Promise.all(imageUploadPromises);
-        const validUrls = uploadedUrls.filter(Boolean);
-        userMsgObj.images = validUrls.length > 0 ? validUrls : undefined;
-      }
-      // Same pattern as the image URL resolution just above, mirrored for the PDF -- this is what
-      // makes a PDF-based doubt survive a page reload for Retry/Edit (see getResendAttachments's
-      // PDF fallback), the same way userMsgObj.images already does for images.
-      if (pdfData) {
-        const pdfUrl = await pdfUploadPromise;
-        userMsgObj.pdf = pdfUrl || undefined;
-        // pdfMetaPromise started the instant the file was attached (same timing as pdfUploadPromise
-        // above, see addPdfFile) so by now it's almost always already settled too -- this is what
-        // makes the page count/thumbnail survive a reload the same way pdfUrl just did. Not
-        // awaiting it at all would risk the chat's first save (saveToSidebar, just below) landing
-        // before either ever resolves; a fire-and-forget .then here would eventually still mutate
-        // this same userMsgObj, but only in time for a LATER save, not this message's first one.
-        if (pdfMetaPromise) {
-          const meta = await pdfMetaPromise;
-          if (typeof meta.pages === 'number') userMsgObj.pdfPages = meta.pages;
-          if (meta.thumbRef) userMsgObj.pdfThumb = meta.thumbRef;
+      //
+      // Run alongside streamAIResponse below (Promise.all), not before it -- these uploads and
+      // the model call are independent (streamAIResponse reads imagesPayload/pdfData directly,
+      // never userMsgObj.images/.pdf, for THIS turn's own attachment), so there is no reason the
+      // model's first token should wait on Storage finishing first. Still awaited together (not
+      // fire-and-forget) so everything below this block keeps seeing a fully-settled userMsgObj,
+      // same ordering guarantee as before this change, just overlapped instead of sequential.
+      const persistAttachmentsPromise = (async () => {
+        if (imageUploadPromises.length > 0) {
+          const uploadedUrls = await Promise.all(imageUploadPromises);
+          const validUrls = uploadedUrls.filter(Boolean);
+          userMsgObj.images = validUrls.length > 0 ? validUrls : undefined;
         }
-      }
+        // Same pattern as the image URL resolution just above, mirrored for the PDF -- this is
+        // what makes a PDF-based doubt survive a page reload for Retry/Edit (see
+        // getResendAttachments's PDF fallback), the same way userMsgObj.images already does.
+        if (pdfData) {
+          const pdfUrl = await pdfUploadPromise;
+          userMsgObj.pdf = pdfUrl || undefined;
+          if (pdfMetaPromise) {
+            const meta = await pdfMetaPromise;
+            if (typeof meta.pages === 'number') userMsgObj.pdfPages = meta.pages;
+            if (meta.thumbRef) userMsgObj.pdfThumb = meta.thumbRef;
+          }
+        }
+      })();
 
       // When a quote is active, the model needs to see it as explicit context rather than just
       // the student's follow-up alone -- the PYQ search button, though, should still search on
@@ -10171,7 +10234,7 @@ function plainTextFromMarkdown(text) {
         questionForModel = buildQuestionWithQuotes(activeQuotes, text);
         streamOptions.pyqSearchText = text;
       }
-      await streamAIResponse(questionForModel, streamOptions);
+      await Promise.all([streamAIResponse(questionForModel, streamOptions), persistAttachmentsPromise]);
       } finally {
         sendInProgress = false;
         sendBtn.disabled = false;
@@ -10380,7 +10443,14 @@ function plainTextFromMarkdown(text) {
         typingRow.innerHTML = '<div class="avatar ai"><img src="/assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="thinking-indicator"><span class="thinking-orb"></span><span class="thinking-text"></span></div>';
         chatWindow.appendChild(typingRow);
         const thinkingTextEl = typingRow.querySelector('.thinking-text');
-        if (looksConversational(questionText)) {
+        if (options.pdf) {
+          // One static phrase, no rotation -- same treatment as the conversational case below,
+          // since a rotating NEET-study phrase while a specific PDF/image is being read would
+          // read as generic/unconnected to what the student just attached.
+          thinkingTextEl.textContent = t('chat', 'mediaStatusPdf');
+        } else if (options.images && options.images.length > 0) {
+          thinkingTextEl.textContent = t('chat', 'mediaStatusImage');
+        } else if (looksConversational(questionText)) {
           // Covers both the exact server.py canned-reply set (which resolves almost instantly)
           // and broader greeting/small-talk phrasing that still goes to the real model but has
           // nothing to look up -- a rotating, RAG-flavored phrase like "Checking NCERT..." would
@@ -10472,6 +10542,15 @@ function plainTextFromMarkdown(text) {
             // expired one: a one-time re-upload, nothing visibly different to the student.
             gemini_uri: m.pdfGeminiUri || null, gemini_expiry: m.pdfGeminiExpiry || null
           }));
+        // Same idea as pdfHistory just above, for images -- previously nonexistent, which is
+        // exactly the reported bug: a follow-up on a photo ("why", "explain step 3", "solve the
+        // second one") had no way to reach the model with the actual image at all, since only
+        // PDFs had this history mechanism. m.images holds this turn's own fresh references (an
+        // array, since several images per message are already supported) once persistence
+        // resolves -- see sendMessage's own comment on userMsgObj.images.
+        const imageHistory = currentConversation
+          .filter((m, i) => i !== historyLen && m.role === 'user' && m.images && m.images.length)
+          .flatMap(m => m.images.map(ref => ({ ref })));
         const requestBody = {
           text: questionText,
           // Trimmed to the last 2 exchanges (4 messages) before sending -- the server enforces
@@ -10494,7 +10573,8 @@ function plainTextFromMarkdown(text) {
           running_summary: runningSummary,
           dropped_question: droppedQ,
           dropped_answer: droppedA,
-          pdf_history: pdfHistory
+          pdf_history: pdfHistory,
+          image_history: imageHistory
         };
 
         if (options.images && options.images.length > 0) {
