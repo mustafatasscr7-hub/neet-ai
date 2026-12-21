@@ -17151,7 +17151,12 @@ async def _pyq_mock_rows(mock_name: str) -> list:
     resp = await async_client.get(
         f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
         params={"source": "eq.mock", "mock_name": f"eq.{mock_name}",
-                "select": "id,subject,mock_position,review_status,correct_answer", "limit": 1000}
+                # question/option_* are read here (not just subject/position/status) so
+                # _mock_question_add_row's own call site can run _find_mock_duplicate on this
+                # same fetch -- _mock_exam_stats and _occupied_mock_positions, the other two
+                # callers, only ever read the columns they already used and ignore the rest.
+                "select": "id,subject,mock_position,review_status,correct_answer,question,option_a,option_b,option_c,option_d",
+                "limit": 1000}
     )
     if resp.status_code >= 400:
         raise RuntimeError(f"pyq read failed ({resp.status_code})")
@@ -17497,6 +17502,11 @@ class MockQuestionAddRequest(BaseModel):
     # way below; admin-pyq-preview.html never sends one, so admin-added rows keep uploader_name
     # unset (same as every other admin-pdf-review.html upload).
     uploader_name: Optional[str] = None
+    # Escape hatch for the duplicate-text check below (e.g. two genuinely different questions that
+    # happen to share wording) -- no caller sets this today; mock-question-add.js's saveNewRow
+    # already spreads opts.extraFields into the request body, so a future "Add anyway" UI can pass
+    # it without a JS change. Defaults to the safe (checked) behavior.
+    allow_duplicate: bool = False
 
 def _mock_subject_for_position(position: int) -> str:
     """Physics 1-45, Chemistry 46-90, Biology 91-180 -- the fixed layout mock exams use
@@ -17517,6 +17527,30 @@ def _occupied_mock_positions(rows: list) -> set:
 
 def _free_mock_positions(taken: set) -> list:
     return sorted(set(range(1, 181)) - taken)
+
+_MOCK_DUP_PUNCT_RE = re.compile(r"[^\w\s]")
+_MOCK_DUP_WS_RE = re.compile(r"\s+")
+
+def _normalize_mock_dup_text(s: Optional[str]) -> str:
+    """lowercase, stripped punctuation, collapsed whitespace -- the same normalization the
+    Mock Test-2 duplicate-row repair (2026-12-21) used to pair a re-added pending row with its
+    already-approved twin by content, never by mock_position (that mock's own legacy data proves
+    a position can be scrambled, so it's never a signal of sameness)."""
+    s = _MOCK_DUP_PUNCT_RE.sub("", (s or "").lower())
+    return _MOCK_DUP_WS_RE.sub(" ", s).strip()
+
+def _find_mock_duplicate(existing_rows: list, subject: str, question, option_a, option_b, option_c, option_d) -> Optional[dict]:
+    """The first row already in this mock (approved, pending or needs_fix -- never rejected, same
+    rule _occupied_mock_positions uses) with the same subject and an identical normalized
+    question+options text. None if there's no such row."""
+    sig = tuple(_normalize_mock_dup_text(t) for t in (question, option_a, option_b, option_c, option_d))
+    for r in existing_rows:
+        if r.get("subject") != subject or r.get("review_status") not in ("approved", "pending", "needs_fix"):
+            continue
+        r_sig = tuple(_normalize_mock_dup_text(r.get(k)) for k in ("question", "option_a", "option_b", "option_c", "option_d"))
+        if r_sig == sig:
+            return r
+    return None
 
 # One lock per mock_name, created lazily -- serializes the read-check-insert below so two
 # concurrent "Add question above/below" submissions for the same mock (confirmed live: without
@@ -17593,6 +17627,11 @@ async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str,
                     return {"error": str(e)}
                 if body.mock_position in _occupied_mock_positions(existing):
                     return {"error": f'Position {body.mock_position} is already used in "{name}". Choose a free position.'}
+                if not body.allow_duplicate:
+                    twin = _find_mock_duplicate(existing, item["subject"], question, options["a"], options["b"], options["c"], options["d"])
+                    if twin:
+                        return {"error": f'Skipped: 1 duplicate already in this mock -- an identical {item["subject"]} question '
+                                          f'already exists in "{name}" ({twin.get("review_status")}, position {twin.get("mock_position")}).'}
                 resp = await async_client.post(
                     f"{SUPABASE_URL}/rest/v1/pyq",
                     headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},

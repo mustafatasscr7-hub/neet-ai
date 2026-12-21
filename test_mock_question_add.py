@@ -156,10 +156,16 @@ def pyq_row(status="approved", *, source="mock", mock_name="Mock Test 1", mock_p
 
 def add_request(**over):
     base = dict(
-        mock_name="Mock Test 1", mock_position=50, question="New Q?",
+        mock_name="Mock Test 1", mock_position=50,
         option_a="A", option_b="B", option_c="C", option_d="D", correct_answer="B",
     )
     base.update(over)
+    # Defaults to a question text unique to this position -- several sections below add more than
+    # one row to the same mock/subject without resetting fake.tables in between (that's deliberate,
+    # it's what exercises position derivation/boundaries), and a shared literal default would now
+    # trip the duplicate-content check this file isn't testing in those sections. Tests that DO mean
+    # to exercise the duplicate check pass an explicit `question=` of their own.
+    base.setdefault("question", f"New Q at position {base['mock_position']}?")
     return server.MockQuestionAddRequest(**base)
 
 
@@ -259,6 +265,33 @@ async def main():
     rows_at_77 = [r for r in fake.tables["pyq"] if r.get("mock_position") == 77]
     check("no duplicate row was created at that position", len(rows_at_77) == 1, rows_at_77)
 
+    # ---- duplicate-content check: same subject + normalized question/options text already in
+    # this mock blocks the add, regardless of position (Mock Test-2's real duplicates, repaired
+    # 2026-12-21, had scrambled positions -- this must never rely on mock_position matching) ----
+    fake.tables["pyq"] = [pyq_row(mock_position=5, subject="Physics", status="approved",
+                                   question="What is X?", option_a="A1", option_b="B1", option_c="C1", option_d="D1")]
+    r = await server.admin_mock_question_add(add_request(
+        mock_position=6, question="  What   is X?? ", option_a="a1", option_b="b1", option_c="c1", option_d="d1"), _=None)
+    check("a normalized-text duplicate (different case/punctuation/whitespace, different position) is blocked",
+          "error" in r and isinstance(r["error"], str) and "duplicate" in r["error"].lower(), r)
+    check("the blocked duplicate never created a row", len([x for x in fake.tables["pyq"] if x.get("mock_position") == 6]) == 0, fake.tables["pyq"])
+
+    r = await server.admin_mock_question_add(add_request(
+        mock_position=6, question="What is X?", option_a="A1", option_b="B1", option_c="C1", option_d="D1", allow_duplicate=True), _=None)
+    check("allow_duplicate=True overrides the block", "created" in r, r)
+
+    fake.tables["pyq"] = [pyq_row(mock_position=5, subject="Physics", status="rejected",
+                                   question="What is X?", option_a="A1", option_b="B1", option_c="C1", option_d="D1")]
+    r = await server.admin_mock_question_add(add_request(
+        mock_position=6, question="What is X?", option_a="A1", option_b="B1", option_c="C1", option_d="D1"), _=None)
+    check("a duplicate of a REJECTED row is not blocked (that slot was already freed)", "created" in r, r)
+
+    fake.tables["pyq"] = [pyq_row(mock_position=50, subject="Chemistry", status="approved",
+                                   question="What is X?", option_a="A1", option_b="B1", option_c="C1", option_d="D1")]
+    r = await server.admin_mock_question_add(add_request(
+        mock_position=6, question="What is X?", option_a="A1", option_b="B1", option_c="C1", option_d="D1"), _=None)
+    check("same text in a DIFFERENT subject is not a duplicate", "created" in r, r)
+
     # ---- GET /admin/mock-question-positions: used/free, rejected rows excluded ----
     fake.tables["pyq"] = [pyq_row(mock_position=p) for p in (1, 2, 3)] + [pyq_row(mock_position=4, status="rejected")]
     pos = await server.admin_mock_question_positions(mock_name="Mock Test 1", _=None)
@@ -295,7 +328,7 @@ async def main():
 
     resp = client.post("/contractor/mock-question-add", json=add_body, headers={"X-Admin-Key": CONTRACTOR_KEY})
     check("contractor key works on its own add endpoint", resp.status_code == 200 and "error" not in resp.json(), resp.text[:200])
-    resp = client.post("/admin/mock-question-add", json={**add_body, "mock_position": 98}, headers={"X-Admin-Key": ADMIN_KEY})
+    resp = client.post("/admin/mock-question-add", json={**add_body, "mock_position": 98, "question": "Q2"}, headers={"X-Admin-Key": ADMIN_KEY})
     check("admin key still works on the admin add endpoint", resp.status_code == 200 and "error" not in resp.json(), resp.text[:200])
     resp = client.get(f"/admin/mock-question-positions?mock_name=Mock Test 1", headers={"X-Admin-Key": CONTRACTOR_KEY})
     check("contractor key works on the shared read-only positions endpoint", resp.status_code == 200, resp.status_code)
