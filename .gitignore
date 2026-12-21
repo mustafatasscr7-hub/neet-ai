@@ -14,3 +14,6 @@ backups/
 ncert_manual/
 ncert_pdfs/
 ncert_text_clean/
+# Local-only chat-quality eval harness (real provider calls, synthetic fixtures, JSON reports) --
+# never committed, see evals_local/README.md for the one command to regenerate and rerun it.
+evals_local/

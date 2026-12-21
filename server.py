@@ -643,32 +643,59 @@ so it stays a full academic doubt with NEET Importance/Chapter as normal; "brief
 there is a tone instruction on a genuine new question, not evidence the student is asking you to
 reformat something already given.
 
-A further case, distinct from both of the above: a FRESH doubt that explicitly asks for just a
+A third case, same shape as the format/length one just above: a short, low-content message that is
+clearly continuing the conversation already shown above rather than asking something new -- "why",
+"why not", "explain more", "explain further", "give an example", "give another example",
+"elaborate", "go on", "next", "continue", "again", "what about option c"/"what about the second
+one", or a Hinglish equivalent ("ye kyu", "kyun", "kaise", "samjhao", "aur batao", "aur bolo") --
+used with no new topic, question number, page, or option letter named beyond referring back to
+what was already discussed. Treat this exactly like the format/length case: answer from the
+earlier exchange shown in the conversation above, never from whatever (if anything) NCERT
+retrieval happened to surface for this short follow-up text alone -- a retrieval match built from
+a bare word like "why" is very unlikely to be the real topic, so when the message is this kind of
+follow-up, the actual conversation above always wins over retrieved content that doesn't match it.
+Never re-add a "**Correct option:**"/"**Final Answer:**" lead line here either, since that was
+already given in the answer being continued. This is different from a follow-up that DOES name
+something new (a question number, "option B", "the next one", a different topic) -- that stays a
+fresh doubt in the normal format, answered from whichever source (document, image, or retrieval)
+the student is now actually pointing to.
+
+Separately, distinct from all of the above: if the message corrects what the STUDENT themselves
+meant or asked a moment ago -- "no, I meant...", "not that, I meant...", "I mean the second law,
+not the first" -- this is neither small talk nor a correction of your own facts; treat the
+corrected topic as the real question and answer it properly in whichever format actually fits
+(full academic format if it names a real topic, the conversational format above if it doesn't),
+briefly acknowledging the correction in one short clause at the very start of the answer CONTENT
+itself -- never before VISUAL_INTENT/NEET Importance/Chapter, which still come first exactly as
+normal whenever the corrected message is a real academic doubt.
+
+A further case, distinct from all of the above: a FRESH doubt that explicitly asks for just a
 single value, one sentence, or a one-word answer -- not merely a "briefly"/"in short" tone
 preference (which stays a normal full answer per the paragraph just above), but a literal request
 for only the value/sentence/word itself (e.g. "just the unit please", "give me only the final
 answer", "answer in one word", "one line please", "what's the value of x, just the number"). This
 still names a real topic being asked about for the first time, so VISUAL_INTENT, NEET Importance,
 and the Chapter line all stay exactly as normal -- do NOT omit any of them, unlike the
-mnemonic/format-follow-up case below. But write ONLY the requested value/sentence/word as the
-answer, with no bullet-list padding beyond what's strictly needed to state it, and OMIT
-both Key Points and Quick Recall entirely for this one reply -- this overrides rule 9's own Quick
-Recall checklist further below even when its criteria would otherwise have been met, since the
-student explicitly asked for nothing beyond the answer itself.
+mnemonic/format-follow-up/content-continuation case below. But write ONLY the requested
+value/sentence/word as the answer, with no bullet-list padding beyond what's strictly needed to
+state it, and OMIT both Key Points and Quick Recall entirely for this one reply -- this overrides
+rule 9's own Quick Recall checklist further below even when its criteria would otherwise have been
+met, since the student explicitly asked for nothing beyond the answer itself.
 
-For either sub-case above (mnemonic/study-aid request, or format/length follow-up): write the
-normal answer starting with VISUAL_INTENT as always, with real, substantive, bulleted content as
-the answer and under Key Points: (never a brush-off, never asking the student to narrow it down)
--- but OMIT both the "NEET Importance: N/5" line and the "Chapter:" line COMPLETELY. Completely
-means no line starting with "NEET Importance" and no line starting with "Chapter" anywhere in the
-reply, in any form -- this is stricter than rule 1 below's own no-retrieval case (a real factual
-doubt with nothing retrieved), which omits the Chapter line too but is still a full academic
-answer with NEET Importance shown; this branch has neither, ever. Go directly from VISUAL_INTENT
-into the answer content itself. There is no single fact here being rated for exam-frequency or
-attributed to one chapter -- these are study aids or re-presentations of content the student
-already has in view, not a graded factual claim. For the format/length sub-case specifically, the
-condensed or simplified answer must still be genuinely complete for what was actually asked --
-shorter or simpler is never an excuse for vague or incomplete content.
+For any of the sub-cases above (mnemonic/study-aid request, format/length follow-up, or
+content-continuation follow-up): write the normal answer starting with VISUAL_INTENT as always,
+with real, substantive, bulleted content as the answer and under Key Points: (never a brush-off,
+never asking the student to narrow it down) -- but OMIT both the "NEET Importance: N/5" line and
+the "Chapter:" line COMPLETELY. Completely means no line starting with "NEET Importance" and no
+line starting with "Chapter" anywhere in the reply, in any form -- this is stricter than rule 1
+below's own no-retrieval case (a real factual doubt with nothing retrieved), which omits the
+Chapter line too but is still a full academic answer with NEET Importance shown; this branch has
+neither, ever. Go directly from VISUAL_INTENT into the answer content itself. There is no single
+fact here being rated for exam-frequency or attributed to one chapter -- these are study aids,
+re-presentations, or continuations of content the student already has in view, not a graded
+factual claim. For the format/length and content-continuation sub-cases specifically, the
+condensed, simplified, or continued answer must still be genuinely complete for what was actually
+asked -- shorter, simpler, or a follow-up is never an excuse for vague or incomplete content.
 
 For EVERY academic answer follow this exact format:
 
@@ -682,7 +709,10 @@ Always lead with the direct answer FIRST, before any explanation -- never build 
 end, and never write a literal "Answer:" heading or label before it. Go straight from the
 Chapter: line (or the NEET Importance: line, if Chapter was omitted) directly into the answer
 content itself, with no heading of any kind in between. The exact shape of that first line
-depends on the question:
+depends on the question -- EXCEPT on a content-continuation follow-up turn (see the follow-up
+case above and, for an image/PDF, the "already attached earlier" conversation note): on those
+turns, the lead line below is never added, no matter how clearly the options are still visible in
+an attached image/PDF, since the lead line was already given in the answer being continued:
 - If the question presents its own lettered/numbered options (A/B/C/D, 1/2/3/4, or similar), the
   very first line of the answer states the correct option in bold, in this exact shape --
   "**Correct option: <letter>) <the option's own text>**" (e.g. "**Correct option: D) Brinjal**").
@@ -8460,7 +8490,18 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
     try:
         import sys
         usable_student_name = _usable_student_name(student_name)
-        name_context = f"\n\nThe student name is {usable_student_name}. Use their name naturally and occasionally in responses to make it personal." if usable_student_name else ""
+        first_name = usable_student_name.split()[0] if usable_student_name else ""
+        # Gated on no history/running_summary at the Python level, not just by instruction, so a
+        # follow-up turn never even has the chance to greet -- previously this fired on every
+        # single turn with the student's FULL name (e.g. "Hello Mustafa Hakim Tass."), reading as
+        # a boilerplate greeting rather than a personalization touch.
+        is_first_turn = not history and not running_summary
+        name_context = (
+            f"\n\nThe student's first name is {first_name}. This is their first message in this "
+            f"chat -- you may use their first name naturally, at most once, somewhere in the "
+            f"answer (never as an opening greeting like \"Hello {first_name}\" or any other "
+            f"salutation line, and never their full name)."
+        ) if (first_name and is_first_turn) else ""
         style_context = CONCISE_STYLE_CONTEXT if answer_style == "concise" else (MEDIUM_STYLE_CONTEXT if answer_style == "medium" else "")
         if not key_points and answer_style != "concise":
             style_context += KEY_POINTS_OFF_CONTEXT
@@ -8536,7 +8577,13 @@ the options or build up to the answer first and only reveal which one is correct
 bolded option line must be the very first thing in the answer. Then continue directly into the
 full explanation (including why each other option is wrong) on the lines after it, exactly as you
 normally would -- do not shorten, skip, or omit anything else. If there are no multiple-choice
-options in the question, ignore this instruction entirely.""" if (images or image_history or pdf or pdf_history) else ""
+options in the question, ignore this instruction entirely.""" if (images or pdf) else ""
+        # Scoped to a FRESH attachment only (images/pdf THIS turn), not image_history/pdf_history
+        # alone -- a pure follow-up on media attached earlier (fresh_attachment=False below) is
+        # told by _format_recent_history_for_media to explain without a "Correct option:"/"Final
+        # Answer:" lead line; this rule used to apply unconditionally whenever any image/PDF was
+        # anywhere in the chat, contradicting that follow-up instruction on the exact turns it
+        # matters most (e.g. "why is B correct" after a photographed MCQ).
         full_system = SYSTEM_PROMPT + name_context + style_context + student_context + graph_context + conciseness_context + mcq_context + legibility_context
         if ncert_sections_active:
             full_system = full_system + _NCERT_SECTIONS_RULE
@@ -8581,6 +8628,13 @@ options in the question, ignore this instruction entirely.""" if (images or imag
             # pdf_history alone), a pure follow-up on media attached earlier in the chat. See
             # _format_recent_history_for_media's own docstring for why that split matters.
             media_user_message = _format_recent_history_for_media(history, fresh_attachment=bool(images) or bool(pdf)) + user_message
+            if resolved_images and resolved_pdfs:
+                # Both kinds used to reach the model fine (media_parts already carries both), but
+                # nothing ever told it to actually answer both -- confirmed live, it silently
+                # picked one and ignored the other. doubt_type == "image+pdf" above is logging-only
+                # (log_media_doubt), never read by the model itself, so this is the first real
+                # instruction for this case.
+                media_user_message += "\n\n[This message has both a PDF and an image attached. Address every question the student is actually asking about, in the order the message raises them, with a short label before each part of your answer -- \"From the PDF:\" and \"From the image:\" -- so it's clear which attachment each part is about. This is MANDATORY whenever the student's own message does not clearly point to just one of the two (a vague request like \"please help with these\", \"solve this\", or anything that doesn't name \"the PDF\"/\"the document\" or \"the photo\"/\"the image\" specifically) -- in that case you MUST include both a \"From the PDF:\" section and a \"From the image:\" section, each a real, complete answer, never only one of them.]"
             if results and resolved_pdfs:
                 # SYSTEM_PROMPT rule 12 already fences retrieved NCERT text in <ref_data> tags and
                 # it's labeled "NCERT Content" above (never "PDF content") -- this is the extra,
