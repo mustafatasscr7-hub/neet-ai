@@ -81,7 +81,12 @@
     .mock-published-badge { font-size: 11px; padding: 3px 9px; border-radius: 20px; font-weight: 600; background: #4f8ef720; color: #4f8ef7; white-space: nowrap; }
     .mock-title-input { background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 6px; padding: 5px 8px; color: #ececec; font-size: 12px; font-family: 'Inter', sans-serif; outline: none; width: 160px; }
     .mock-title-input:focus { border-color: #4f8ef7; }
-    .mock-reasons { font-size: 11px; color: #888; margin-top: 2px; }
+    .mock-reasons { font-size: 11px; color: #888; margin-top: 2px; font-variant-numeric: tabular-nums; line-height: 1.5; }
+    /* Overrides .contractor-tally-table td's own white-space: nowrap (shared with the Contractor
+       payout table, which does want its money columns on one line) so this line wraps inside the
+       Status cell instead of forcing the whole table wider and scrolling the rest out of view. */
+    .contractor-tally-table .mock-reasons { white-space: normal; }
+    .mock-reasons-flag { color: #4f8ef7; }
 
     /* Bulk select/action bar -- appears above the results list once 1+ question is checked via
        the corner checkbox on question-card. Only ever populated from questionCardHtml (the
@@ -2532,13 +2537,59 @@
     // Mocks panel -- publish gate for pyq.source='mock' papers (mock_exams.sql). Fetched up
     // front in enterDashboard() for the header summary, same reasoning as the Contractor payout
     // panel above.
+    //
+    // Per-subject breakdown of why a mock isn't ready, built from the same
+    // MockSubjectTabs.classifySubjectPositions the Missing positions panel (renderMockScopeGaps
+    // below) already uses -- so this line and that panel's numbers can never disagree for the
+    // same mock. A raw mock-wide m.gaps/m.duplicate_positions count used to read like "105
+    // positions missing" even when those positions had rows, just misplaced into another
+    // subject's range; this instead shows each subject's own added/target and, only when it
+    // actually applies, why: truly empty positions ("missing"), a shortfall that can't be
+    // trusted as a true gap because some of the subject's rows are sitting elsewhere
+    // ("short"), or more rows than the target holds ("extra rows"). A single mock-wide
+    // "positions need renumbering" flag covers every misplaced-row or duplicate-position case,
+    // replacing the old raw duplicate count.
+    //
+    // Returns an ordered list of {text, flag} segments (flag: true for the ones that get the
+    // blue accent) instead of a finished string, so the plain-text form below (what the status
+    // text builder tests assert against) and the table cell's HTML form share one source of
+    // truth instead of two copies of this logic.
+    function mockReasonsParts(m) {
+      if (m.ready) return [];
+      const parts = [];
+      if (m.approved !== 180) parts.push({ text: `${m.approved}/180 approved`, flag: true });
+      const targets = m.subject_targets || {};
+      let needsRenumbering = false;
+      Object.keys(targets).forEach(function (s) {
+        const target = targets[s];
+        const added = (m.subject_totals && m.subject_totals[s]) || 0;
+        const c = MockSubjectTabs.classifySubjectPositions(m, s);
+        let suffix = '', flag = false;
+        if (c) {
+          if (c.misplacedCount > 0 || c.duplicates.length > 0) needsRenumbering = true;
+          if (c.missing.length) { suffix = ` (${c.missing.length} missing)`; flag = true; }
+          else if (c.shortfall > 0) { suffix = ` (${c.shortfall} short)`; flag = true; }
+          else if (c.extra > 0) { suffix = ` (${c.extra} extra row${c.extra === 1 ? '' : 's'})`; flag = true; }
+        }
+        parts.push({ text: `${s} ${added}/${target}${suffix}`, flag: flag });
+      });
+      if (needsRenumbering) parts.push({ text: 'positions need renumbering', flag: true });
+      if (m.missing_answer) parts.push({ text: `${m.missing_answer} question${m.missing_answer === 1 ? '' : 's'} with no answer`, flag: true });
+      return parts;
+    }
+
     function mockReasonsText(m) {
-      const reasons = [];
-      if (m.approved !== 180) reasons.push(`${m.approved}/180 approved`);
-      if (m.gaps && m.gaps.length) reasons.push(`${m.gaps.length} position${m.gaps.length === 1 ? '' : 's'} missing`);
-      if (m.duplicate_positions && m.duplicate_positions.length) reasons.push(`${m.duplicate_positions.length} duplicated position${m.duplicate_positions.length === 1 ? '' : 's'}`);
-      if (m.missing_answer) reasons.push(`${m.missing_answer} question${m.missing_answer === 1 ? '' : 's'} with no answer`);
-      return reasons.join(' · ');
+      return mockReasonsParts(m).map(function (p) { return p.text; }).join(' · ');
+    }
+
+    // Table-cell HTML form of mockReasonsText: same parts, blue .mock-reasons-flag accent only
+    // on the ones a subject or the mock as a whole actually needs attention for, quiet grey
+    // (.mock-reasons' own color) everywhere else. Escapes each part itself, so the call site
+    // must not escape this again.
+    function mockReasonsHtml(m) {
+      return mockReasonsParts(m).map(function (p) {
+        return p.flag ? `<span class="mock-reasons-flag">${escapeHtml(p.text)}</span>` : escapeHtml(p.text);
+      }).join(' · ');
     }
 
     // Clickable subject segment / No answer / Not approved cell -- mock_name goes into a
@@ -2562,7 +2613,7 @@
       const unclassifiedPart = m.unclassified_total ? ` · <span style="color:#e0a030;" title="Rows whose subject is not exactly Physics, Chemistry or Biology">Unclassified ${m.unclassified_total}</span>` : '';
       const needsRepair = Object.keys(targets).some(s => MockSubjectTabs.hasPositionWarning(m, s));
       const repairNote = needsRepair ? '<div class="mock-scope-gaps-flag" style="font-size:10px;margin-top:2px;">Positions need repair</div>' : '';
-      const reasons = mockReasonsText(m);
+      const reasons = mockReasonsHtml(m);
       const noAnswerCell = m.missing_answer > 0 ? mockLinkHtml(m.mock_name, '', 'approved', String(m.missing_answer)) : m.missing_answer;
       const notApprovedCell = m.not_approved > 0 ? mockLinkHtml(m.mock_name, '', 'pending', String(m.not_approved)) : m.not_approved;
       return `<tr data-mock-name="${escapeHtml(m.mock_name)}">
@@ -2575,7 +2626,7 @@
         <td>
           <span class="${m.ready ? 'mock-ready-badge' : 'mock-notready-badge'}">${m.ready ? 'Ready' : 'Not ready'}</span>
           ${m.published ? '<span class="mock-published-badge" style="margin-left:6px;">Published</span>' : ''}
-          ${reasons ? `<div class="mock-reasons">${escapeHtml(reasons)}</div>` : ''}
+          ${reasons ? `<div class="mock-reasons">${reasons}</div>` : ''}
         </td>
         <td>${m.published
           ? '<button type="button" class="action-btn danger" onclick="unpublishMock(this)">Unpublish</button>'
