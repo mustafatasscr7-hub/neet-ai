@@ -240,6 +240,19 @@ def test_admin_readiness(client, fake):
     check("one row still pending -> not ready, approved count short, pending position shows as a gap",
           not s["ready"] and s["approved"] == 179 and s["not_approved"] == 1 and s["gaps"] == [1], s)
 
+    # A row whose subject isn't exactly "Physics"/"Chemistry"/"Biology" (bad casing, a typo, null)
+    # must stay visible in "total"/"approved" (subject-independent) while also being counted
+    # explicitly as unclassified, instead of silently vanishing from every subject-keyed field.
+    full_mock(fake, "Has Unclassified Subject")
+    stray = mock_question("Has Unclassified Subject", "physics", 181, review_status="approved")
+    stray["mock_position"] = None
+    fake.tables["pyq"].append(stray)
+    s = status_for(client, "Has Unclassified Subject")
+    check("one row with a lowercase/non-canonical subject -> counted in total/approved, surfaced as unclassified, not lost from subject_totals' sum",
+          s["total"] == 181 and s["approved"] == 181 and s["unclassified_total"] == 1 and s["unclassified_approved"] == 1
+          and s["subjects"] == {"Physics": 45, "Chemistry": 45, "Biology": 90}
+          and s["subject_totals"] == {"Physics": 45, "Chemistry": 45, "Biology": 90}, s)
+
 
 def test_admin_publish(client, fake):
     print("\n# POST /admin/mock-exams/publish and /unpublish")

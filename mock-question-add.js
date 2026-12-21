@@ -425,6 +425,16 @@
         escapeHtml(s) + ' ' + (totals[s] || 0) + ' / ' + targets[s] + ' added' +
         ' <span class="mock-subject-tab-approved">- ' + (approved[s] || 0) + ' approved</span>' + warn + '</button>';
     });
+    // A row whose subject isn't exactly Physics/Chemistry/Biology (bad casing, whitespace, a typo,
+    // or null) is invisible in the tabs above -- they only ever look up those 3 keys -- yet it still
+    // counts toward the Mocks table's All/Approved/Pending/Rejected chips (subject-independent), so
+    // silently dropping it here would make the tabs undercount what the chips show. Not clickable
+    // (there's no single subject value to filter by): just a visible count so it's never lost track of.
+    if (mock.unclassified_total) {
+      html += '<span class="mock-subject-tab mock-subject-tab-unclassified" title="Rows whose subject is not exactly Physics, Chemistry or Biology">' +
+        'Unclassified ' + mock.unclassified_total +
+        ' <span class="mock-subject-tab-approved">- ' + (mock.unclassified_approved || 0) + ' approved</span></span>';
+    }
     container.innerHTML = html;
     Array.prototype.forEach.call(container.querySelectorAll('[data-subject]'), function (btn) {
       btn.onclick = function () { onSelect(btn.dataset.subject); };

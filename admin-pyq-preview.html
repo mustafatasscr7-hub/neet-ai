@@ -505,6 +505,7 @@
     /* Small marker next to a subject's own tab when it has a misplaced row or a duplicate
        position touching it (never for "missing" alone -- see hasPositionWarning). */
     .mock-subject-tab-warn { color: #4f8ef7; font-weight: 700; font-size: 11px; }
+    .mock-subject-tab-unclassified { cursor: default; color: #e0a030; }
   </style>
 </head>
 <body>
@@ -2555,6 +2556,10 @@
       // whose rows are all saved at another subject's positions still has them all "added", so
       // this must agree with that, not read 0/45 for a subject that in fact has every row.
       const subjParts = Object.keys(targets).map(s => mockLinkHtml(m.mock_name, s, '', `${s.slice(0, 3)} ${(m.subject_totals && m.subject_totals[s]) || 0}/${targets[s]}`)).join(' · ');
+      // A row whose subject isn't exactly Physics/Chemistry/Biology has no slot in subjParts above
+      // (same reasoning as MockSubjectTabs.render's own unclassified tab) -- without this, such a
+      // row stays invisible here even though it's still part of the chips' All/Approved counts.
+      const unclassifiedPart = m.unclassified_total ? ` · <span style="color:#e0a030;" title="Rows whose subject is not exactly Physics, Chemistry or Biology">Unclassified ${m.unclassified_total}</span>` : '';
       const needsRepair = Object.keys(targets).some(s => MockSubjectTabs.hasPositionWarning(m, s));
       const repairNote = needsRepair ? '<div class="mock-scope-gaps-flag" style="font-size:10px;margin-top:2px;">Positions need repair</div>' : '';
       const reasons = mockReasonsText(m);
@@ -2563,7 +2568,7 @@
       return `<tr data-mock-name="${escapeHtml(m.mock_name)}">
         <td><input type="text" class="mock-title-input" value="${escapeHtml(m.title || m.mock_name)}"/>
           <div style="font-size:10px;color:#555;margin-top:2px;">${escapeHtml(m.mock_name)}</div></td>
-        <td>${subjParts}${repairNote}</td>
+        <td>${subjParts}${unclassifiedPart}${repairNote}</td>
         <td>${m.approved}</td>
         <td>${noAnswerCell}</td>
         <td>${notApprovedCell}</td>

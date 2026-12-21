@@ -17121,12 +17121,21 @@ def _mock_exam_stats(rows: list) -> dict:
     # distinct from approved_subject_counts' already-approved subset shown alongside it.
     present_subject_counts = Counter(r.get("subject") for r in rows)
     ready = len(approved) == 180 and not duplicate_positions and not gaps and missing_answer == 0
+    # A row whose subject isn't exactly one of the 3 canonical strings (bad casing, whitespace,
+    # a typo, or null) used to vanish silently here: present_subject_counts/approved_subject_counts
+    # above only ever look up the 3 canonical keys, so such a row still inflated "total"/"approved"
+    # (both computed from the raw row list, subject-independent) while never showing up in any
+    # subject tab or its approved count -- exactly the kind of row this field exists to surface
+    # instead of drop.
+    unclassified = [r for r in rows if r.get("subject") not in MOCK_EXAM_SUBJECT_TARGETS]
     return {
         "total": len(rows), "approved": len(approved), "not_approved": len(rows) - len(approved),
         "missing_answer": missing_answer, "gaps": gaps, "duplicate_positions": duplicate_positions,
         "subjects": {s: approved_subject_counts.get(s, 0) for s in MOCK_EXAM_SUBJECT_TARGETS},
         "subject_totals": {s: present_subject_counts.get(s, 0) for s in MOCK_EXAM_SUBJECT_TARGETS},
         "subject_targets": MOCK_EXAM_SUBJECT_TARGETS,
+        "unclassified_total": len(unclassified),
+        "unclassified_approved": sum(1 for r in unclassified if r.get("review_status") == "approved"),
         "ready": ready,
         # Row-level (id, subject, mock_position), any review_status, already in memory from the
         # query above -- the admin-pyq-preview.html Missing positions panel needs this to tell a
