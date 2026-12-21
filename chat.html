@@ -6937,6 +6937,9 @@ let selectedImages = [];
           <button class="action-btn" title="Edit" onclick="editMessage(this)">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
           </button>
+          <button class="action-btn" title="Retry" onclick="retryUserMessage(this)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-4.95"/></svg>
+          </button>
           <span class="message-time">${timeStr}</span>
         `;
       }
@@ -7638,6 +7641,35 @@ function plainTextFromMarkdown(text) {
       const row = btn.closest('.message-row');
       const aiIndex = parseInt(row.dataset.msgIndex, 10);
       if (isNaN(aiIndex) || aiIndex < 1) return;
+      await performAnswerRetry(row, aiIndex);
+    }
+
+    // Retry on the student's OWN message, next to Edit -- regenerates the answer that follows it
+    // using the exact same performAnswerRetry core as the assistant message's own Retry button
+    // (same request construction, same in-place version history, same attachment resend), just
+    // keyed off the user row instead of the answer row. If this user message is the newest one and
+    // has no answer yet (nothing was ever attempted, or the only attempt failed and left no
+    // currentConversation entry -- see showErrorBubble's "never writes to currentConversation" for
+    // why), there is no existing ai row to find: synthesize the same empty Retry-only row
+    // renderMessageRange already builds for a reload that ended on an unanswered user message, then
+    // regenerate into that, which is equivalent to a fresh generate.
+    async function retryUserMessage(btn) {
+      if (isStreaming) return;
+      const row = btn.closest('.message-row');
+      const userIndex = parseInt(row.dataset.msgIndex, 10);
+      if (isNaN(userIndex)) return;
+      const aiIndex = userIndex + 1;
+      let aiRow = chatWindow.querySelector(`.message-row.ai[data-msg-index="${aiIndex}"]`);
+      if (!aiRow) {
+        const bubble = addMessageRow('ai', '', undefined, aiIndex);
+        aiRow = bubble.closest('.message-row');
+        const oldActions = aiRow.querySelector('.message-actions');
+        if (oldActions) oldActions.replaceWith(buildRetryOnlyActionsDiv(''));
+      }
+      await performAnswerRetry(aiRow, aiIndex);
+    }
+
+    async function performAnswerRetry(row, aiIndex) {
       const userMsg = currentConversation[aiIndex - 1];
       if (!userMsg || userMsg.role !== 'user') return;
       closeFeedbackCommentBox(row);
