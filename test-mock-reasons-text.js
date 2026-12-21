@@ -231,19 +231,22 @@ function check(name, actual, expected) {
   );
 })();
 
-// 8) HTML form wraps only the flagged segments in the blue-accent span; plain segments and the
-//    ' · ' separators stay unwrapped.
+// 8) HTML form wraps only the flagged segments in the blue-accent span -- the subject count
+//    that actually needs fixing and the "positions need renumbering" statement. The total
+//    approved count and the no-answer count already have their own columns in this row, so
+//    they stay plain here even though the mock isn't ready; 'Biology 73/90 (17 missing)' is the
+//    only new, actionable number on this line.
 (function () {
   const m = mock({
-    ready: false, approved: 163,
+    ready: false, approved: 163, missing_answer: 2,
     subject_totals: { Physics: 45, Chemistry: 45, Biology: 73 },
     rows: rowsFor({ Physics: range(1, 45), Chemistry: range(46, 90), Biology: range(91, 163) }),
   });
   check(
-    'html form -- flagged segments wrapped, others plain',
+    'html form -- only the actionable subject/renumbering segments are flagged, not totals',
     mockReasonsHtml(m),
-    '<span class="mock-reasons-flag">163/180 approved</span> · Physics 45/45 · Chemistry 45/45 · '
-    + '<span class="mock-reasons-flag">Biology 73/90 (17 missing)</span>',
+    '163/180 approved · Physics 45/45 · Chemistry 45/45 · '
+    + '<span class="mock-reasons-flag">Biology 73/90 (17 missing)</span> · 2 questions with no answer',
   );
 })();
 

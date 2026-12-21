@@ -2554,10 +2554,16 @@
     // blue accent) instead of a finished string, so the plain-text form below (what the status
     // text builder tests assert against) and the table cell's HTML form share one source of
     // truth instead of two copies of this logic.
+    //
+    // flag is reserved for the parts that are actually new, actionable information -- a
+    // subject's own missing/short/extra count, or the mock-wide "positions need renumbering"
+    // flag. The total approved count and the no-answer count already have their own columns
+    // in this same row, so repeating them here in blue too just made the whole line blue with
+    // nothing left to draw the eye to the part that actually needs fixing.
     function mockReasonsParts(m) {
       if (m.ready) return [];
       const parts = [];
-      if (m.approved !== 180) parts.push({ text: `${m.approved}/180 approved`, flag: true });
+      if (m.approved !== 180) parts.push({ text: `${m.approved}/180 approved`, flag: false });
       const targets = m.subject_targets || {};
       let needsRenumbering = false;
       Object.keys(targets).forEach(function (s) {
@@ -2574,7 +2580,7 @@
         parts.push({ text: `${s} ${added}/${target}${suffix}`, flag: flag });
       });
       if (needsRenumbering) parts.push({ text: 'positions need renumbering', flag: true });
-      if (m.missing_answer) parts.push({ text: `${m.missing_answer} question${m.missing_answer === 1 ? '' : 's'} with no answer`, flag: true });
+      if (m.missing_answer) parts.push({ text: `${m.missing_answer} question${m.missing_answer === 1 ? '' : 's'} with no answer`, flag: false });
       return parts;
     }
 
