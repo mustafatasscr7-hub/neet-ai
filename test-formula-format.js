@@ -1,0 +1,220 @@
+// Tests for formula-format.js -- the shared smart-formula engine for the admin content text box.
+// Synthetic strings only throughout, never real NCERT text.
+// Run with: node test-formula-format.js
+'use strict';
+const assert = require('assert');
+const FormulaFormat = require('./formula-format.js');
+
+let passed = 0, failed = 0;
+function test(name, fn) {
+  try {
+    fn();
+    passed++;
+    console.log(`  ok - ${name}`);
+  } catch (e) {
+    failed++;
+    console.log(`  FAIL - ${name}`);
+    console.log('    ' + e.message);
+  }
+}
+
+function fmt(s) { return FormulaFormat.formatText(s).text; }
+function cnt(s) { return FormulaFormat.formatText(s).count; }
+
+console.log('Positive cases -- molecular formulas');
+{
+  test('water H2O', () => assert.strictEqual(fmt('H2O'), 'H₂O'));
+  test('carbon dioxide CO2', () => assert.strictEqual(fmt('CO2'), 'CO₂'));
+  test('glucose C6H12O6', () => assert.strictEqual(fmt('C6H12O6'), 'C₆H₁₂O₆'));
+  test('calcium hydroxide Ca(OH)2', () => assert.strictEqual(fmt('Ca(OH)2'), 'Ca(OH)₂'));
+  test('aluminium sulfate Al2(SO4)3', () => assert.strictEqual(fmt('Al2(SO4)3'), 'Al₂(SO₄)₃'));
+  test('hydrate CuSO4.5H2O', () => assert.strictEqual(fmt('CuSO4.5H2O'), 'CuSO₄.5H₂O'));
+  test('ethanol chain CH3CH2OH', () => assert.strictEqual(fmt('CH3CH2OH'), 'CH₃CH₂OH'));
+  test('carboxylic acid group -COOH', () => assert.strictEqual(fmt('-COOH'), '-COOH', 'no digit to subscript, stays as-is'));
+  test('amine group -NH2', () => assert.strictEqual(fmt('-NH2'), '-NH₂'));
+  test('sodium chloride NaCl (no digits, no-op but recognized)', () => assert.strictEqual(fmt('NaCl'), 'NaCl'));
+  test('ferric oxide Fe2O3', () => assert.strictEqual(fmt('Fe2O3'), 'Fe₂O₃'));
+  test('common diatomic O2 alone needs no cue', () => assert.strictEqual(fmt('needs O2 now'), 'needs O₂ now'));
+  test('common diatomic N2 alone needs no cue', () => assert.strictEqual(fmt('pure N2 gas'), 'pure N₂ gas'));
+  test('state symbol kept plain: CaCO3(s)', () => assert.strictEqual(fmt('CaCO3(s)'), 'CaCO₃(s)'));
+  test('state symbol kept plain: NaCl(aq)', () => assert.strictEqual(fmt('NaCl(aq)'), 'NaCl(aq)'));
+}
+
+console.log('Positive cases -- ions and charges');
+{
+  test('ferric ion Fe3+', () => assert.strictEqual(fmt('Fe3+'), 'Fe³⁺'));
+  // No space before the charge is genuinely ambiguous for a formula whose last atom already has
+  // its own subscript (is the final digit a second subscript, or the charge magnitude?) -- this
+  // is exactly why the task's own example writes it with a space; see the next test.
+  test('sulfate ion with space SO4 2-', () => assert.strictEqual(fmt('SO4 2-'), 'SO₄²⁻'));
+  test('hydroxide ion OH-', () => assert.strictEqual(fmt('OH-'), 'OH⁻'));
+  test('ammonium ion NH4+', () => assert.strictEqual(fmt('NH4+'), 'NH₄⁺'));
+  test('caret charge Fe^3+', () => assert.strictEqual(fmt('Fe^3+'), 'Fe³⁺'));
+  test('calcium ion Ca2+', () => assert.strictEqual(fmt('Ca2+'), 'Ca²⁺'));
+  test('sodium ion Na+', () => assert.strictEqual(fmt('Na+'), 'Na⁺'));
+  test('bicarbonate ion HCO3- (compound ion, no space needed)', () => assert.strictEqual(fmt('HCO3-'), 'HCO₃⁻'));
+  test('formatting an ion twice is a no-op: NH4+', () => { const once = fmt('NH4+'); assert.strictEqual(fmt(once), once); });
+  test('formatting an ion twice is a no-op: SO4 2- (spaced)', () => { const once = fmt('SO4 2-'); assert.strictEqual(fmt(once), once); });
+}
+
+console.log('Positive cases -- isotopes and nuclear notation');
+{
+  test('carbon-14', () => assert.strictEqual(fmt('14C'), '¹⁴C'));
+  test('uranium-235', () => assert.strictEqual(fmt('235U'), '²³⁵U'));
+  test('cobalt-60', () => assert.strictEqual(fmt('60Co'), '⁶⁰Co'));
+  test('phosphorus-32', () => assert.strictEqual(fmt('32P'), '³²P'));
+  test('nuclear notation mass/atomic for helium', () => assert.strictEqual(fmt('4,2He'), '⁴₂He'));
+  test('implausible mass number rejected: 4K (4 < atomic number 19)', () => assert.strictEqual(fmt('4K'), '4K'));
+}
+
+console.log('Positive cases -- reactions');
+{
+  test('ASCII arrow ->', () => assert.strictEqual(fmt('A -> B'), 'A → B'));
+  test('equilibrium arrow <=>', () => assert.strictEqual(fmt('A <=> B'), 'A ⇌ B'));
+  test('double arrow <->', () => assert.strictEqual(fmt('A <-> B'), 'A ↔ B'));
+  test('thin arrow =>', () => assert.strictEqual(fmt('A => B'), 'A → B'));
+  test('photosynthesis reaction with coefficients', () =>
+    assert.strictEqual(fmt('6CO2 + 12H2O -> C6H12O6 + 6O2 + 6H2O'), '6CO₂ + 12H₂O → C₆H₁₂O₆ + 6O₂ + 6H₂O'));
+  test('gas evolution arrow kept as typed', () => assert.strictEqual(fmt('CO2↑'), 'CO₂↑'));
+}
+
+console.log('Positive cases -- scientific notation and units');
+{
+  test('Avogadro number', () => assert.strictEqual(fmt('6.022 x 10^23'), '6.022 × 10²³'));
+  test('Avogadro number uppercase X', () => assert.strictEqual(fmt('6.022 X 10^23'), '6.022 × 10²³'));
+  test('negative exponent 10^-19', () => assert.strictEqual(fmt('10^-19'), '10⁻¹⁹'));
+  test('area unit m^2', () => assert.strictEqual(fmt('m^2'), 'm²'));
+  test('acceleration unit m s^-2', () => assert.strictEqual(fmt('m s^-2'), 'm s⁻²'));
+  test('degree temperature', () => assert.strictEqual(fmt('37 deg C'), '37°C'));
+  test('degree angle attached', () => assert.strictEqual(fmt('90deg'), '90°'));
+}
+
+console.log('Idempotency');
+{
+  test('formatting twice is a no-op: H2O', () => { const once = fmt('H2O'); assert.strictEqual(fmt(once), once); });
+  test('formatting twice is a no-op: full reaction', () => {
+    const once = fmt('6CO2 + 12H2O -> C6H12O6 + 6O2 + 6H2O');
+    assert.strictEqual(fmt(once), once);
+  });
+  test('formatting twice is a no-op: ion', () => { const once = fmt('SO42-'); assert.strictEqual(fmt(once), once); });
+  test('formatting twice is a no-op: isotope', () => { const once = fmt('14C'); assert.strictEqual(fmt(once), once); });
+  test('already-formatted text stays as is', () => assert.strictEqual(fmt('H₂O is water'), 'H₂O is water'));
+  test('count is 0 on an already-formatted string', () => assert.strictEqual(cnt('H₂O'), 0));
+}
+
+console.log('Negative cases -- ordinary words must never change');
+{
+  const words = ['He', 'No', 'It', 'I', 'A', 'As', 'In', 'Co', 'Pa', 'Hz', 'Pb', 'Be', 'Cl'];
+  for (const w of words) {
+    test(`bare word "${w}" unchanged`, () => assert.strictEqual(fmt(w), w));
+  }
+  test('sentence: As the reaction proceeds', () => assert.strictEqual(fmt('As the reaction proceeds'), 'As the reaction proceeds'));
+  test('sentence: In the diagram below', () => assert.strictEqual(fmt('In the diagram below'), 'In the diagram below'));
+  test('sentence: He said Co is a metal', () => assert.strictEqual(fmt('He said Co is a metal'), 'He said Co is a metal'));
+  test('sentence: No further heating needed', () => assert.strictEqual(fmt('No further heating needed'), 'No further heating needed'));
+  test('sentence: It is a strong base', () => assert.strictEqual(fmt('It is a strong base'), 'It is a strong base'));
+  test('word Page does not parse as Pa+ge', () => assert.strictEqual(fmt('Page 42'), 'Page 42'));
+  test('word measured in Pa (pascal unit)', () => assert.strictEqual(fmt('measured in Pa'), 'measured in Pa'));
+  test('word measured in Hz (hertz unit)', () => assert.strictEqual(fmt('measured in Hz'), 'measured in Hz'));
+  test('ordinary word Chlorine', () => assert.strictEqual(fmt('Chlorine gas'), 'Chlorine gas'));
+  test('ordinary word Cobalt', () => assert.strictEqual(fmt('Cobalt is used here'), 'Cobalt is used here'));
+  test('ordinary hyphenated word well-known', () => assert.strictEqual(fmt('a well-known fact'), 'a well-known fact'));
+  test('year 2024 untouched', () => assert.strictEqual(fmt('In the year 2024'), 'In the year 2024'));
+  test('page number untouched', () => assert.strictEqual(fmt('see page 2'), 'see page 2'));
+  test('question number untouched', () => assert.strictEqual(fmt('question 3'), 'question 3'));
+  test('list numbering 2) untouched', () => assert.strictEqual(fmt('2) Explain the process.'), '2) Explain the process.'));
+  test('list numbering 3. untouched', () => assert.strictEqual(fmt('3. Define osmosis.'), '3. Define osmosis.'));
+  test('sentence-ending period not treated as hydrate dot', () => assert.strictEqual(fmt('This is water.'), 'This is water.'));
+  test('vitamin B12 left alone (no cue)', () => assert.strictEqual(fmt('vitamin B12 deficiency'), 'vitamin B12 deficiency'));
+  test('vitamin D3 left alone (no cue)', () => assert.strictEqual(fmt('vitamin D3 helps absorption'), 'vitamin D3 helps absorption'));
+  test('vitamin K2 left alone (no cue)', () => assert.strictEqual(fmt('vitamin K2 is fat soluble'), 'vitamin K2 is fat soluble'));
+  test('grade label A4 left alone', () => assert.strictEqual(fmt('an A4 sheet of paper'), 'an A4 sheet of paper'));
+  test('model number Co2 left alone, no cue', () => assert.strictEqual(fmt('the Co2 model was released'), 'the Co2 model was released'));
+  test('4K resolution left alone (not a real isotope)', () => assert.strictEqual(fmt('a 4K display'), 'a 4K display'));
+  test('blood group A left alone', () => assert.strictEqual(fmt('blood group A'), 'blood group A'));
+  test('unit Hz inside a sentence with digits elsewhere', () => assert.strictEqual(fmt('50 Hz supply frequency'), '50 Hz supply frequency'));
+  test('acronym AS unaffected (two caps, not an element pattern)', () => assert.strictEqual(fmt('AS level exam'), 'AS level exam'));
+  test('plain arrow-looking hyphen in a range: 2-3 days', () => assert.strictEqual(fmt('wait 2-3 days'), 'wait 2-3 days'));
+  test('plain word In. as abbreviation-like token', () => assert.strictEqual(fmt('In. the next step'), 'In. the next step'));
+  test('ordinary word Panel (two-letter element Pa, but "nel" fails to parse)', () => assert.strictEqual(fmt('Panel discussion'), 'Panel discussion'));
+  test('ordinary hyphenated compound word Cobalt-coloured', () => assert.strictEqual(fmt('a Cobalt-coloured sky'), 'a Cobalt-coloured sky'));
+  test('exam section label Section A2 left alone', () => assert.strictEqual(fmt('Section A2'), 'Section A2'));
+}
+
+console.log('Ambiguous single-element tokens resolved only with a context cue');
+{
+  test('B12 formatted when adjacent to a recognized formula (cue)', () =>
+    assert.strictEqual(fmt('Co2 + H2O reaction'), 'Co₂ + H₂O reaction', 'Co2 next to a plus-joined real formula is now unambiguous'));
+  test('Co2 left alone with no neighboring cue', () => assert.strictEqual(fmt('a Co2 label'), 'a Co2 label'));
+}
+
+console.log('Selection-only formatting (formatText applied just to the selected substring)');
+{
+  test('format only the selected slice, leave the rest byte-identical', () => {
+    const full = 'Photosynthesis: 6CO2 + 12H2O -> C6H12O6 + 6O2 + 6H2O, see above.';
+    const selStart = full.indexOf('6CO2');
+    const selEnd = full.indexOf(', see above');
+    const selection = full.slice(selStart, selEnd);
+    const result = FormulaFormat.formatText(selection);
+    assert.strictEqual(result.text, '6CO₂ + 12H₂O → C₆H₁₂O₆ + 6O₂ + 6H₂O');
+    const rebuilt = full.slice(0, selStart) + result.text + full.slice(selEnd);
+    assert.strictEqual(rebuilt, 'Photosynthesis: 6CO₂ + 12H₂O → C₆H₁₂O₆ + 6O₂ + 6H₂O, see above.');
+  });
+}
+
+console.log('Math-mode spans ($...$/$$...$$) are left untouched');
+{
+  test('inline math span with LaTeX chemistry left alone', () => assert.strictEqual(fmt('The species $H_2O$ is polar.'), 'The species $H_2O$ is polar.'));
+  test('display math span left alone, plain text around it formatted', () =>
+    assert.strictEqual(fmt('Consider CO2 and $$H_2SO_4$$ together.'), 'Consider CO₂ and $$H_2SO_4$$ together.'));
+}
+
+console.log('Nothing-to-format and CRLF handling');
+{
+  test('count is 0 for plain prose with no formula content', () => assert.strictEqual(cnt('This sentence has no chemistry in it.'), 0));
+  test('CRLF input is accepted (formatText does not require pre-normalized input)', () =>
+    assert.strictEqual(fmt('Step 1\r\nH2O forms\r\nStep 2'), 'Step 1\r\nH2O forms'.replace('H2O', 'H₂O') + '\r\nStep 2'));
+}
+
+console.log('Editing aids -- paste cleanup (normalize_text port)');
+{
+  test('CRLF normalized to LF', () => assert.strictEqual(FormulaFormat.normalizePaste('Line one\r\nLine two'), 'Line one\nLine two'));
+  test('lone CR normalized to LF', () => assert.strictEqual(FormulaFormat.normalizePaste('Line one\rLine two'), 'Line one\nLine two'));
+  test('zero-width space removed', () => assert.strictEqual(FormulaFormat.normalizePaste('wo​rd'), 'word'));
+  test('zero-width joiner removed', () => assert.strictEqual(FormulaFormat.normalizePaste('wo‍rd'), 'word'));
+  test('BOM removed', () => assert.strictEqual(FormulaFormat.normalizePaste('﻿word'), 'word'));
+  test('soft hyphen removed', () => assert.strictEqual(FormulaFormat.normalizePaste('wo­rd'), 'word'));
+  test('ligature fi expanded', () => assert.strictEqual(FormulaFormat.normalizePaste('ﬁle'), 'file'));
+  test('horizontal whitespace collapsed, newline preserved', () =>
+    assert.strictEqual(FormulaFormat.normalizePaste('a   b\n\n\n\nc'), 'a b\n\nc'));
+  test('decomposed vs precomposed accents normalize the same (NFC)', () => {
+    const decomposed = 'é'; // e + combining acute accent
+    const precomposed = 'é'; // é
+    assert.strictEqual(FormulaFormat.normalizePaste(decomposed), FormulaFormat.normalizePaste(precomposed));
+  });
+  test('deliberately leaves curly quotes and en dash untouched', () =>
+    assert.strictEqual(FormulaFormat.normalizePaste('it’s a – test'), 'it’s a – test'));
+}
+
+console.log('Editing aids -- subscript/superscript toggle');
+{
+  test('toggleSub converts digits to subscript', () => assert.strictEqual(FormulaFormat.toggleSub('2'), '₂'));
+  test('toggleSub converts back to plain when already subscript', () => assert.strictEqual(FormulaFormat.toggleSub('₂'), '2'));
+  test('toggleSup converts digits to superscript', () => assert.strictEqual(FormulaFormat.toggleSup('3+'), '³⁺'));
+  test('toggleSup converts back to plain when already superscript', () => assert.strictEqual(FormulaFormat.toggleSup('³⁺'), '3+'));
+}
+
+console.log('Editing aids -- symbol/arrow tables required characters');
+{
+  test('arrows include the equilibrium and dual-half-arrow forms', () => {
+    for (const ch of ['→', '←', '↔', '⇌', '⇄']) assert(FormulaFormat.ARROWS.includes(ch), `missing ${ch}`);
+  });
+  test('symbols include Greek letters, plus-minus, degree, multiplication, division, comparisons, infinity, micro, angstrom, per mille', () => {
+    for (const ch of ['α', 'β', 'γ', 'δ', 'σ', 'π', 'Δ', '±', '°', '×', '÷', '≤', '≥', '≈', '∞', 'μ', 'Å', '‰']) {
+      assert(FormulaFormat.SYMBOLS.includes(ch), `missing ${ch}`);
+    }
+  });
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

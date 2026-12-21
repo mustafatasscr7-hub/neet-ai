@@ -72,16 +72,22 @@ function makeFkModule() {
     setItem: (k, v) => { storedOpen = v; },
   };
   class FakeEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } }
-  const sandbox = { console, document: fakeDocument, localStorage: fakeLocalStorage, Event: FakeEvent };
+  // escapeHtml is defined elsewhere in the real page (outside the extracted fk block) -- a plain
+  // pass-through is enough here since these tests aren't exercising HTML-escaping itself.
+  const fakeEscapeHtml = (s) => (s == null ? '' : String(s));
+  const sandbox = { console, document: fakeDocument, localStorage: fakeLocalStorage, Event: FakeEvent, setTimeout, clearTimeout, escapeHtml: fakeEscapeHtml };
   vm.createContext(sandbox);
+  const formulaFormatSource = fs.readFileSync(path.join(__dirname, 'formula-format.js'), 'utf8');
+  vm.runInContext(formulaFormatSource, sandbox, { filename: 'formula-format.js' });
   const wrapped = `(function() {\n${fkSource}\nreturn { FK_ARROWS, FK_SYMBOLS, FK_SUB_DIGIT_MAP, FK_SUP_DIGIT_MAP, ` +
-    `fkFormatToken, fkFormatFormulaText, fkInsert, fkInsertFigureLine, fkOpenPanel, fkTogglePanel, FK_FIGURE_LINE_LABEL }; })()`;
+    `fkFormatFormulaText, fkFormatSelection, fkPaste, fkUndoLast, fkSetAutoFormatPaste, fkAutoFormatPasteEnabled, fkInsert, fkInsertFigureLine, fkOpenPanel, fkTogglePanel, FK_FIGURE_LINE_LABEL }; })()`;
   const mod = vm.runInContext(wrapped, sandbox, { filename: 'admin-ncert-content.html (extracted formula-keyboard block)' });
   return {
     ...mod,
     registerField(id, value, selStart, selEnd) { return (registry[id] = makeField(value, selStart, selEnd)); },
     registerPanel(targetId) { return (registry[`fk-panel-${targetId}`] = makePanel()); },
     registerBtn(targetId) { return (registry[`fk-btn-${targetId}`] = makeBtn()); },
+    registerHint(targetId) { return (registry[`fk-hint-${targetId}`] = { textContent: '', innerHTML: '', _fkTimer: null }); },
   };
 }
 
@@ -122,7 +128,7 @@ console.log('Formula keyboard required characters');
     }
   });
   test('a compound charge (digit+sign) still formats to a single superscript token', () => {
-    assert.strictEqual(fk.fkFormatToken('SO42-'), 'SO₄²⁻');
+    assert.strictEqual(fk.fkFormatFormulaText('SO4 2-'), 'SO₄²⁻');
   });
 }
 
@@ -199,6 +205,88 @@ console.log('fkInsert / fkInsertFigureLine -- cursor insertion');
     assert.strictEqual(panel._open, true);
     fk.fkInsertFigureLine('q'); // must stay open, never toggle closed
     assert.strictEqual(panel._open, true);
+  });
+}
+
+console.log('fkFormatSelection -- selection-or-whole-box, toast and Undo');
+{
+  test('formats only the selection when one exists', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'see H2O and CO2 here', 4, 7); // "H2O" selected
+    fk.registerHint('q');
+    fk.fkFormatSelection('q');
+    assert.strictEqual(el.value, 'see H₂O and CO2 here', 'only the selected H2O changes, CO2 stays ASCII');
+  });
+
+  test('formats the whole box when nothing is selected', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'see H2O and CO2 here', 5, 5); // caret only, no selection
+    fk.registerHint('q');
+    fk.fkFormatSelection('q');
+    assert.strictEqual(el.value, 'see H₂O and CO₂ here');
+  });
+
+  test('shows "Nothing to format." when no rule matches', () => {
+    const fk = makeFkModule();
+    fk.registerField('q', 'plain prose, nothing chemical', 0, 0);
+    const hint = fk.registerHint('q');
+    fk.fkFormatSelection('q');
+    assert.strictEqual(hint.textContent, 'Nothing to format.');
+  });
+
+  test('shows a "Formatted N item(s)." toast with an Undo link on a real change', () => {
+    const fk = makeFkModule();
+    fk.registerField('q', 'see H2O and CO2 here', 0, 0);
+    const hint = fk.registerHint('q');
+    fk.fkFormatSelection('q');
+    assert(/Formatted 2 items\./.test(hint.innerHTML), `expected a 2-item toast, got: ${hint.innerHTML}`);
+    assert(/fkUndoLast/.test(hint.innerHTML), 'toast should offer an Undo link');
+  });
+
+  test('Undo restores the exact previous value and selection', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'see H2O and CO2 here', 0, 0);
+    fk.registerHint('q');
+    fk.fkFormatSelection('q');
+    assert.notStrictEqual(el.value, 'see H2O and CO2 here');
+    fk.fkUndoLast();
+    assert.strictEqual(el.value, 'see H2O and CO2 here');
+  });
+}
+
+console.log('fkPaste -- cleanup always, smart formatting only when opted in');
+{
+  function fakePasteEvent(text) {
+    let prevented = false;
+    return { clipboardData: { getData: () => text }, preventDefault: () => { prevented = true; }, get _prevented() { return prevented; } };
+  }
+
+  test('paste cleanup strips invisible marks and collapses odd whitespace', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    fk.fkPaste('q', fakePasteEvent('wo​rd   here'));
+    assert.strictEqual(el.value, 'word here');
+  });
+
+  test('auto-format-on-paste is off by default -- a pasted formula stays ASCII', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    fk.fkPaste('q', fakePasteEvent('H2O'));
+    assert.strictEqual(el.value, 'H2O');
+  });
+
+  test('enabling the toggle makes a pasted formula auto-format', () => {
+    const fk = makeFkModule();
+    fk.fkSetAutoFormatPaste(true);
+    assert.strictEqual(fk.fkAutoFormatPasteEnabled(), true);
+    const el = fk.registerField('q', '', 0, 0);
+    fk.fkPaste('q', fakePasteEvent('H2O'));
+    assert.strictEqual(el.value, 'H₂O');
+  });
+
+  test('the toggle preference is a fresh default (off) for every new module instance', () => {
+    const fk = makeFkModule();
+    assert.strictEqual(fk.fkAutoFormatPasteEnabled(), false);
   });
 }
 

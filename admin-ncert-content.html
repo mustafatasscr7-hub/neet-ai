@@ -382,6 +382,7 @@
 </div>
 
 <script src="./confirm-modal.js"></script>
+<script src="./formula-format.js"></script>
 <script>
   const API_BASE = 'https://neet-ai-production.up.railway.app';
   let adminKey = sessionStorage.getItem('admin_key') || '';
@@ -507,11 +508,24 @@
 
   // ---------------- Formula keyboard ----------------
   // A one-tap sub/superscript, arrow/symbol and reaction-builder panel attached under every
-  // section heading/text box below. Inserts plain Unicode characters only (never LaTeX/$$...$$)
-  // to match how NCERT section text is actually stored, and never runs on its own while typing or
-  // pasting -- every change is one explicit button press, so Ctrl+Z always undoes exactly one of
-  // them. No model calls, nothing here ever logs or transmits NCERT text itself.
+  // section heading/text box below, plus a smart "Format formula" detector (formula-format.js,
+  // shared with the question-text boxes in admin-pdf-review.html/contractor-pdf-review.html).
+  // Inserts plain Unicode characters only (never LaTeX/$$...$$) to match how NCERT section text
+  // is actually stored and rendered. Every change (including a paste, see fkPaste) goes through
+  // fkInsertAtCaret so the field's native Ctrl+Z always undoes exactly one of them; "Format
+  // formula" additionally shows an in-panel Undo link, since it can touch many places at once. No
+  // model calls, nothing here ever logs or transmits NCERT text itself.
   const FK_OPEN_KEY = 'ncert_fk_open';
+  const FK_AUTOFORMAT_PASTE_KEY = 'ncert_fk_autoformat_paste';
+  const FK_IS_MAC = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.platform || '');
+  function fkModKey() { return FK_IS_MAC ? 'Cmd' : 'Ctrl'; }
+
+  function fkAutoFormatPasteEnabled() {
+    try { return localStorage.getItem(FK_AUTOFORMAT_PASTE_KEY) === '1'; } catch (e) { return false; }
+  }
+  function fkSetAutoFormatPaste(enabled) {
+    try { localStorage.setItem(FK_AUTOFORMAT_PASTE_KEY, enabled ? '1' : '0'); } catch (e) { /* no persistence */ }
+  }
 
   function fkDefaultOpen() {
     try { return localStorage.getItem(FK_OPEN_KEY) === '1'; } catch (e) { return false; }
@@ -542,16 +556,21 @@
     fkSetDefaultOpen(true);
   }
 
-  const FK_SUB_DIGIT_MAP = { '0': '₀', '1': '₁', '2': '₂', '3': '₃', '4': '₄', '5': '₅', '6': '₆', '7': '₇', '8': '₈', '9': '₉', '+': '₊', '-': '₋' };
-  const FK_SUP_DIGIT_MAP = { '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹', '+': '⁺', '-': '⁻' };
+  // All four digit maps, the arrows and the detection/formatting logic itself now live in
+  // formula-format.js (one engine shared with the question-text boxes) -- kept as these same
+  // names here so every call site below is unchanged, and so test-ncert-formula-keyboard.js's
+  // existing assertions about the required character set keep meaning the same thing.
+  const FK_SUB_DIGIT_MAP = FormulaFormat.SUB_DIGIT_MAP;
+  const FK_SUP_DIGIT_MAP = FormulaFormat.SUP_DIGIT_MAP;
   const FK_SUB_REV_MAP = Object.fromEntries(Object.entries(FK_SUB_DIGIT_MAP).map(([a, b]) => [b, a]));
   const FK_SUP_REV_MAP = Object.fromEntries(Object.entries(FK_SUP_DIGIT_MAP).map(([a, b]) => [b, a]));
-  const FK_ARROWS = ['→', '←', '↔', '⇌', '⇄', '↑', '↓'];
-  // – here is an EN DASH (U+2013, a bond-line/range dash), distinct from the − MINUS SIGN above --
-  // both are kept since they mean different things (CH(R)–COOH's bond line vs. a subtraction/
-  // negative sign). ( ) and R are plain ASCII, included anyway as one-tap chips for the
-  // parenthesised R-group notation organic-chemistry figure lines use constantly (e.g. "CH(R)").
-  const FK_SYMBOLS = ['°', '±', '×', '−', '–', '·', '(', ')', 'R', 'Δ', 'α', 'β', 'γ', 'δ', 'σ', 'μ', 'π', '≥', '≤', '≈'];
+  const FK_ARROWS = FormulaFormat.ARROWS;
+  // – here is an EN DASH (U+2013, a bond-line/range dash), distinct from the − MINUS SIGN already
+  // in FormulaFormat.SYMBOLS -- both are kept since they mean different things (CH(R)–COOH's bond
+  // line vs. a subtraction/negative sign). ( ) and R are plain ASCII, included anyway as one-tap
+  // chips for the parenthesised R-group notation organic-chemistry figure lines use constantly
+  // (e.g. "CH(R)") -- page-specific extras the shared symbol table has no reason to carry.
+  const FK_SYMBOLS = FormulaFormat.SYMBOLS.concat(['–', '(', ')', 'R']);
   const FK_COMMON_FORMULAS = ['H₂O', 'CO₂', 'O₂', 'N₂', 'NH₃', 'ATP', 'ADP', 'NAD⁺', 'NADH', 'NADP⁺', 'NADPH', 'C₆H₁₂O₆', 'Ca²⁺', 'Mg²⁺', 'Na⁺', 'K⁺', 'Cl⁻', 'PO₄³⁻', 'SO₄²⁻', 'HCO₃⁻', 'NO₃⁻'];
 
   function fkMapChars(text, map) {
@@ -568,30 +587,11 @@
     return fkMapChars(text, map);
   }
 
-  // Converts one whitespace-free fragment from ASCII to Unicode notation: a digit run right after
-  // a letter/bracket becomes a subscript (an atom count, e.g. the "2" in H2O); a trailing sign,
-  // optionally preceded by one digit, becomes a superscript charge (Ca2+ -> Ca2+ split as "Ca" +
-  // "2+"). Only runs on tokens that contain a letter, so plain numbers, dates and units are never
-  // touched. Known limitation: a trailing single digit immediately before the sign is always read
-  // as charge magnitude, not as the molecule's own subscript (HCO3- -> HCO3- would come out as
-  // HCO with a superscript 3-, not HCO with a subscript 3 and a superscript - ); unlike Ca2+/SO4^2-
-  // /PO4^3-, that one case needs the one-tap HCO3- button instead -- disambiguating it from ASCII
-  // alone would need a chemistry dictionary, not a character-shape rule.
-  function fkFormatToken(tok) {
-    if (!/[A-Za-z]/.test(tok)) return tok;
-    let rest = tok, chargeSup = '';
-    const m = /^(.*?)([0-9]?)([+-])$/.exec(tok);
-    if (m && /[A-Za-z0-9)\]]$/.test(m[1])) {
-      rest = m[1];
-      chargeSup = fkMapChars(m[2] + m[3], FK_SUP_DIGIT_MAP);
-    }
-    rest = rest.replace(/([A-Za-z)\]])([0-9]+)/g, (full, pre, digits) => pre + fkMapChars(digits, FK_SUB_DIGIT_MAP));
-    return rest + chargeSup;
-  }
-
+  // The actual smart-detection engine (molecular formulas, ions/charges, isotopes, reaction
+  // arrows, scientific notation/units -- see formula-format.js's own header for the full false-
+  // positive-avoidance design) lives in FormulaFormat.formatText; this just returns its text.
   function fkFormatFormulaText(str) {
-    return str.replace(/<=>/g, '⇌').replace(/->/g, '→')
-      .split(/(\s+)/).map(part => (/^\s*$/.test(part) ? part : fkFormatToken(part))).join('');
+    return FormulaFormat.formatText(str).text;
   }
 
   // Inserts text at the caret, replacing any selection, via execCommand first -- so the field's
@@ -636,12 +636,34 @@
     fkOpenPanel(targetId);
   }
 
-  function fkShowHint(targetId, msg) {
+  // Plain message, or (when undoSnapshot is given) a message plus a clickable Undo link that
+  // restores the box's full previous value -- used by fkFormatSelection, which can touch several
+  // places in the box at once and so deserves a way back beyond repeated Ctrl+Z.
+  let _fkLastUndo = null;
+  function fkShowHint(targetId, msg, undoSnapshot) {
     const hint = document.getElementById(`fk-hint-${targetId}`);
     if (!hint) return;
-    hint.textContent = msg;
     clearTimeout(hint._fkTimer);
-    hint._fkTimer = setTimeout(() => { hint.textContent = ''; }, 2500);
+    if (undoSnapshot) {
+      _fkLastUndo = Object.assign({ targetId }, undoSnapshot);
+      hint.innerHTML = `${escapeHtml(msg)} <a href="#" onmousedown="event.preventDefault()" onclick="fkUndoLast(); return false;" style="color:#4f8ef7;text-decoration:underline;">Undo</a>`;
+    } else {
+      hint.textContent = msg;
+    }
+    hint._fkTimer = setTimeout(() => { hint.textContent = ''; }, 5000);
+  }
+
+  function fkUndoLast() {
+    if (!_fkLastUndo) return;
+    const { targetId, value, selectionStart, selectionEnd } = _fkLastUndo;
+    const el = document.getElementById(targetId);
+    _fkLastUndo = null;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(0, el.value.length);
+    fkInsertAtCaret(el, value);
+    el.setSelectionRange(selectionStart, selectionEnd);
+    fkShowHint(targetId, 'Undone.');
   }
 
   function fkTransformSelection(targetId, transformFn, emptyMsg) {
@@ -664,8 +686,39 @@
     fkTransformSelection(targetId, t => fkToggleScript(t, FK_SUP_DIGIT_MAP, FK_SUP_REV_MAP));
   }
 
+  // The smart "Format formula" action: runs on the current selection, or -- if nothing is
+  // selected -- the whole box, per the task's own spec. Shows "Formatted N item(s)" with an Undo
+  // link, or "Nothing to format." when no rule matched anything.
   function fkFormatSelection(targetId) {
-    fkTransformSelection(targetId, fkFormatFormulaText, 'Select the ASCII formula to convert first.');
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    let start = el.selectionStart, end = el.selectionEnd;
+    if (start === end) { start = 0; end = el.value.length; }
+    const beforeValue = el.value, beforeSelStart = el.selectionStart, beforeSelEnd = el.selectionEnd;
+    const result = FormulaFormat.formatText(el.value.slice(start, end));
+    if (!result.count) { fkShowHint(targetId, 'Nothing to format.'); return; }
+    el.focus();
+    el.setSelectionRange(start, end);
+    fkInsertAtCaret(el, result.text);
+    el.setSelectionRange(start, start + result.text.length);
+    fkShowHint(targetId, `Formatted ${result.count} item${result.count === 1 ? '' : 's'}.`,
+      { value: beforeValue, selectionStart: beforeSelStart, selectionEnd: beforeSelEnd });
+  }
+
+  // Paste cleanup: always runs the same whitespace/invisible-mark/ligature normalization the
+  // server itself applies on save (normalize_text, see ncert_clean_manual.py, commit 9f210e3), so
+  // what's on screen already matches what gets stored. Auto-formatting chemistry notation on top
+  // of that is opt-in only (see the "Auto-format formulas on paste" checkbox, off by default) --
+  // the cleanup itself is not, since it never changes meaning, only incidental OS/browser noise.
+  function fkPaste(targetId, e) {
+    const el = document.getElementById(targetId);
+    if (!el || !e.clipboardData) return;
+    const raw = e.clipboardData.getData('text/plain');
+    if (raw == null) return;
+    e.preventDefault();
+    let text = FormulaFormat.normalizePaste(raw);
+    if (fkAutoFormatPasteEnabled()) text = FormulaFormat.formatText(text).text;
+    fkInsertAtCaret(el, text);
   }
 
   function fkKeydown(targetId, e) {
@@ -701,7 +754,7 @@
   }
 
   function fkSubRow(targetId) {
-    const toggle = `<button type="button" class="fk-chip fk-chip-action" title="Subscript the selected text (Ctrl+,)" onmousedown="event.preventDefault()" onclick="fkToggleSub('${targetId}')">Sub</button>`;
+    const toggle = `<button type="button" class="fk-chip fk-chip-action" title="Subscript the selected text (${fkModKey()}+,)" onmousedown="event.preventDefault()" onclick="fkToggleSub('${targetId}')">Sub</button>`;
     const digits = '0123456789+-'.split('').map(c =>
       `<button type="button" class="fk-chip" title="Insert ${FK_SUB_DIGIT_MAP[c]}" onmousedown="event.preventDefault()" onclick="fkInsert('${targetId}','${FK_SUB_DIGIT_MAP[c]}')">${FK_SUB_DIGIT_MAP[c]}</button>`
     ).join('');
@@ -709,7 +762,7 @@
   }
 
   function fkSupRow(targetId) {
-    const toggle = `<button type="button" class="fk-chip fk-chip-action" title="Superscript the selected text (Ctrl+.)" onmousedown="event.preventDefault()" onclick="fkToggleSup('${targetId}')">Sup</button>`;
+    const toggle = `<button type="button" class="fk-chip fk-chip-action" title="Superscript the selected text (${fkModKey()}+.)" onmousedown="event.preventDefault()" onclick="fkToggleSup('${targetId}')">Sup</button>`;
     const digits = '0123456789+-'.split('').map(c =>
       `<button type="button" class="fk-chip" title="Insert ${FK_SUP_DIGIT_MAP[c]}" onmousedown="event.preventDefault()" onclick="fkInsert('${targetId}','${FK_SUP_DIGIT_MAP[c]}')">${FK_SUP_DIGIT_MAP[c]}</button>`
     ).join('');
@@ -717,9 +770,13 @@
   }
 
   function fkFormatRow(targetId) {
+    const checked = fkAutoFormatPasteEnabled() ? ' checked' : '';
     return `<div class="fk-row"><span class="fk-row-label">Format</span><div class="fk-row-chips">` +
-      `<button type="button" class="fk-chip fk-chip-action" title="Convert the selected ASCII formula, e.g. H2O or Ca2+ (Ctrl+Shift+F)" onmousedown="event.preventDefault()" onclick="fkFormatSelection('${targetId}')">Format formula</button>` +
-      `</div></div>`;
+      `<button type="button" class="fk-chip fk-chip-action" title="Convert the selection, or the whole box if nothing is selected, e.g. H2O or Ca2+ (${fkModKey()}+Shift+F)" onmousedown="event.preventDefault()" onclick="fkFormatSelection('${targetId}')">Format formula</button>` +
+      `</div></div>` +
+      `<label class="fk-autofmt-check" style="display:flex;align-items:center;gap:5px;font-size:11px;color:#888;margin:2px 0 0;">` +
+      `<input type="checkbox" id="fk-autofmt-${targetId}"${checked} onchange="fkSetAutoFormatPaste(this.checked)"/> Auto-format formulas on paste` +
+      `</label>`;
   }
 
   function fkReactionBuilder(targetId) {
@@ -904,7 +961,7 @@
       <input type="text" id="${headingId}" value="${escapeAttr(s.heading)}"${headingOninput}/>
       ${renderFormulaKeyboardPanel(headingId, 'symbols')}
       ${renderFormulaKeyboardButton(textId, true)}
-      <textarea id="${textId}" oninput="${textOninput}" onkeydown="fkKeydown('${textId}', event)">${escapeHtml(s.text)}</textarea>
+      <textarea id="${textId}" oninput="${textOninput}" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)">${escapeHtml(s.text)}</textarea>
       ${renderFormulaKeyboardPanel(textId, 'full')}
       <div class="edit-wc-live" id="${containerId}-wc-${i}">${wordCount(s.text)} words</div>
       <div class="edit-section-actions">
@@ -1125,7 +1182,7 @@
           <input type="text" id="${headingId}" placeholder="Heading, e.g. 6.1.4 New Topic"/>
           ${renderFormulaKeyboardPanel(headingId, 'symbols')}
           ${renderFormulaKeyboardButton(textId, true)}
-          <textarea id="${textId}" placeholder="Section text" oninput="updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)"></textarea>
+          <textarea id="${textId}" placeholder="Section text" oninput="updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)"></textarea>
           ${renderFormulaKeyboardPanel(textId, 'full')}
           <div class="edit-wc-live" id="${containerId}-insert-wc">0 words</div>
           <div class="edit-section-actions">
