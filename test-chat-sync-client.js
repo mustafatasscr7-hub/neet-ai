@@ -66,6 +66,14 @@ function makeModule({ session, fetchImpl, supabaseFrom }) {
     window: { addEventListener() {} },
     alert(msg) { calls.alerts.push(msg); },
     fetch(url, opts) { calls.fetch.push({ url, opts }); return fetchImpl(url, opts); },
+    // doChatSync calls this (not fetch directly) for its one-retry-on-a-transient-blip behavior
+    // (502/503/504 or a dropped connection -- see fetchWithSingleRetry's own comment in
+    // chat.html, just above the extracted sync block's own start marker, which is why it isn't
+    // part of syncSource and has to be supplied here same as every other outside dependency).
+    // None of these tests' fetchImpl stubs return a 502/503/504 or throw a network TypeError, so
+    // a plain passthrough to the sandbox's own fetch (still recorded in calls.fetch) is exactly
+    // equivalent to the real function for everything exercised here.
+    fetchWithSingleRetry(url, opts) { return sandbox.fetch(url, opts); },
     API_BASE: 'https://api.test',
     client: {
       auth: { getSession: async () => ({ data: { session } }) },
