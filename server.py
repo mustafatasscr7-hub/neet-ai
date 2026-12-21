@@ -7830,6 +7830,37 @@ def _looks_like_gibberish(text: str) -> bool:
     vowel_count = len(_VOWEL_RE.findall(stripped.lower()))
     return (vowel_count / len(stripped)) < 0.2
 
+# Rule 11's own content-continuation/format-length/mnemonic follow-up cases (see SYSTEM_PROMPT)
+# already tell the model to answer a short follow-up like "why" or "simpler" from the conversation
+# shown above, never from retrieval -- but NCERT retrieval (embedding + vector search) ran anyway
+# on every one of these, paying its full latency/cost for a result the prompt was always going to
+# discard. No deterministic backstop existed for this at all before -- follow-up/continuation
+# detection was prompt-only, unlike this closed whitelist.
+#
+# Closed whitelist, not a loose substring/regex match, on purpose: same safety bar as
+# _SMALLTALK_RESPONSES above -- a real question that happens to share a word with one of these
+# phrases (e.g. "why does osmosis happen") is a different, longer string and will never exact-match
+# here, so retrieval still runs for it. Conservative on every other axis too: only applies when
+# there's already a prior exchange to continue from (never on a genuinely first turn, where "why"
+# alone would be a real, if vague, question) and only when nothing was freshly attached this turn (a
+# fresh image/PDF always needs its own real look, no matter how short the caption). When in doubt,
+# this returns False and retrieval runs as before.
+_CONTINUATION_SKIP_PHRASES = frozenset({
+    "why", "why not", "explain more", "explain further", "give an example", "give another example",
+    "elaborate", "go on", "next", "continue", "again",
+    "simpler", "shorter", "shorter please", "briefly", "explain briefly", "explain in short",
+    "explain shorter", "simplify this", "make it brief", "tldr", "tl;dr", "less detail",
+    "summarize the above",
+    "ye kyu", "yeh kyu", "ye kyun", "yeh kyun", "kyu", "kyun", "kyon", "kaise", "samjhao",
+    "samjhaao", "samjhaiye", "aur batao", "aur bolo",
+})
+
+def _looks_like_bare_continuation(text: str, images: list, pdf, has_prior_context: bool) -> bool:
+    if images or pdf or not has_prior_context:
+        return False
+    normalized = re.sub(r"[?.!,]+$", "", (text or "").strip().lower()).strip()
+    return normalized in _CONTINUATION_SKIP_PHRASES
+
 # A text-only correction following a wrong image-based answer (e.g. "no this is a dicotyledon")
 # structurally has no way to make the AI look at the image again: it's plain text, so it routes to
 # DeepSeek/Qwen (no vision input at all in that call), and even the `messages` history those
@@ -7841,13 +7872,32 @@ def _looks_like_gibberish(text: str) -> bool:
 # this by re-fetching the same image and re-routing through the normal vision path -- deliberately
 # conservative (see its own docstring) since a false positive here would silently answer the WRONG
 # question, worse than occasionally missing a real correction and answering as plain text instead.
-_IMAGE_CORRECTION_RE = re.compile(
+#
+# This regex used to be named _IMAGE_CORRECTION_RE and exist only for the image-redirect decision
+# above. The general "no, I meant..." correction-handling rule elsewhere in SYSTEM_PROMPT (student
+# corrects their OWN earlier message, not necessarily about an image) relied purely on the model's
+# own free-form reading, with no deterministic signal at all -- a second, separate "is this a
+# correction" judgment with no shared source of truth. Generalized and renamed so both now go
+# through the one function below: the image-redirect decision (_detect_image_correction, which
+# layers its own extra structural requirements on top) and the general hint stream_response adds to
+# full_system for every branch (see _looks_like_correction_phrase's call site).
+_CORRECTION_PHRASE_RE = re.compile(
     r"\b(no[,.]?\s|actually\b|wrong\b|incorrect\b|mistak|not\s+(a|an|that|this)\b|"
     r"this\s+is\s+(a|an)?\s*\w|that'?s\s+(not|wrong)|isn'?t\s+(that|this)|"
     r"it'?s\s+(actually|not))",
     re.IGNORECASE
 )
-_IMAGE_CORRECTION_MAX_CHARS = 150
+_CORRECTION_PHRASE_MAX_CHARS = 150
+
+def _looks_like_correction_phrase(text: str) -> bool:
+    """Structural-only check (no history/image requirements) -- the single shared regex both the
+    image-redirect detector and the general text-correction hint key off of, so the two mechanisms
+    can't drift against each other again. Short-message-only, same as before: a long message reads
+    as a genuinely new, developed question, not a quick correction."""
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > _CORRECTION_PHRASE_MAX_CHARS:
+        return False
+    return bool(_CORRECTION_PHRASE_RE.search(stripped))
 
 def _detect_image_correction(text: str, history: list, images: list, pdf) -> Optional[list]:
     """Returns the image reference(s) to re-fetch if this message looks like a correction of
@@ -7858,11 +7908,10 @@ def _detect_image_correction(text: str, history: list, images: list, pdf) -> Opt
       between the image and now -- not "immediately after" if any other exchange came between).
     - The turn directly before THAT is a user turn that actually included an image (its chat
       upload reference(s), persisted by the client onto that turn's own history entry).
-    - This message is short -- a long message reads as a genuinely new, developed question, not a
-      quick correction.
-    - This message contains a common correction-style phrase (regex above) -- catches the real
-      reported case ("this is a dicotyledon") without matching arbitrary short questions that
-      happen to follow an image turn for unrelated reasons."""
+    - This message looks like a correction per _looks_like_correction_phrase (short, and contains a
+      common correction-style phrase) -- catches the real reported case ("this is a dicotyledon")
+      without matching arbitrary short questions that happen to follow an image turn for unrelated
+      reasons."""
     if images or pdf:
         return None
     if len(history) < 2:
@@ -7875,12 +7924,21 @@ def _detect_image_correction(text: str, history: list, images: list, pdf) -> Opt
     image_urls = prev_user.get("images")
     if not image_urls:
         return None
-    stripped = (text or "").strip()
-    if not stripped or len(stripped) > _IMAGE_CORRECTION_MAX_CHARS:
-        return None
-    if not _IMAGE_CORRECTION_RE.search(stripped):
+    if not _looks_like_correction_phrase(text):
         return None
     return image_urls
+
+def _build_correction_redirect_kwargs(original_kwargs: dict, refetched_images: list) -> dict:
+    """Every argument the original stream_response call received, with only images/pdf swapped for
+    the re-fetched photo -- see stream_response's own `_call_kwargs` capture and its call site's
+    comment. Fixes a real bug: this redirect used to hand-list ~12 of stream_response's 19
+    parameters, silently dropping image_history/pdf_history/running_summary (among others) on every
+    text correction after an image-based answer -- a second, earlier image, or anything already
+    discussed via running_summary, vanished from the corrected answer's context."""
+    redirect_kwargs = dict(original_kwargs)
+    redirect_kwargs["images"] = refetched_images
+    redirect_kwargs["pdf"] = None
+    return redirect_kwargs
 
 class _RefetchedImageAttachment:
     """Duck-types the two fields of ImageAttachment (base64 `data` + `media_type`) that
@@ -8211,6 +8269,12 @@ def _neutralize_ref_data_tags(s: str) -> str:
     return _REF_DATA_TAG_RE.sub(lambda m: m.group(0).replace('<', '').replace('>', ''), s)
 
 async def stream_response(text: str, history: list = [], images: list = [], pdf: str = None, answer_style: str = "detailed", student_name: str = "", language: str = "en", user_id: str = "", personalize: bool = True, key_points: bool = True, skip_cache: bool = False, ip: str = "", running_summary: str = "", dropped_question: str = "", dropped_answer: str = "", pdf_history: list = [], pdf_name: str = "", pdf_ref: str = None, image_history: list = []):
+    # Captured as the very first statement, before any other local variable exists, so this is
+    # exactly the set of arguments THIS call received, by name. Used below so the image-correction
+    # redirect forwards every one of them -- including any parameter added to the signature later
+    # -- instead of a hand-picked subset that can silently drop one again. See
+    # _build_correction_redirect_kwargs.
+    _call_kwargs = dict(locals())
     answer_style = _normalize_answer_style(answer_style)
     images = (images or [])[:3]
 
@@ -8225,7 +8289,7 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         except Exception:
             refetched = []
         if refetched:
-            async for chunk in stream_response(text, history, refetched, None, answer_style, student_name, language, user_id, personalize, key_points, skip_cache, ip):
+            async for chunk in stream_response(**_build_correction_redirect_kwargs(_call_kwargs, refetched)):
                 yield chunk
             return
     # Fast path for exact-match greeting/smalltalk, before ANY of the expensive work below --
@@ -8313,9 +8377,19 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
     # meaningful for text doubts (format-ambiguity -- "explain it or show the diagram?" -- doesn't
     # apply once an image is already attached), so it's skipped for images/pdf the same way; the
     # quote feature is gated the same way below, so `sections_candidate` reuses that exact test.
-    skip_ncert_search = bool(images) and text.strip() == IMAGE_ONLY_PLACEHOLDER_TEXT
+    # Also skipped for a bare continuation/small-talk follow-up ("why", "simpler", ...) that rule
+    # 11 already tells the model to answer from the conversation above, never from retrieval -- see
+    # _looks_like_bare_continuation for how conservative this is.
+    has_prior_context = bool(history) or bool(running_summary)
+    skip_ncert_search = (bool(images) and text.strip() == IMAGE_ONLY_PLACEHOLDER_TEXT) or _looks_like_bare_continuation(text, images, pdf, has_prior_context)
     diagram_exists_coro = _diagram_exists_for(text) if not images and not pdf else _empty_bool()
-    sections_candidate = bool(NCERT_SECTIONS_ENABLED and not images and not pdf and text.strip())
+    # `and not skip_ncert_search` added alongside the continuation-skip case above: without it, a
+    # bare continuation (not images, not pdf, non-empty text) would leave sections_candidate True
+    # even though skip_ncert_search's own branch below never awaits plan_for_sections_coro/
+    # sections_cache_coro for it, leaking an un-awaited coroutine. The original images-only skip
+    # never hit this because it required `images` truthy, which already made sections_candidate
+    # False on its own.
+    sections_candidate = bool(NCERT_SECTIONS_ENABLED and not images and not pdf and text.strip() and not skip_ncert_search)
     plan_for_sections_coro = get_user_plan(user_id) if sections_candidate else _empty_str()
     sections_cache_coro = _get_ncert_sections_cache() if sections_candidate else _empty_dict()
     plan_for_sections = None
@@ -8597,6 +8671,25 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # Same call-time placement and reasoning as MNEMONIC_QUALITY_GUARD just above -- see
             # INERT_PAIR_GUARD's own comment for why this is no longer an always-on rule.
             full_system = full_system + INERT_PAIR_GUARD
+        # Placed before the images/pdf/else branch split, same reasoning as MNEMONIC_QUALITY_GUARD
+        # above, so it reaches every branch (text, image, PDF alike) -- the general "no, I
+        # meant..." correction rule in SYSTEM_PROMPT used to rely purely on the model's own
+        # free-form reading, with no deterministic signal at all, unlike the image-redirect path's
+        # own regex check. Now both share _looks_like_correction_phrase as one source of truth; see
+        # that function and _CORRECTION_PHRASE_RE's own comment. Gated on there being a prior
+        # exchange at all (a correction needs something to correct) -- never fires on a first turn.
+        # This is additive system-prompt TEXT only, never part of the model's actual output, so it
+        # cannot precede or conflict with VISUAL_INTENT staying the literal first line of the real
+        # answer (rule 10/11): the correction rule's own wording already places the acknowledgment
+        # clause after VISUAL_INTENT/NEET Importance/Chapter, and this hint doesn't change that.
+        if not is_first_turn and _looks_like_correction_phrase(text):
+            full_system = full_system + (
+                "\n\n[This message structurally reads like the student correcting something they "
+                "said earlier in this conversation -- if so, follow the correction-handling rule "
+                "above: treat the corrected topic as the real question and briefly acknowledge the "
+                "correction in one short clause at the very start of the answer CONTENT itself, "
+                "never before VISUAL_INTENT/NEET Importance/Chapter.]"
+            )
         if images or image_history or pdf or pdf_history:
             full_system = full_system + lang_context
             # Images and PDFs used to be two separate, mutually-exclusive branches here (`if

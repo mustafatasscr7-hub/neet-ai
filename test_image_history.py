@@ -9,6 +9,7 @@ Run with: python test_image_history.py
 """
 import asyncio
 import base64
+import inspect
 import os
 import sys
 
@@ -95,6 +96,33 @@ def test_resolve_chat_images_no_media_is_a_noop(mocked_fetch):
     check("nothing dropped", result.dropped_count == 0)
 
 
+def test_correction_redirect_forwards_every_parameter():
+    print("\n# a text correction after TWO earlier images must not lose the earlier image, "
+          "running_summary, or pdf_history on the image-redirect -- see _build_correction_redirect_kwargs")
+    sig = inspect.signature(server.stream_response)
+    # Exactly the arguments a real recursive call would have captured via `dict(locals())` at
+    # stream_response's own first line -- built from the function's own signature (not a
+    # hand-typed subset) so this test automatically covers any parameter added later too.
+    original_kwargs = {name: param.default if param.default is not inspect.Parameter.empty else None
+                        for name, param in sig.parameters.items()}
+    two_images_history = [_entry("chat-upload://u1/old1.jpg"), _entry("chat-upload://u1/old2.jpg")]
+    original_kwargs.update({
+        "text": "no this is a dicot", "images": [], "pdf": None,
+        "running_summary": "earlier discussed photosynthesis",
+        "pdf_history": [server.ChatPdfHistoryEntry(ref="chat-upload://u1/notes.pdf", name="notes.pdf")],
+        "image_history": two_images_history,
+    })
+    refetched = [_fresh(b"refetched-latest")]
+    redirected = server._build_correction_redirect_kwargs(original_kwargs, refetched)
+    check("images swapped for the refetched one", redirected["images"] == refetched)
+    check("pdf cleared", redirected["pdf"] is None)
+    check("both earlier images still forwarded via image_history", redirected["image_history"] == two_images_history, redirected["image_history"])
+    check("running_summary still forwarded", redirected["running_summary"] == "earlier discussed photosynthesis")
+    check("pdf_history still forwarded", redirected["pdf_history"] == original_kwargs["pdf_history"])
+    check("every other original argument forwarded unchanged",
+          all(redirected[k] == v for k, v in original_kwargs.items() if k not in ("images", "pdf")))
+
+
 def test_answer_cache_skip_reason_covers_image_history():
     print("\n# the shared text-answer cache must never serve a cached reply over a real image/PDF")
     check("image_history alone forces a cache skip",
@@ -106,6 +134,7 @@ def test_answer_cache_skip_reason_covers_image_history():
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     test_answer_cache_skip_reason_covers_image_history()
+    test_correction_redirect_forwards_every_parameter()
     for fn in (test_resolve_chat_images_pure_followup_no_fresh_attachment, test_resolve_chat_images_missing_object_is_dropped_not_fatal,
                test_resolve_chat_images_fresh_always_kept_history_fills_remaining_room, test_resolve_chat_images_no_media_is_a_noop):
         calls = {"fetch": 0}
