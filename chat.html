@@ -1884,6 +1884,37 @@
     .pdf-panel-page .textLayer { position: absolute; inset: 0; overflow: clip; line-height: 1; opacity: 1; }
     .pdf-panel-page .textLayer span, .pdf-panel-page .textLayer br { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0 0; }
     .pdf-panel-skeleton { width: min(600px, 80%); height: 70vh; background: linear-gradient(90deg, #e2e2e6 25%, #ececef 37%, #e2e2e6 63%); background-size: 400% 100%; animation: pdfPanelSkeleton 1.4s ease infinite; border-radius: 4px; margin-top: 20px; }
+    /* Thumbnail-as-placeholder for a PDF tab's page 1, while the document is still loading
+       (renderPdfPanelLoadingState). The WIDTH lives on the wrapper, same as .pdf-panel-skeleton
+       right above -- both are direct children of the flex column .pdf-panel-tab-content
+       (align-items:center, so a plain child never stretches to fill it on its own), which does
+       have a definite width to resolve a percentage against. Putting min()/calc() on the <img>
+       itself instead (tried first) doesn't: the wrapper around it has no width of its OWN, so it
+       shrinks to fit its content, and a child whose width is a percentage of a shrink-to-fit
+       parent has nothing real to resolve against -- confirmed live, it rendered the image at a
+       fraction of the panel's width instead of filling it. */
+    .pdf-panel-page-thumb-wrap { width: min(600px, calc(100% - 40px)); margin: 20px auto 0; }
+    .pdf-panel-page-thumb { display: block; width: 100%; height: auto; }
+    .pdf-panel-page-thumb-overlay { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    /* An actual image attachment viewed in the panel gets a clean 1px border in the existing
+       theme border colour (--border, set by setTheme) -- same radius as a chat file card
+       (.chat-pdf-chip). A PDF page keeps its plain box-shadow look unchanged (including its own
+       page-1 thumbnail placeholder above, which should match the real canvas page it's standing
+       in for, not this). border-box sizing draws it snug around the image's own already-computed
+       width/height (see sizeImagePanelTab) instead of growing the box by 2px, and it's on the
+       <img> itself, not the shared .pdf-panel-page wrapper -- avoids doubling up with that
+       wrapper's own box-shadow, and keeps this off every PDF page, which reuses the same wrapper
+       class. A plain border never shows the seam/gap artifact a blurred box-shadow can on a
+       transparent PNG's edge -- it paints a flat line outside the image's own pixels, nothing
+       blended over them. The var() fallback (#1e1e1e, the exact value setTheme's own dark branch
+       uses) is load-bearing, not decoration: applyAllSettings only ever calls setTheme('light')
+       -- dark mode, the default every session starts in until a student opens Settings and
+       switches theme, never calls setTheme('dark') at all, so --border is never actually set on
+       the page in that state and this border would otherwise render invisible (confirmed live).
+       Light mode's own setTheme('light') call sets --border for real, so the fallback there is
+       simply never reached. */
+    .pdf-panel-image { border: 1px solid var(--border, #1e1e1e); border-radius: 12px; box-sizing: border-box; }
+    body.light-mode .pdf-panel-image { border-color: var(--border, #e0e0e0); }
     @keyframes pdfPanelSkeleton { 0% { background-position: 100% 50%; } 100% { background-position: 0 50%; } }
     .pdf-panel-error { margin: auto; text-align: center; color: #444; font-size: 13px; padding: 20px; }
     .pdf-panel-error button { margin-top: 12px; background: #4f8ef7; border: none; color: #fff; font-size: 13px; padding: 7px 16px; border-radius: 7px; cursor: pointer; font-family: inherit; }
@@ -2542,7 +2573,7 @@
             <div style="font-size:10px;color:#333;margin-top:10px;text-align:center;" data-i18n="chat.neetDateFormatted">May 4, 2027</div>
           </div>
        </div>
-        <button id="headerFilesBtn" class="files-header-btn" style="display:none;" onclick="toggleFilesHeaderPanel()" title="Files" aria-label="Files" aria-pressed="false" data-i18n-title="chat.filesPanelBtn" data-i18n-aria-label="chat.filesPanelBtn">
+        <button id="headerFilesBtn" class="files-header-btn" style="display:none;" onclick="toggleFilesHeaderPanel()" onmouseenter="loadPdfJsLib()" ontouchstart="loadPdfJsLib()" title="Files" aria-label="Files" aria-pressed="false" data-i18n-title="chat.filesPanelBtn" data-i18n-aria-label="chat.filesPanelBtn">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><line x1="15" y1="5" x2="15" y2="19"/></svg>
         </button>
         <button id="headerShareBtn" class="header-share-btn" style="display:none;" onclick="toggleShareDialog(currentId, this)" title="Share" aria-label="Share">
@@ -3546,6 +3577,13 @@ let selectedImages = [];
         chip.addEventListener('keydown', function(e) {
           if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); opts.onClick(); }
         });
+        // Any clickable card means the panel's pdf.js dependency is going to be needed sooner or
+        // later -- scheduled in idle time now, and kicked off immediately (no idle wait) the
+        // moment a hover/touch suggests a click is actually imminent. See schedulePdfJsPreload's
+        // own comment.
+        schedulePdfJsPreload();
+        chip.addEventListener('mouseenter', loadPdfJsLib, { once: true });
+        chip.addEventListener('touchstart', loadPdfJsLib, { once: true, passive: true });
       }
 
       const fullName = opts.name || t('chat', 'pdfAttachment');
@@ -3972,6 +4010,21 @@ let selectedImages = [];
       return pdfJsLibPromise;
     }
 
+    // Gets pdf.js (library + worker) into pdfJsLibPromise well before a click needs it, so
+    // opening the panel skips straight to signing the URL and fetching the document. Called from
+    // three places: once a rendered chat message turns out to have a PDF (idle time -- never
+    // competes with that message's own paint), and on hover/touchstart of either a PDF card or
+    // the header Files button (no idle wait there -- both are a strong signal a click is coming
+    // within moments). loadPdfJsLib's own pdfJsLibPromise memoization makes every call after the
+    // first a no-op, so none of these three callers need to coordinate with each other.
+    let pdfJsIdlePreloadScheduled = false;
+    function schedulePdfJsPreload() {
+      if (pdfJsIdlePreloadScheduled) return;
+      pdfJsIdlePreloadScheduled = true;
+      if ('requestIdleCallback' in window) window.requestIdleCallback(loadPdfJsLib, { timeout: 2000 });
+      else setTimeout(loadPdfJsLib, 300);
+    }
+
     function dataUrlToBytes(dataUrl) {
       const binary = atob(dataUrl.split(',')[1]);
       const bytes = new Uint8Array(binary.length);
@@ -4313,7 +4366,7 @@ let selectedImages = [];
           onRemove: removePdfAttachment,
           // The local file itself, not yet uploaded -- opens straight from its data: URL so the
           // preview works even before selectedPDFUploadPromise settles.
-          onClick: function() { openPdfPanelLocal(selectedPDF, selectedPDFName); }
+          onClick: function() { openPdfPanelLocal(selectedPDF, selectedPDFName, selectedPDFThumbLocalUrl); }
         }));
       }
       // A rejected PDF must never be sendable -- see sendMessage's own early guard for the actual
@@ -6699,7 +6752,7 @@ let selectedImages = [];
       const out = [];
       currentConversation.forEach(function(msg) {
         if (!msg) return;
-        if (msg.pdf) out.push({ ref: msg.pdf, name: msg.pdfName, kind: 'pdf' });
+        if (msg.pdf) out.push({ ref: msg.pdf, name: msg.pdfName, kind: 'pdf', thumbRef: msg.pdfThumb });
         if (msg.images && msg.images.length) {
           msg.images.forEach(function(ref) { out.push({ ref: ref, name: null, kind: 'image' }); });
         }
@@ -6716,7 +6769,7 @@ let selectedImages = [];
         const item = items[i];
         const key = item.kind === 'pdf' ? item.ref : ('img:' + item.ref);
         if (pdfPanelTabs.has(key)) continue;
-        const tab = createPdfPanelTab(key, item.kind === 'pdf' ? 'remote' : 'image', item.name, item.ref);
+        const tab = createPdfPanelTab(key, item.kind === 'pdf' ? 'remote' : 'image', item.name, item.ref, item.thumbRef);
         pdfPanelTabs.set(key, tab);
         pdfPanelOrder.push(key);
       }
@@ -6744,11 +6797,11 @@ let selectedImages = [];
       const items = collectChatFileAttachments();
       if (!items.length) return;
       const last = items[items.length - 1];
-      if (last.kind === 'pdf') openPdfPanel(last.ref, last.name);
+      if (last.kind === 'pdf') openPdfPanel(last.ref, last.name, { thumbRef: last.thumbRef });
       else openImagePanel(last.ref, last.name);
     }
 
-    function createPdfPanelTab(key, kind, name, source) {
+    function createPdfPanelTab(key, kind, name, source, thumbRef) {
       const contentEl = document.createElement('div');
       contentEl.className = 'pdf-panel-tab-content';
       pdfPanelContentEl.appendChild(contentEl);
@@ -6757,17 +6810,24 @@ let selectedImages = [];
         pdfDoc: null, numPages: 0, pages: [], io: null,
         imageUrl: null, imageEl: null, naturalWidth: 0, naturalHeight: 0,
         zoomMode: 'fit', zoomPercent: 100, lastFitPercent: null,
-        loading: false, error: false, pendingPage: null
+        loading: false, error: false, pendingPage: null,
+        // The same first-page thumbnail already generated for the chat card (chat-upload:// ref,
+        // or a local data: URL for the composer's own not-yet-sent PDF -- resolveChatUpload
+        // passes the latter straight through) -- shown instantly in place of the generic skeleton
+        // while the real document loads. See renderPdfPanelLoadingState/buildPdfPanelPages.
+        thumbRef: thumbRef || null, loadingThumbImg: null
       };
     }
 
     // ref: a chat-upload:// reference (see resolveChatUpload). opts.page: optionally scroll to a
     // given page once loaded -- the hook a future "open at this page" link from an answer needs.
+    // opts.thumbRef: see createPdfPanelTab's own comment -- only used the first time this ref
+    // gets a tab; an already-open tab keeps whatever thumbRef it was created with.
     function openPdfPanel(ref, name, opts) {
       ensurePdfPanelReady();
       let tab = pdfPanelTabs.get(ref);
       if (!tab) {
-        tab = createPdfPanelTab(ref, 'remote', name, ref);
+        tab = createPdfPanelTab(ref, 'remote', name, ref, opts && opts.thumbRef);
         pdfPanelTabs.set(ref, tab);
         pdfPanelOrder.push(ref);
       }
@@ -6781,11 +6841,13 @@ let selectedImages = [];
 
     // dataUrl: the composer's own selectedPDF (a data: URL, not yet uploaded) -- only one local
     // file can ever be attached at a time, so re-opening replaces whatever this tab held before.
-    function openPdfPanelLocal(dataUrl, name) {
+    // thumbRef: selectedPDFThumbLocalUrl, already resolved client-side the moment extraction
+    // settled (see addPdfFile) -- no network call needed to show it here.
+    function openPdfPanelLocal(dataUrl, name, thumbRef) {
       ensurePdfPanelReady();
       let tab = pdfPanelTabs.get(PDF_PANEL_LOCAL_TAB_KEY);
       if (tab) destroyPdfPanelTabDoc(tab);
-      tab = createPdfPanelTab(PDF_PANEL_LOCAL_TAB_KEY, 'local', name, dataUrl);
+      tab = createPdfPanelTab(PDF_PANEL_LOCAL_TAB_KEY, 'local', name, dataUrl, thumbRef);
       pdfPanelTabs.set(PDF_PANEL_LOCAL_TAB_KEY, tab);
       if (pdfPanelOrder.indexOf(PDF_PANEL_LOCAL_TAB_KEY) === -1) pdfPanelOrder.push(PDF_PANEL_LOCAL_TAB_KEY);
       activatePdfPanelTab(PDF_PANEL_LOCAL_TAB_KEY);
@@ -6832,9 +6894,30 @@ let selectedImages = [];
 
     function renderPdfPanelLoadingState(tab) {
       tab.contentEl.innerHTML = '';
-      const sk = document.createElement('div');
-      sk.className = 'pdf-panel-skeleton';
-      tab.contentEl.appendChild(sk);
+      tab.loadingThumbImg = null;
+      if (tab.kind === 'image' || !tab.thumbRef) {
+        const sk = document.createElement('div');
+        sk.className = 'pdf-panel-skeleton';
+        tab.contentEl.appendChild(sk);
+        return;
+      }
+      // The same first-page thumbnail the chat card already shows, instantly, instead of the
+      // generic shimmer -- while pdf.js/the signed URL/the fetch itself are all still in flight.
+      // Kept on the tab (loadingThumbImg) so buildPdfPanelPages's own page-1 wrapper
+      // (addPdfPanelPageThumb) can move this SAME <img> element over rather than creating a new
+      // one that would resolve and fetch the identical thumbnail all over again -- it's shown at
+      // its exact final size once known, so swapping to the real canvas is never a jump, just the
+      // thumbnail fading out once it's actually ready, not before.
+      const wrap = document.createElement('div');
+      wrap.className = 'pdf-panel-page pdf-panel-page-thumb-wrap';
+      const img = document.createElement('img');
+      img.className = 'pdf-panel-page-thumb';
+      wrap.appendChild(img);
+      tab.contentEl.appendChild(wrap);
+      tab.loadingThumbImg = img;
+      resolveChatUpload(tab.thumbRef).then(function(url) {
+        if (url && img.isConnected) img.src = url;
+      });
     }
 
     function renderPdfPanelErrorState(tab) {
@@ -6920,13 +7003,23 @@ let selectedImages = [];
       tab.loading = true; tab.error = false;
       renderPdfPanelLoadingState(tab);
       try {
-        const pdfjsLib = await loadPdfJsLib();
-        let doc;
+        let pdfjsLib, doc;
         if (tab.kind === 'remote') {
-          const url = await resolveChatUpload(tab.source, force);
+          // Loading the library and signing the URL don't depend on each other -- run them
+          // together rather than back-to-back, so a cold (not yet preloaded) library never adds
+          // its own time on top of the sign round trip, which is on this tab's critical path
+          // either way.
+          const [lib, url] = await Promise.all([loadPdfJsLib(), resolveChatUpload(tab.source, force)]);
+          pdfjsLib = lib;
           if (!url) throw new Error('no-signed-url');
-          doc = await pdfjsLib.getDocument({ url: url }).promise;
+          // disableAutoFetch: don't let pdf.js pull the rest of a large, many-page remote PDF in
+          // the background just because page 1 was opened -- it fetches only the byte ranges the
+          // pages actually rendered need. Safe here because the storage host this URL points at
+          // (confirmed live) answers Range requests with 206/Accept-Ranges, which is what
+          // disableAutoFetch relies on to still resolve at all.
+          doc = await pdfjsLib.getDocument({ url: url, disableAutoFetch: true }).promise;
         } else {
+          pdfjsLib = await loadPdfJsLib();
           doc = await pdfjsLib.getDocument({ data: dataUrlToBytes(tab.source) }).promise;
         }
         tab.pdfDoc = doc; tab.numPages = doc.numPages; tab.loading = false;
@@ -6959,35 +7052,83 @@ let selectedImages = [];
       syncPdfPanelZoomUi(tab);
     }
 
+    // entry.isIntersecting drives BOTH directions: render a page that just scrolled into the
+    // 400px margin, and free one that just scrolled out of it (freePdfPanelPage) -- so a long
+    // document never holds more than a handful of pages' canvases in memory at once, the same
+    // "small render window" rule a page gets on its way in.
     function attachPdfPanelObserver(tab) {
       if (tab.io) tab.io.disconnect();
       tab.io = new IntersectionObserver(function(entries) {
         entries.forEach(function(entry) {
-          if (!entry.isIntersecting) return;
-          renderPdfPanelPage(tab, parseInt(entry.target.dataset.pageNum, 10) - 1);
+          const idx = parseInt(entry.target.dataset.pageNum, 10) - 1;
+          if (entry.isIntersecting) renderPdfPanelPage(tab, idx);
+          else freePdfPanelPage(tab, idx);
         });
       }, { root: tab.contentEl, rootMargin: '400px 0px' });
       tab.pages.forEach(function(p) { tab.io.observe(p.el); });
     }
 
+    function makePdfPanelPageEntry(tab, pageNum, pageObj) {
+      const wrap = document.createElement('div');
+      wrap.className = 'pdf-panel-page';
+      wrap.dataset.pageNum = String(pageNum);
+      const canvas = document.createElement('canvas');
+      wrap.appendChild(canvas);
+      const textLayerEl = document.createElement('div');
+      textLayerEl.className = 'textLayer';
+      wrap.appendChild(textLayerEl);
+      tab.contentEl.appendChild(wrap);
+      return { pageObj: pageObj, el: wrap, canvas: canvas, textLayerEl: textLayerEl, rendered: false, rendering: false, thumbEl: null };
+    }
+
+    // Page 1 gets its own getPage() call, sized and handed to the IntersectionObserver (which
+    // renders whatever is already visible the instant it's (re-)observed) before page 2's even
+    // starts -- a many-page document never makes the first page the viewer actually sees wait
+    // behind every other page's own getPage(). The rest are then fetched concurrently (cheap
+    // page-tree metadata, not a render -- the observer still renders at most a handful of
+    // canvases at a time) rather than one at a time, so a remote document's N page lookups cost
+    // the slowest one, not their sum.
     async function buildPdfPanelPages(tab) {
+      // Grabbed before the wipe below -- still the exact same <img> element (just about to be
+      // detached), not a fresh one, so addPdfPanelPageThumb can move it into page 1's wrapper
+      // without ever asking the browser to fetch the identical thumbnail a second time.
+      const reuseThumbImg = tab.loadingThumbImg;
+      tab.loadingThumbImg = null;
       tab.contentEl.innerHTML = '';
       tab.pages = [];
-      for (let i = 1; i <= tab.numPages; i++) {
-        const pageObj = await tab.pdfDoc.getPage(i);
-        const wrap = document.createElement('div');
-        wrap.className = 'pdf-panel-page';
-        wrap.dataset.pageNum = String(i);
-        const canvas = document.createElement('canvas');
-        wrap.appendChild(canvas);
-        const textLayerEl = document.createElement('div');
-        textLayerEl.className = 'textLayer';
-        wrap.appendChild(textLayerEl);
-        tab.contentEl.appendChild(wrap);
-        tab.pages.push({ pageObj: pageObj, el: wrap, canvas: canvas, textLayerEl: textLayerEl, rendered: false, rendering: false });
-      }
+      const firstPageObj = await tab.pdfDoc.getPage(1);
+      tab.pages.push(makePdfPanelPageEntry(tab, 1, firstPageObj));
       sizePdfPanelPlaceholders(tab);
+      addPdfPanelPageThumb(tab, tab.pages[0], reuseThumbImg);
       attachPdfPanelObserver(tab);
+      if (tab.numPages > 1) {
+        const rest = await Promise.all(
+          Array.from({ length: tab.numPages - 1 }, function(_, k) { return tab.pdfDoc.getPage(k + 2); })
+        );
+        rest.forEach(function(pageObj, k) { tab.pages.push(makePdfPanelPageEntry(tab, k + 2, pageObj)); });
+        sizePdfPanelPlaceholders(tab);
+        attachPdfPanelObserver(tab);
+      }
+    }
+
+    // Overlays the same thumbnail renderPdfPanelLoadingState showed, now at page 1's own exact
+    // final size (sizePdfPanelPlaceholders already ran) instead of an estimate -- removed the
+    // moment the real canvas render actually lands (see renderPdfPanelPage), never before, so
+    // there's no gap where neither is visible.
+    function addPdfPanelPageThumb(tab, pageEntry, reuseImg) {
+      if (!tab.thumbRef) return;
+      const img = reuseImg || document.createElement('img');
+      img.className = 'pdf-panel-page-thumb-overlay';
+      // Re-appending an existing <img> (moving it from the now-detached loading-state wrapper)
+      // never re-fetches its src -- only a brand new element (no thumbnail was showing yet, e.g.
+      // this tab's thumbRef resolved too late to matter) needs its own resolveChatUpload call.
+      pageEntry.el.appendChild(img);
+      if (!reuseImg) {
+        resolveChatUpload(tab.thumbRef).then(function(url) {
+          if (url && img.isConnected) img.src = url;
+        });
+      }
+      pageEntry.thumbEl = img;
     }
 
     // Re-sizes every page's placeholder for the current zoom and re-observes them, so pages
@@ -7019,6 +7160,9 @@ let selectedImages = [];
       try {
         await p.pageObj.render({ canvasContext: p.canvas.getContext('2d'), viewport: renderViewport }).promise;
         p.rendered = true;
+        // The real pixels are on the canvas now -- the thumbnail placeholder (if this was page 1
+        // and one was ever added, see addPdfPanelPageThumb) has nothing left to cover for.
+        if (p.thumbEl) { p.thumbEl.remove(); p.thumbEl = null; }
         p.textLayerEl.style.width = Math.round(viewport.width) + 'px';
         p.textLayerEl.style.height = Math.round(viewport.height) + 'px';
         const pdfjsLib = await loadPdfJsLib();
@@ -7034,6 +7178,21 @@ let selectedImages = [];
         // already relies on; the rest of the document still works.
       }
       p.rendering = false;
+    }
+
+    // Frees a page's drawing buffer once it scrolls more than the observer's own 400px margin
+    // away (attachPdfPanelObserver) -- a long document should never hold more than a handful of
+    // rendered canvases in memory/GPU at once. Only the BUFFER is cleared (canvas.width/height,
+    // not its CSS style.width/height, which sizePdfPanelPlaceholders alone controls) -- so this
+    // never changes the page wrapper's own size or shifts anyone's scroll position. Scrolling
+    // back simply re-renders it, same as the very first time it came into view.
+    function freePdfPanelPage(tab, idx) {
+      const p = tab.pages[idx];
+      if (!p || !p.rendered) return;
+      p.rendered = false;
+      p.canvas.width = 0;
+      p.canvas.height = 0;
+      p.textLayerEl.innerHTML = '';
     }
 
     function scrollPdfPanelToPage(tab, pageNumber) {
@@ -7082,19 +7241,35 @@ let selectedImages = [];
       else renderPdfPanelTabs();
     }
 
+    // The X button, Escape, and closePdfPanelTab's own "just closed the last tab" case -- all a
+    // student choosing to put the panel away, never a sign the open CHAT changed. Only hides it:
+    // every tab's pdf.js document (and its already-rendered canvases) stays exactly as it was, so
+    // reopening the panel -- even a different file in it -- is instant, same as switching between
+    // two tabs already open never re-fetches either one. destroyPdfPanelTabsForChatChange is the
+    // one place that actually tears any of this down.
     function closePdfPanel() {
       if (!pdfPanelEl || !pdfPanelEl.classList.contains('open')) return;
+      pdfPanelExpanded = false;
+      pdfPanelEl.classList.remove('open', 'expanded');
+      document.removeEventListener('keydown', _pdfPanelEscHandler);
+      syncFilesHeaderBtnActiveState();
+      if (pdfPanelOpenerEl && pdfPanelOpenerEl.isConnected) pdfPanelOpenerEl.focus();
+      pdfPanelOpenerEl = null;
+    }
+
+    // Tears down every cached tab -- called only when the open chat itself is about to change
+    // (resetFilesHeaderBtnForChat), never by a plain close. Runs whether the panel is currently
+    // open or just hidden: tabs built from the OLD chat's currentConversation (see
+    // ensureAllChatFileTabs) must never carry over into the new one, since that function only
+    // ever ADDS tabs it doesn't find yet -- it never notices or removes ones that no longer
+    // belong.
+    function destroyPdfPanelTabsForChatChange() {
       pdfPanelTabs.forEach(function(tab) { destroyPdfPanelTabDoc(tab); tab.contentEl.remove(); });
       pdfPanelTabs.clear();
       pdfPanelOrder = [];
       pdfPanelActiveKey = null;
-      pdfPanelExpanded = false;
-      pdfPanelEl.classList.remove('open', 'expanded');
-      document.removeEventListener('keydown', _pdfPanelEscHandler);
+      closePdfPanel();
       renderPdfPanelTabs();
-      syncFilesHeaderBtnActiveState();
-      if (pdfPanelOpenerEl && pdfPanelOpenerEl.isConnected) pdfPanelOpenerEl.focus();
-      pdfPanelOpenerEl = null;
     }
 
     async function downloadActivePdfPanelTab() {
@@ -7784,7 +7959,7 @@ let selectedImages = [];
           contentWrapper.appendChild(buildPdfCardEl({
             name: msgObj.pdfName, size: msgObj.pdfSize, pages: msgObj.pdfPages,
             thumbRef: (!SHARE_MODE && msgObj.pdfThumb) ? msgObj.pdfThumb : undefined,
-            onClick: (!SHARE_MODE && msgObj.pdf) ? function() { openPdfPanel(msgObj.pdf, msgObj.pdfName); } : undefined
+            onClick: (!SHARE_MODE && msgObj.pdf) ? function() { openPdfPanel(msgObj.pdf, msgObj.pdfName, { thumbRef: msgObj.pdfThumb }); } : undefined
           }));
           markChatHasFileAttachment();
         }
@@ -9836,6 +10011,13 @@ function plainTextFromMarkdown(text) {
     function resetFilesHeaderBtnForChat() {
       chatHasFileAttachment = false;
       setFilesHeaderBtnVisible(false);
+      // Called by loadConversation/loadConversationFromSupabase/showWelcome (via
+      // resetHeaderTitle) -- i.e. exactly when the open chat is about to change. The side panel's
+      // tabs/cached pdf.js documents are scoped to ONE chat (see openPdfPanel/ensureAllChatFileTabs
+      // -- they're built from THIS chat's own currentConversation), so they're torn down here
+      // regardless of whether the panel happens to be visually open or just hidden right now --
+      // otherwise they'd silently carry into the next chat's tab bar alongside its own.
+      if (pdfPanelTabs.size) destroyPdfPanelTabsForChatChange();
     }
     function markChatHasFileAttachment() {
       if (chatHasFileAttachment) return;
