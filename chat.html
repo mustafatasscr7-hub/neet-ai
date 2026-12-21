@@ -643,6 +643,19 @@
     .header-share-label { white-space: nowrap; }
     body.share-mode #headerShareBtn { display: none !important; }
 
+    /* Files header button -- toggles the PDF/image side panel (.pdf-side-panel). Quiet icon
+       button by default (not the blue-pill language of .todo-btn/.header-share-btn), same stroke
+       weight/size as those icons (15px, stroke-width 2); turns blue only while the panel is open,
+       same accent as everything else, never purple. Hidden by default (see
+       setFilesHeaderBtnVisible) -- shown only once the open chat actually has a PDF or image. */
+    .files-header-btn { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; width: 30px; height: 30px; padding: 0; background: transparent; color: #9a9aa2; border: none; border-radius: 8px; cursor: pointer; transition: background-color 180ms ease, color 180ms ease; }
+    .files-header-btn:hover { background: rgba(255,255,255,0.08); color: #ececec; }
+    .files-header-btn.active { color: #4f8ef7; background: rgba(79,142,247,0.1); }
+    body.light-mode .files-header-btn { color: #78787f !important; }
+    body.light-mode .files-header-btn:hover { background: rgba(0,0,0,0.06) !important; color: #1a1a1d !important; }
+    body.light-mode .files-header-btn.active { color: #4f8ef7 !important; background: rgba(79,142,247,0.12) !important; }
+    body.share-mode #headerFilesBtn { display: none !important; }
+
     /* Study To-do modal: same dark-panel language as .settings-modal-panel/.diagram-modal-box
        (#1a1a1a body, #2a2a2a hairline border, 16px radius), blue accent only -- no purple, no
        emoji. Full-screen sheet below 620px like the Settings modal; tabs become a horizontal strip
@@ -1867,7 +1880,7 @@
     .pdf-panel-tab-content { display: none; width: 100%; height: 100%; overflow-y: auto; background: #d9d9dd; flex-direction: column; align-items: center; padding: 20px 0 40px; box-sizing: border-box; }
     .pdf-panel-tab-content.active { display: flex; }
     .pdf-panel-page { position: relative; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.25); margin-bottom: 16px; flex-shrink: 0; }
-    .pdf-panel-page canvas { display: block; }
+    .pdf-panel-page canvas, .pdf-panel-page .pdf-panel-image { display: block; }
     .pdf-panel-page .textLayer { position: absolute; inset: 0; overflow: clip; line-height: 1; opacity: 1; }
     .pdf-panel-page .textLayer span, .pdf-panel-page .textLayer br { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0 0; }
     .pdf-panel-skeleton { width: min(600px, 80%); height: 70vh; background: linear-gradient(90deg, #e2e2e6 25%, #ececef 37%, #e2e2e6 63%); background-size: 400% 100%; animation: pdfPanelSkeleton 1.4s ease infinite; border-radius: 4px; margin-top: 20px; }
@@ -2529,6 +2542,9 @@
             <div style="font-size:10px;color:#333;margin-top:10px;text-align:center;" data-i18n="chat.neetDateFormatted">May 4, 2027</div>
           </div>
        </div>
+        <button id="headerFilesBtn" class="files-header-btn" style="display:none;" onclick="toggleFilesHeaderPanel()" title="Files" aria-label="Files" aria-pressed="false" data-i18n-title="chat.filesPanelBtn" data-i18n-aria-label="chat.filesPanelBtn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><line x1="15" y1="5" x2="15" y2="19"/></svg>
+        </button>
         <button id="headerShareBtn" class="header-share-btn" style="display:none;" onclick="toggleShareDialog(currentId, this)" title="Share" aria-label="Share">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
           <span class="header-share-label">Share</span>
@@ -6533,10 +6549,14 @@ let selectedImages = [];
     // change required.
     const PDF_PANEL_ZOOM_STEPS = [50, 75, 100, 125, 150, 200];
     const PDF_PANEL_LOCAL_TAB_KEY = 'local-pdf';
+    const IMAGE_MIME_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
 
-    let pdfPanelEl = null, pdfPanelTabsEl = null, pdfPanelContentEl = null;
+    let pdfPanelEl = null, pdfPanelTabsEl = null, pdfPanelContentEl = null, pdfPanelLabelEl = null;
     let pdfPanelZoomSelectEl = null, pdfPanelExpandBtnEl = null, pdfPanelCloseBtnEl = null;
-    const pdfPanelTabs = new Map(); // key (chat-upload ref, or PDF_PANEL_LOCAL_TAB_KEY) -> tab state
+    // key: a chat-upload ref/URL for a PDF, PDF_PANEL_LOCAL_TAB_KEY for the composer's own
+    // not-yet-sent PDF, or 'img:' + ref for an image tab (see openImagePanel) -- prefixed so an
+    // image and a PDF that happen to share the exact same underlying ref never collide.
+    const pdfPanelTabs = new Map();
     let pdfPanelOrder = [];
     let pdfPanelActiveKey = null;
     let pdfPanelExpanded = false;
@@ -6546,15 +6566,16 @@ let selectedImages = [];
       if (e.key === 'Escape') closePdfPanel();
     }
 
-    function pdfPanelDisplayName(name) {
-      return truncateMiddle((name || t('chat', 'pdfAttachment')).replace(/\.pdf$/i, ''), 28);
+    function pdfPanelDisplayName(tab) {
+      const fallback = tab.kind === 'image' ? t('chat', 'imageAttachment') : t('chat', 'pdfAttachment');
+      return truncateMiddle((tab.name || fallback).replace(/\.pdf$/i, ''), 28);
     }
 
     function buildPdfPanelEl() {
       const panel = document.createElement('div');
       panel.className = 'pdf-side-panel';
       panel.setAttribute('role', 'complementary');
-      panel.setAttribute('aria-label', t('chat', 'pdfAttachment'));
+      panel.setAttribute('aria-label', t('chat', 'filesPanelBtn'));
 
       const tabs = document.createElement('div');
       tabs.className = 'pdf-panel-tabs';
@@ -6586,6 +6607,7 @@ let selectedImages = [];
       const label = document.createElement('span');
       label.className = 'pdf-panel-label';
       label.textContent = t('chat', 'pdfAttachment');
+      pdfPanelLabelEl = label;
       const right = document.createElement('div');
       right.className = 'pdf-panel-toolbar-right';
       const zoomSel = document.createElement('select');
@@ -6642,11 +6664,11 @@ let selectedImages = [];
         btn.className = 'pdf-panel-tab' + (key === pdfPanelActiveKey ? ' active' : '');
         btn.setAttribute('role', 'tab');
         btn.setAttribute('aria-selected', key === pdfPanelActiveKey ? 'true' : 'false');
-        btn.title = tab.name || t('chat', 'pdfAttachment');
-        btn.innerHTML = CHAT_PDF_ICON_SVG;
+        btn.title = tab.name || t('chat', tab.kind === 'image' ? 'imageAttachment' : 'pdfAttachment');
+        btn.innerHTML = tab.kind === 'image' ? CHAT_IMAGE_ICON_SVG : CHAT_PDF_ICON_SVG;
         const nameSpan = document.createElement('span');
         nameSpan.className = 'pdf-panel-tab-name';
-        nameSpan.textContent = pdfPanelDisplayName(tab.name);
+        nameSpan.textContent = pdfPanelDisplayName(tab);
         btn.appendChild(nameSpan);
         const closeTabBtn = document.createElement('button');
         closeTabBtn.type = 'button';
@@ -6660,16 +6682,70 @@ let selectedImages = [];
       });
     }
 
+    function syncFilesHeaderBtnActiveState() {
+      const btn = document.getElementById('headerFilesBtn');
+      if (!btn) return;
+      const open = !!(pdfPanelEl && pdfPanelEl.classList.contains('open'));
+      btn.classList.toggle('active', open);
+      btn.setAttribute('aria-pressed', open ? 'true' : 'false');
+    }
+
+    // Scans the whole open chat (not just whatever tabs happen to be open already) for every
+    // PDF/image attachment, oldest first, so the header Files button -- and any card click that
+    // opens the panel from closed -- can populate a complete, newest-first tab bar per the task
+    // spec ("Panel shows all files of this chat as tabs ... newest first"), not just a lazily
+    // grown list of whatever's been clicked individually so far.
+    function collectChatFileAttachments() {
+      const out = [];
+      currentConversation.forEach(function(msg) {
+        if (!msg) return;
+        if (msg.pdf) out.push({ ref: msg.pdf, name: msg.pdfName, kind: 'pdf' });
+        if (msg.images && msg.images.length) {
+          msg.images.forEach(function(ref) { out.push({ ref: ref, name: null, kind: 'image' }); });
+        }
+      });
+      return out; // chronological, oldest first
+    }
+
+    function ensureAllChatFileTabs() {
+      const items = collectChatFileAttachments();
+      // Newest first in the tab bar -- iterate the chronological list in reverse so each new tab
+      // is pushed in that order; a tab that already exists (from an earlier individual card
+      // click) is left exactly where it already is instead of being duplicated or reordered.
+      for (let i = items.length - 1; i >= 0; i--) {
+        const item = items[i];
+        const key = item.kind === 'pdf' ? item.ref : ('img:' + item.ref);
+        if (pdfPanelTabs.has(key)) continue;
+        const tab = createPdfPanelTab(key, item.kind === 'pdf' ? 'remote' : 'image', item.name, item.ref);
+        pdfPanelTabs.set(key, tab);
+        pdfPanelOrder.push(key);
+      }
+    }
+
     function ensurePdfPanelReady() {
       if (!pdfPanelEl) buildPdfPanelEl();
       if (!pdfPanelEl.classList.contains('open')) {
         pdfPanelOpenerEl = document.activeElement;
+        ensureAllChatFileTabs();
         pdfPanelEl.classList.add('open');
+        syncFilesHeaderBtnActiveState();
         document.addEventListener('keydown', _pdfPanelEscHandler);
         // A keyboard user who just triggered this from a card shouldn't still be tabbing through
         // the chat behind a panel that just covered (mobile) or narrowed (desktop) it.
         setTimeout(function() { if (pdfPanelCloseBtnEl) pdfPanelCloseBtnEl.focus(); }, 0);
       }
+    }
+
+    // Opens the panel on the single most recent attachment in the chat (header Files button
+    // behavior when the panel is closed); toggles it shut when already open, same as clicking
+    // the header button a second time or hitting Escape.
+    function toggleFilesHeaderPanel() {
+      if (pdfPanelEl && pdfPanelEl.classList.contains('open')) { closePdfPanel(); return; }
+      const items = collectChatFileAttachments();
+      if (!items.length) return;
+      const last = items[items.length - 1];
+      if (last.kind === 'pdf') openPdfPanel(last.ref, last.name);
+      else openImagePanel(last.ref, last.name);
     }
 
     function createPdfPanelTab(key, kind, name, source) {
@@ -6679,6 +6755,7 @@ let selectedImages = [];
       return {
         key: key, kind: kind, name: name, source: source, contentEl: contentEl,
         pdfDoc: null, numPages: 0, pages: [], io: null,
+        imageUrl: null, imageEl: null, naturalWidth: 0, naturalHeight: 0,
         zoomMode: 'fit', zoomPercent: 100, lastFitPercent: null,
         loading: false, error: false, pendingPage: null
       };
@@ -6714,17 +6791,38 @@ let selectedImages = [];
       activatePdfPanelTab(PDF_PANEL_LOCAL_TAB_KEY);
     }
 
+    // ref: a chat-upload:// reference or a plain data:/https: URL (resolveChatUpload passes
+    // either straight through, see its own comment) -- same duality PDF refs already have, so no
+    // separate "local image" tab kind is needed the way openPdfPanelLocal needs one for PDFs.
+    function openImagePanel(ref, name) {
+      ensurePdfPanelReady();
+      const key = 'img:' + ref;
+      let tab = pdfPanelTabs.get(key);
+      if (!tab) {
+        tab = createPdfPanelTab(key, 'image', name, ref);
+        pdfPanelTabs.set(key, tab);
+        pdfPanelOrder.push(key);
+      }
+      activatePdfPanelTab(key);
+    }
+
     function activatePdfPanelTab(key) {
       pdfPanelActiveKey = key;
       pdfPanelTabs.forEach(function(tab, k) { tab.contentEl.classList.toggle('active', k === key); });
       renderPdfPanelTabs();
       const tab = pdfPanelTabs.get(key);
       syncPdfPanelZoomUi(tab);
-      if (!tab.pdfDoc && !tab.loading && !tab.error) loadPdfPanelTabDocument(tab, false);
-      else if (tab.pendingPage) { scrollPdfPanelToPage(tab, tab.pendingPage); tab.pendingPage = null; }
+      if (tab.kind === 'image') {
+        if (!tab.imageUrl && !tab.loading && !tab.error) loadImagePanelTab(tab, false);
+      } else if (!tab.pdfDoc && !tab.loading && !tab.error) {
+        loadPdfPanelTabDocument(tab, false);
+      } else if (tab.pendingPage) {
+        scrollPdfPanelToPage(tab, tab.pendingPage); tab.pendingPage = null;
+      }
     }
 
     function syncPdfPanelZoomUi(tab) {
+      pdfPanelLabelEl.textContent = t('chat', tab.kind === 'image' ? 'imageAttachment' : 'pdfAttachment');
       pdfPanelZoomSelectEl.value = tab.zoomMode === 'fit' ? 'fit' : String(tab.zoomPercent);
       const fitOpt = pdfPanelZoomSelectEl.querySelector('option[value="fit"]');
       fitOpt.textContent = (tab.zoomMode === 'fit' && tab.lastFitPercent)
@@ -6744,14 +6842,75 @@ let selectedImages = [];
       const box = document.createElement('div');
       box.className = 'pdf-panel-error';
       const msg = document.createElement('div');
-      msg.textContent = t('chat', 'pdfOpenFailed');
+      msg.textContent = t('chat', tab.kind === 'image' ? 'attachmentUnavailable' : 'pdfOpenFailed');
       box.appendChild(msg);
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = t('chat', 'retry');
-      btn.onclick = function() { tab.error = false; loadPdfPanelTabDocument(tab, true); };
+      btn.onclick = function() {
+        tab.error = false;
+        if (tab.kind === 'image') loadImagePanelTab(tab, true); else loadPdfPanelTabDocument(tab, true);
+      };
       box.appendChild(btn);
       tab.contentEl.appendChild(box);
+    }
+
+    // Same "one automatic retry on a fresh signed URL, then surface the error state" rule as
+    // loadPdfPanelTabDocument, just for an <img> instead of a pdf.js document -- resolveChatUpload
+    // already handles a plain data:/https: URL transparently (see openImagePanel), so this path
+    // never needs its own "local, not yet uploaded" branch the way PDFs do.
+    async function loadImagePanelTab(tab, force) {
+      tab.loading = true; tab.error = false;
+      renderPdfPanelLoadingState(tab);
+      try {
+        const url = await resolveChatUpload(tab.source, force);
+        if (!url) throw new Error('no-signed-url');
+        tab.imageUrl = url;
+        tab.loading = false;
+        renderImagePanelContent(tab);
+      } catch (e) {
+        if (!force) return loadImagePanelTab(tab, true);
+        tab.loading = false;
+        tab.error = true;
+        renderPdfPanelErrorState(tab);
+      }
+    }
+
+    function renderImagePanelContent(tab) {
+      tab.contentEl.innerHTML = '';
+      const wrap = document.createElement('div');
+      wrap.className = 'pdf-panel-page';
+      const img = document.createElement('img');
+      img.className = 'pdf-panel-image';
+      img.alt = tab.name || t('chat', 'imageAttachment');
+      wrap.appendChild(img);
+      tab.contentEl.appendChild(wrap);
+      tab.imageEl = img;
+      img.onload = function() {
+        tab.naturalWidth = img.naturalWidth;
+        tab.naturalHeight = img.naturalHeight;
+        sizeImagePanelTab(tab);
+      };
+      img.onerror = function() { tab.error = true; renderPdfPanelErrorState(tab); };
+      img.src = tab.imageUrl;
+    }
+
+    // Mirrors pdfPanelScaleFor/sizePdfPanelPlaceholders -- devicePixelRatio needs no separate
+    // handling here the way PDF canvas rendering does, since the browser already rasterizes an
+    // <img> at native resolution regardless of its displayed CSS size.
+    function sizeImagePanelTab(tab) {
+      if (!tab.naturalWidth || !tab.imageEl) return;
+      let scale;
+      if (tab.zoomMode === 'percent') {
+        scale = tab.zoomPercent / 100;
+      } else {
+        const available = Math.max(200, tab.contentEl.clientWidth - 40);
+        scale = available / tab.naturalWidth;
+        tab.lastFitPercent = Math.round(scale * 100);
+      }
+      tab.imageEl.style.width = Math.round(tab.naturalWidth * scale) + 'px';
+      tab.imageEl.style.height = Math.round(tab.naturalHeight * scale) + 'px';
+      syncPdfPanelZoomUi(tab);
     }
 
     // force=true re-requests a signed URL (a remote tab's link may have expired) -- tried
@@ -6884,9 +7043,11 @@ let selectedImages = [];
 
     function setPdfPanelZoom(mode, percent) {
       const tab = pdfPanelTabs.get(pdfPanelActiveKey);
-      if (!tab || !tab.pdfDoc) return;
+      if (!tab) return;
       tab.zoomMode = mode;
       if (mode === 'percent') tab.zoomPercent = percent;
+      if (tab.kind === 'image') { if (tab.naturalWidth) sizeImagePanelTab(tab); return; }
+      if (!tab.pdfDoc) return;
       refitPdfPanelTab(tab);
     }
 
@@ -6897,7 +7058,10 @@ let selectedImages = [];
       // The panel's own width just started transitioning -- wait for it to settle before reading
       // contentEl.clientWidth for Fit-width, or the computed scale is wrong by the time it's done.
       setTimeout(function() {
-        pdfPanelTabs.forEach(function(tab) { if (tab.zoomMode === 'fit') refitPdfPanelTab(tab); });
+        pdfPanelTabs.forEach(function(tab) {
+          if (tab.zoomMode !== 'fit') return;
+          if (tab.kind === 'image') sizeImagePanelTab(tab); else refitPdfPanelTab(tab);
+        });
       }, 220);
     }
 
@@ -6928,6 +7092,7 @@ let selectedImages = [];
       pdfPanelEl.classList.remove('open', 'expanded');
       document.removeEventListener('keydown', _pdfPanelEscHandler);
       renderPdfPanelTabs();
+      syncFilesHeaderBtnActiveState();
       if (pdfPanelOpenerEl && pdfPanelOpenerEl.isConnected) pdfPanelOpenerEl.focus();
       pdfPanelOpenerEl = null;
     }
@@ -6937,13 +7102,21 @@ let selectedImages = [];
       if (!tab) return;
       let blobUrl = null;
       try {
-        let blob;
-        if (tab.kind === 'remote') {
+        let blob, downloadName;
+        if (tab.kind === 'image') {
           const url = await resolveChatUpload(tab.source, false);
           if (!url) return;
           blob = await (await fetch(url)).blob();
+          const ext = IMAGE_MIME_EXT[blob.type] || 'jpg';
+          downloadName = tab.name && /\.\w+$/.test(tab.name) ? tab.name : (tab.name || t('chat', 'imageAttachment')) + '.' + ext;
+        } else if (tab.kind === 'remote') {
+          const url = await resolveChatUpload(tab.source, false);
+          if (!url) return;
+          blob = await (await fetch(url)).blob();
+          downloadName = /\.pdf$/i.test(tab.name || '') ? tab.name : (tab.name || t('chat', 'pdfAttachment')) + '.pdf';
         } else {
           blob = new Blob([dataUrlToBytes(tab.source)], { type: 'application/pdf' });
+          downloadName = /\.pdf$/i.test(tab.name || '') ? tab.name : (tab.name || t('chat', 'pdfAttachment')) + '.pdf';
         }
         // A plain `a.href = <cross-origin signed url>` would have the browser ignore `download`
         // entirely for a different-origin resource -- routing it through a same-origin blob: URL
@@ -6951,7 +7124,7 @@ let selectedImages = [];
         blobUrl = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = blobUrl;
-        a.download = /\.pdf$/i.test(tab.name || '') ? tab.name : (tab.name || t('chat', 'pdfAttachment')) + '.pdf';
+        a.download = downloadName;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -7587,12 +7760,17 @@ let selectedImages = [];
           msgObj.images.forEach(ref => {
             const img = document.createElement('img');
             img.className = 'chat-img-thumb';
-            img.style.cssText = 'max-width:200px;max-height:200px;border-radius:12px;border:1px solid #2a2a3a;display:block;cursor:zoom-in;';
-            img.onclick = () => { if (img.src) showImageLightbox(img.src); };
+            img.style.cssText = 'max-width:200px;max-height:200px;border-radius:12px;border:1px solid #2a2a3a;display:block;' + (SHARE_MODE ? '' : 'cursor:zoom-in;');
+            // Opens in the same side panel as a PDF card now (fit-to-panel, zoom, download) --
+            // see openImagePanel -- instead of the old plain lightbox, which this replaces.
+            // Non-clickable in SHARE_MODE, matching the PDF card's existing rule ("cards stay
+            // non-clickable" in a shared snapshot) rather than the lightbox it used to keep.
+            if (!SHARE_MODE) img.onclick = () => openImagePanel(ref, null);
             imgWrap.appendChild(img);
             setChatUploadImage(img, ref);
           });
           contentWrapper.appendChild(imgWrap);
+          markChatHasFileAttachment();
         }
         // PDF attachment card -- msgObj.pdfName is set synchronously at send time (before the
         // real Storage upload resolves, same idea as the images.data seeding above) so a fresh
@@ -7608,6 +7786,7 @@ let selectedImages = [];
             thumbRef: (!SHARE_MODE && msgObj.pdfThumb) ? msgObj.pdfThumb : undefined,
             onClick: (!SHARE_MODE && msgObj.pdf) ? function() { openPdfPanel(msgObj.pdf, msgObj.pdfName); } : undefined
           }));
+          markChatHasFileAttachment();
         }
         // A quoted "Ask about this" selection used to vanish the moment the message sent --
         // it only ever lived in the pre-send preview box (clearQuotedContext() wipes it right
@@ -9640,6 +9819,28 @@ function plainTextFromMarkdown(text) {
       document.getElementById('headerBrand').style.display = '';
       document.getElementById('chatTitleBtn').style.display = 'none';
       document.getElementById('headerShareBtn').style.display = 'none';
+      resetFilesHeaderBtnForChat();
+    }
+
+    // Files header button visibility: purely a function of whether the currently loaded
+    // currentConversation has at least one message with a PDF or image. Reset to hidden whenever
+    // a different chat (or the welcome screen/a brand-new empty chat) is loaded, then
+    // addMessageRow's own pdf/images branches flip it back on the moment it actually renders a
+    // message carrying one -- covering first load, live send, Retry, Edit and reload uniformly,
+    // since all of those funnel through addMessageRow.
+    let chatHasFileAttachment = false;
+    function setFilesHeaderBtnVisible(visible) {
+      const btn = document.getElementById('headerFilesBtn');
+      if (btn) btn.style.display = visible ? 'inline-flex' : 'none';
+    }
+    function resetFilesHeaderBtnForChat() {
+      chatHasFileAttachment = false;
+      setFilesHeaderBtnVisible(false);
+    }
+    function markChatHasFileAttachment() {
+      if (chatHasFileAttachment) return;
+      chatHasFileAttachment = true;
+      setFilesHeaderBtnVisible(true);
     }
 
     // Looks up current pin state fresh (not from whatever it was at createHistoryItem() time) --
@@ -10129,6 +10330,7 @@ function plainTextFromMarkdown(text) {
       closeSharePopover();
       chatWindow.innerHTML = '';
       inputArea.style.display = 'block';
+      resetFilesHeaderBtnForChat();
       const messages = chat.messages;
       const startIndex = Math.max(0, messages.length - CHAT_PAGE_SIZE);
       renderMessageRange(messages, startIndex, messages.length, null);
@@ -10147,6 +10349,7 @@ function plainTextFromMarkdown(text) {
       if (!conv) return;
       closeSharePopover();
       chatWindow.innerHTML = '';
+      resetFilesHeaderBtnForChat();
       const messages = conv.messages;
       const startIndex = Math.max(0, messages.length - CHAT_PAGE_SIZE);
       renderMessageRange(messages, startIndex, messages.length, null);
