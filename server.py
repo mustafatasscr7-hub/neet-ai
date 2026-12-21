@@ -1551,6 +1551,10 @@ class PyqBulkCreate(BaseModel):
     # portal page, or the admin tool's own undo-restore call) stores null -- meaning "earlier
     # upload" everywhere that reads this column.
     uploader_name: Optional[str] = None
+    # Same escape hatch as MockQuestionAddRequest's own allow_duplicate, batch-wide: bypasses the
+    # duplicate-content check below for every question in this request, for a deliberate re-add
+    # (e.g. a genuine replacement). Defaults to the safe (checked) behavior.
+    allow_duplicate: bool = False
 
 class PageRange(BaseModel):
     start: int
@@ -16960,6 +16964,52 @@ PYQ_PRICE_USD_PER_Q = 0.018
 PYQ_DUP_DEDUCT_FROM = datetime(2026, 11, 1, 0, 0, tzinfo=IST)
 _BATCH_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 
+async def _pyq_bulk_create_duplicate_indexes(questions: list) -> set:
+    """Which 0-based positions in `questions` duplicate a row already live in the same mock (by
+    mock_name+subject) or the same PYQ paper (by source_tag+year+subject) -- reusing
+    _find_mock_duplicate/_find_pyq_paper_duplicate's own text-signature match, never mock_position
+    (Mock Test-2's own legacy data proves a position can be scrambled) and never on a restore item
+    (q.id set: a deliberate re-create of a row that really did exist, not an accidental re-add).
+    Each scope (one mock_name, or one source_tag+year pair) is fetched from the DB once and then
+    grown in-memory as earlier items in THIS SAME batch are accepted, so two copies of the same new
+    question submitted together in one request are caught too, not just a clash with existing rows.
+    A fresh mock/paper (no existing rows, first bulk create) always returns an empty set here."""
+    skipped = set()
+    mock_cache: dict = {}
+    paper_cache: dict = {}
+    for i, q in enumerate(questions):
+        if q.id:
+            continue
+        if q.source == "mock":
+            mock_name = (q.mock_name or "").strip()
+            if mock_name not in mock_cache:
+                try:
+                    mock_cache[mock_name] = await _pyq_mock_rows(mock_name)
+                except RuntimeError:
+                    mock_cache[mock_name] = []
+            existing = mock_cache[mock_name]
+            twin = _find_mock_duplicate(existing, q.subject, q.question, q.option_a, q.option_b, q.option_c, q.option_d)
+            if twin:
+                skipped.add(i)
+                continue
+            existing.append({"subject": q.subject, "review_status": "pending", "question": q.question,
+                              "option_a": q.option_a, "option_b": q.option_b, "option_c": q.option_c, "option_d": q.option_d})
+        elif q.source_tag and q.year is not None:
+            key = (q.source_tag, q.year)
+            if key not in paper_cache:
+                try:
+                    paper_cache[key] = await _pyq_paper_rows(q.source_tag, q.year)
+                except RuntimeError:
+                    paper_cache[key] = []
+            existing = paper_cache[key]
+            twin = _find_pyq_paper_duplicate(existing, q.subject, q.source_tag, q.year, q.question, q.option_a, q.option_b, q.option_c, q.option_d)
+            if twin:
+                skipped.add(i)
+                continue
+            existing.append({"subject": q.subject, "source_tag": q.source_tag, "year": q.year, "review_status": "pending",
+                              "question": q.question, "option_a": q.option_a, "option_b": q.option_b, "option_c": q.option_c, "option_d": q.option_d})
+    return skipped
+
 @app.post("/admin/pyq-bulk-create")
 async def admin_pyq_bulk_create(body: PyqBulkCreate, role: str = Depends(verify_admin_or_contractor_pdf)):
     if not body.questions:
@@ -16984,8 +17034,16 @@ async def admin_pyq_bulk_create(body: PyqBulkCreate, role: str = Depends(verify_
     # Who uploaded comes from the key that authenticated this request, never from the body.
     # Contractor rows start pending and stay out of every student path until an admin approves.
     batch_id = body.batch_id if body.batch_id and _BATCH_ID_RE.match(body.batch_id) else f"{role}-{uuid.uuid4().hex[:12]}"
+    # A re-submitted scan/resubmit landing on top of rows this same mock or paper already has was
+    # a real production incident (Mock Test-2, 134 duplicate rows, repaired 2026-12-21) -- skipped
+    # here rather than inserted, same subject+normalized-text rule _mock_question_add_row's single
+    # add endpoint already enforces. Never fails the request: a fresh mock/paper with nothing to
+    # compare against (first bulk create) always skips nothing, so that path is unchanged.
+    duplicate_indexes = set() if body.allow_duplicate else await _pyq_bulk_create_duplicate_indexes(body.questions)
     payload = []
-    for q in body.questions:
+    for i, q in enumerate(body.questions):
+        if i in duplicate_indexes:
+            continue
         item = {
             "subject": q.subject,
             "chapter": q.chapter,
@@ -17071,14 +17129,20 @@ async def admin_pyq_bulk_create(body: PyqBulkCreate, role: str = Depends(verify_
             item["review_status"] = "pending"
         payload.append(item)
     try:
-        response = await async_client.post(
-            f"{SUPABASE_URL}/rest/v1/pyq",
-            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
-            json=payload
-        )
-        if response.status_code >= 400:
-            return {"error": response.text}
-        created = response.json()
+        # Every question in the batch was a duplicate (e.g. a full re-scan landing exactly on top
+        # of what's already there) -- nothing left to insert, skip the POST rather than send
+        # PostgREST an empty array.
+        if payload:
+            response = await async_client.post(
+                f"{SUPABASE_URL}/rest/v1/pyq",
+                headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+                json=payload
+            )
+            if response.status_code >= 400:
+                return {"error": response.text}
+            created = response.json()
+        else:
+            created = []
         for row in created:
             asyncio.create_task(_embed_pyq_row_background(
                 row["id"], row.get("question"), row.get("chapter"),
@@ -17094,7 +17158,12 @@ async def admin_pyq_bulk_create(body: PyqBulkCreate, role: str = Depends(verify_
         # Fire-and-forget: flags (and, if AUTO_APPROVE_ENABLED, approves) the new rows -- never
         # allowed to fail or slow this response down, see _auto_check_new_rows_background.
         asyncio.create_task(_auto_check_new_rows_background(created))
-        return {"created": created, "batch_id": batch_id}
+        # duplicate_item_indexes is the 0-based position, within THIS request's `questions`, of
+        # every item skipped as a duplicate -- callers that submit more than one question per
+        # request (saveAllReviewed and its contractor twin) need this instead of assuming
+        # `created[i]` lines up with `questions[i]`, which breaks the moment anything is skipped.
+        return {"created": created, "batch_id": batch_id,
+                "skipped_duplicates": len(duplicate_indexes), "duplicate_item_indexes": sorted(duplicate_indexes)}
     except Exception as e:
         print(f"ADMIN PYQ BULK CREATE ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
@@ -17158,6 +17227,22 @@ async def _pyq_mock_rows(mock_name: str) -> list:
                 # callers, only ever read the columns they already used and ignore the rest.
                 "select": "id,subject,mock_position,review_status,correct_answer,question,option_a,option_b,option_c,option_d",
                 "limit": 1000}
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"pyq read failed ({resp.status_code})")
+    return resp.json()
+
+async def _pyq_paper_rows(source_tag: str, year: int) -> list:
+    """Every non-mock pyq row for one paper (source_tag + year) -- admin_pyq_bulk_create's own
+    duplicate check for plain PYQ inserts, same reasoning as _pyq_mock_rows above but scoped to a
+    paper instead of a mock_name. source.is.null OR source.neq.mock (never a plain eq) because a
+    PYQ row's `source` column is usually NULL (its own default), not the literal string "pyq"."""
+    resp = await async_client.get(
+        f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+        params={"source_tag": f"eq.{source_tag}", "year": f"eq.{year}",
+                "or": "(source.is.null,source.neq.mock)",
+                "select": "id,subject,source_tag,year,review_status,question,option_a,option_b,option_c,option_d",
+                "limit": 2000}
     )
     if resp.status_code >= 400:
         raise RuntimeError(f"pyq read failed ({resp.status_code})")
@@ -17529,6 +17614,7 @@ def _occupied_mock_positions(rows: list) -> set:
 def _free_mock_positions(taken: set) -> list:
     return sorted(set(range(1, 181)) - taken)
 
+_MOCK_DUP_LATEX_WRAPPER_RE = re.compile(r"\\(?:text|mathrm|mathit|textbf|left|right)\b", re.IGNORECASE)
 _MOCK_DUP_PUNCT_RE = re.compile(r"[^\w\s]")
 _MOCK_DUP_WS_RE = re.compile(r"\s+")
 
@@ -17536,20 +17622,45 @@ def _normalize_mock_dup_text(s: Optional[str]) -> str:
     """lowercase, stripped punctuation, collapsed whitespace -- the same normalization the
     Mock Test-2 duplicate-row repair (2026-12-21) used to pair a re-added pending row with its
     already-approved twin by content, never by mock_position (that mock's own legacy data proves
-    a position can be scrambled, so it's never a signal of sameness)."""
-    s = _MOCK_DUP_PUNCT_RE.sub("", (s or "").lower())
+    a position can be scrambled, so it's never a signal of sameness). Also treats \\text{}, \\mathrm{},
+    \\mathit{}, \\textbf{} as the same wrapper and drops \\left/\\right -- re-scanned LaTeX from a
+    second OCR pass of the same PDF often differs only in which of these a tool chose, not in the
+    actual math (confirmed against Mock Test-2's own real duplicates: same content, \\mathrm{} vs
+    \\text{}). Comparison-only -- never changes the stored question/option text itself."""
+    s = _MOCK_DUP_LATEX_WRAPPER_RE.sub("", s or "")
+    s = _MOCK_DUP_PUNCT_RE.sub("", s.lower())
     return _MOCK_DUP_WS_RE.sub(" ", s).strip()
+
+_DUPLICATE_LIVE_STATUSES = ("approved", "pending", "needs_fix")
+
+def _question_text_signature(question, option_a, option_b, option_c, option_d) -> tuple:
+    return tuple(_normalize_mock_dup_text(t) for t in (question, option_a, option_b, option_c, option_d))
+
+def _row_text_signature(row: dict) -> tuple:
+    return _question_text_signature(row.get("question"), row.get("option_a"), row.get("option_b"), row.get("option_c"), row.get("option_d"))
 
 def _find_mock_duplicate(existing_rows: list, subject: str, question, option_a, option_b, option_c, option_d) -> Optional[dict]:
     """The first row already in this mock (approved, pending or needs_fix -- never rejected, same
     rule _occupied_mock_positions uses) with the same subject and an identical normalized
     question+options text. None if there's no such row."""
-    sig = tuple(_normalize_mock_dup_text(t) for t in (question, option_a, option_b, option_c, option_d))
+    sig = _question_text_signature(question, option_a, option_b, option_c, option_d)
     for r in existing_rows:
-        if r.get("subject") != subject or r.get("review_status") not in ("approved", "pending", "needs_fix"):
+        if r.get("subject") != subject or r.get("review_status") not in _DUPLICATE_LIVE_STATUSES:
             continue
-        r_sig = tuple(_normalize_mock_dup_text(r.get(k)) for k in ("question", "option_a", "option_b", "option_c", "option_d"))
-        if r_sig == sig:
+        if _row_text_signature(r) == sig:
+            return r
+    return None
+
+def _find_pyq_paper_duplicate(existing_rows: list, subject: str, source_tag, year, question, option_a, option_b, option_c, option_d) -> Optional[dict]:
+    """Same idea as _find_mock_duplicate, scoped to a PYQ paper instead of a mock: same subject,
+    source_tag and year (this schema has no separate "exam"/"shift" column -- source_tag is the
+    closest existing stand-in for which paper a question came from) with identical normalized text."""
+    sig = _question_text_signature(question, option_a, option_b, option_c, option_d)
+    for r in existing_rows:
+        if (r.get("subject") != subject or r.get("source_tag") != source_tag or r.get("year") != year
+                or r.get("review_status") not in _DUPLICATE_LIVE_STATUSES):
+            continue
+        if _row_text_signature(r) == sig:
             return r
     return None
 

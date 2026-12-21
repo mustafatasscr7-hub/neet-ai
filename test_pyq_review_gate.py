@@ -370,10 +370,14 @@ NON_STUDENT_HELPERS = {"_admin_count", "_pyq_dup_corpus", "_pyq_count", "_embed_
                        "_recheck_duplicate_flagged_rows",
                        # Mock-exam admin tooling (mock-exams-status/publish/delete-check, the
                        # Mock Question Add page, admin-mocktest-upload's position picker): ids,
-                       # positions, counts and review_status only, behind verify_admin/
-                       # verify_admin_or_contractor_pdf at every call site -- never question text.
+                       # positions, counts and review_status, behind verify_admin/
+                       # verify_admin_or_contractor_pdf at every call site. _pyq_mock_rows and
+                       # _pyq_bulk_create_duplicate_indexes also read question/option text, but
+                       # only to compare it against a new submission's own text for the
+                       # duplicate-content check (2026-12-21) -- that text is never returned to
+                       # any caller, admin or student.
                        "_pyq_mock_rows", "_mock_delete_preview", "_delete_unshared_mock_diagrams",
-                       "_mock_question_add_row",
+                       "_mock_question_add_row", "_pyq_bulk_create_duplicate_indexes", "_pyq_paper_rows",
                        # Processed PDFs admin popup: aggregate counts (and, via the nested
                        # sampled_uploader, one uploader_name) only, never a row's question text.
                        "_processed_pdf_counts", "sampled_uploader"}

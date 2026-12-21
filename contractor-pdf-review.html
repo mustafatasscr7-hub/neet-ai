@@ -3891,6 +3891,18 @@
         warnEl.className = 'q-dup-warning block';
         return;
       }
+      // The server's own duplicate-content check (not this page's client-side checkDuplicates()
+      // above, which only warns) found an identical question already in this mock/paper and
+      // skipped the insert -- data.created is empty, never an [object Object] or a crash on
+      // data.created[0] being undefined.
+      if (!data.created.length) {
+        btn.disabled = false;
+        btn.textContent = 'Save';
+        const warnEl = document.getElementById('dup-warning-' + id);
+        warnEl.textContent = `Skipped 1 duplicate already in this ${mockMode ? 'mock' : 'paper'} -- not saved.`;
+        warnEl.className = 'q-dup-warning warn';
+        return;
+      }
       block.saved = true;
       block.savedAt = Date.now();
       block.dbId = data.created[0].id; // real pyq row id -- removeBlock needs this to actually delete on Remove
@@ -3945,13 +3957,15 @@
       const toSave = [];
       const skipped = [];
       let warnedCount = 0;
-      let dupCount = 0;
       unsaved.forEach(b => {
         const domFields = readBlockFromDom(b.id);
         if (!domFields.question) { skipped.push(b.id); return; }
+        // exactMatch no longer needs its own counter here -- the server's own duplicate check
+        // (data.skipped_duplicates below) is now the authoritative answer for what got skipped;
+        // this client-side heuristic (existingRowsFor(b), a locally cached list) stays only for
+        // the "similar, not exact" soft warning, which the server intentionally never blocks.
         const result = checkDuplicates(existingRowsFor(b), domFields.question, domFields.chapter);
-        if (result.exactMatch) dupCount++;
-        else if (result.similar.length > 0) warnedCount++;
+        if (result.similar.length > 0 && !result.exactMatch) warnedCount++;
         // Same destructure-then-merge shape as buildCreatePayload, same reasoning: in PYQ mode
         // domFields.subject/mock_position are always null and must not clobber the values below.
         const { subject: domSubject, mock_position: domPosition, ...fields } = domFields;
@@ -3982,12 +3996,21 @@
         if (!res.ok) { alert('Bulk save failed: ' + await describeHttpError(res)); return; }
         const data = await res.json();
         if (data.error) { alert('Bulk save failed: ' + data.error); return; }
+        // The server's own duplicate-content check can skip some items outright -- data.created
+        // only holds the ones actually inserted, so it's shorter than toSave whenever anything was
+        // skipped. duplicate_item_indexes (positions within the SAME order toSave was sent in) is
+        // what lets this loop pair each toSave entry with its real created row instead of assuming
+        // data.created[i] lines up with toSave[i], which breaks the moment anything is skipped.
+        const skippedIdx = new Set(data.duplicate_item_indexes || []);
+        let createdCount = 0;
         toSave.forEach((t, i) => {
           const block = blocks[findBlockIndex(t.id)];
           if (!block) return;
+          if (skippedIdx.has(i)) return; // left unsaved -- still editable, not silently dropped
+          const row = data.created[createdCount++];
           block.saved = true;
           block.savedAt = Date.now();
-          block.dbId = data.created[i] && data.created[i].id; // removeBlock needs this to actually delete on Remove
+          block.dbId = row && row.id; // removeBlock needs this to actually delete on Remove
           existingRowsFor(block).push({ question: t.payload.question, chapter: t.payload.chapter, class: t.payload.class_ });
           const btn = document.getElementById('save-btn-' + t.id);
           if (btn) { btn.textContent = 'Saved'; btn.disabled = true; }
@@ -4000,17 +4023,17 @@
         });
         updateSummaryBar();
         clearDraftIfBatchFullySaved();
-        if (currentProcessedPdfId) {
-          currentPdfQuestionsExtracted += toSave.length;
+        if (currentProcessedPdfId && createdCount) {
+          currentPdfQuestionsExtracted += createdCount;
           fetch(`${API_BASE}/admin/pdf-mark-processed`, {
             method: 'POST',
             headers: authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ id: currentProcessedPdfId, status: 'completed', questions_extracted: currentPdfQuestionsExtracted })
           }).catch(() => {});
         }
-        let msg = `Saved ${toSave.length} question(s).`;
+        let msg = `Saved ${createdCount} question(s).`;
         if (skipped.length) msg += ` Skipped ${skipped.length} blank block(s).`;
-        if (dupCount) msg += ` ${dupCount} were exact duplicates of existing questions — saved anyway, delete the extras later.`;
+        if (data.skipped_duplicates) msg += ` Skipped ${data.skipped_duplicates} duplicate${data.skipped_duplicates === 1 ? '' : 's'} already in this ${mockMode ? 'mock' : 'paper'} -- not saved, still here to review.`;
         if (warnedCount) msg += ` ${warnedCount} were saved despite a similarity warning — worth a second look.`;
         alert(msg);
       } catch (e) {

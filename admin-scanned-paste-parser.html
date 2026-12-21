@@ -1163,6 +1163,13 @@
           if (!res.ok) { showStatus('Save failed: ' + await describeHttpError(res), true); return; }
           const data = await res.json();
           if (data.error) { showStatus('Save failed: ' + data.error, true); return; }
+          // The server's own duplicate-content check (source_tag+year+subject scoped) found an
+          // identical question already in this paper and skipped the insert -- data.created is
+          // empty, never an [object Object] or a crash on data.created[0] being undefined.
+          if (!data.created.length) {
+            showStatus('Skipped: this exact question already exists in this paper.', true);
+            return;
+          }
           markInserted(block, data.created[0].id);
           showStatus('Question saved to PYQ Bank.', false);
         }
@@ -1183,6 +1190,8 @@
     if (withText.length === 0) { showStatus('Nothing to save.', true); return; }
     const toInsert = withText.filter(b => !b.savedRowId);
     const toUpdate = withText.filter(b => b.savedRowId);
+    let insertedCount = toInsert.length; // overwritten below only for the PYQ branch, which can skip some
+    let dupSkipped = 0;
 
     try {
       let mockTestId = null;
@@ -1223,7 +1232,17 @@
           if (!res.ok) { showStatus('Save failed: ' + await describeHttpError(res), true); return; }
           const data = await res.json();
           if (data.error) { showStatus('Save failed: ' + data.error, true); return; }
-          toInsert.forEach((b, i) => markInserted(b, data.created[i].id));
+          // The server's own duplicate-content check can skip some items outright -- data.created
+          // only holds the ones actually inserted, so it's shorter than toInsert whenever anything
+          // was skipped. duplicate_item_indexes (positions within the SAME order `payload` was
+          // sent in) is what lets this loop pair each toInsert entry with its real created row
+          // instead of assuming data.created[i] lines up with toInsert[i]. insertedCount/dupSkipped
+          // feed the one final showStatus message below, not a separate call here.
+          const skippedIdx = new Set(data.duplicate_item_indexes || []);
+          let createdCount = 0;
+          toInsert.forEach((b, i) => { if (!skippedIdx.has(i)) markInserted(b, data.created[createdCount++].id); });
+          insertedCount = createdCount;
+          dupSkipped = data.skipped_duplicates || 0;
         }
       }
 
@@ -1245,10 +1264,11 @@
       }
 
       let msg = '';
-      if (toInsert.length) msg += `${toInsert.length} saved`;
+      if (insertedCount) msg += `${insertedCount} saved`;
       if (toUpdate.length) msg += (msg ? ', ' : '') + `${toUpdate.length} updated`;
       msg += ` (${destination === 'mocktest' ? 'Mock Test' : 'PYQ Bank'}).`;
       if (skipped) msg += ` Skipped ${skipped} blank block(s).`;
+      if (dupSkipped) msg += ` Skipped ${dupSkipped} duplicate${dupSkipped === 1 ? '' : 's'} already in this paper.`;
       showStatus(msg, false);
     } catch (e) {
       showStatus('Save failed -- check connection.', true);
