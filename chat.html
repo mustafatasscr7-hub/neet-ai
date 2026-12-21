@@ -1825,20 +1825,56 @@
     .chat-drop-overlay.active { display: flex; }
     body.light-mode .chat-drop-overlay { background: rgba(245,245,245,0.92) !important; color: #2f5fb0 !important; }
 
-    /* PDF viewer -- opened by clicking a sent/own PDF card (never in share mode, which never has
-       a signable reference to open). Mirrors showImageLightbox/showDiagramModal's own modal
-       pattern (fixed overlay + Escape-to-close), sized for a document instead of a photo. */
-    .pdf-viewer-box { background: #1e1e2e; border-radius: 12px; padding: 16px; width: min(94vw, 900px); height: min(90vh, 1100px); display: flex; flex-direction: column; }
-    body.light-mode .pdf-viewer-box { background: #fff !important; }
-    .pdf-viewer-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-shrink: 0; }
-    .pdf-viewer-title { margin: 0; color: #4f8ef7; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .pdf-viewer-close { background: none; border: none; color: #888; font-size: 20px; cursor: pointer; flex-shrink: 0; }
-    .pdf-viewer-body { flex: 1; min-height: 0; border-radius: 8px; overflow: hidden; background: #141420; display: flex; align-items: center; justify-content: center; }
-    body.light-mode .pdf-viewer-body { background: #f3f3f6 !important; }
-    .pdf-viewer-body iframe { width: 100%; height: 100%; border: none; }
-    .pdf-viewer-state { color: #999; font-size: 13px; text-align: center; padding: 20px; }
-    .pdf-viewer-state button { margin-top: 12px; background: #4f8ef7; border: none; color: #fff; font-size: 13px; padding: 7px 16px; border-radius: 7px; cursor: pointer; }
-    .pdf-viewer-state button:hover { background: #3b7de8; }
+    /* PDF side panel -- opened by clicking a sent/own PDF card or a composer card (never in
+       share mode, which never has a signable reference to open). Replaces an old iframe modal
+       that rendered nothing: the signed Supabase storage URL was put in an <iframe src>, but
+       vercel.json's CSP declares no frame-src/child-src, so framed content fell back to
+       default-src 'self' and a cross-origin PDF was blocked outright (a console CSP violation,
+       not a lost click handler -- the chip's onclick always fired). This panel never frames
+       anything: it fetches the same signed URL through pdf.js and draws pages on <canvas>, which
+       only needs connect-src (already allows the storage host) and a same-origin worker (already
+       allowed) -- no CSP change needed. */
+    .pdf-side-panel { width: 0; flex: 0 0 auto; overflow: hidden; display: flex; flex-direction: column; background: #161618; border-left: 1px solid #2a2a2e; height: 100%; transition: width 0.2s ease; }
+    .pdf-side-panel.open { width: 45%; }
+    .pdf-side-panel.open.expanded { width: 70%; }
+    body.light-mode .pdf-side-panel { background: #fafafb !important; border-color: #e2e2e8 !important; }
+    @media (max-width: 1000px) {
+      .pdf-side-panel { position: fixed; top: 0; right: 0; width: 100%; height: 100%; transform: translateX(100%); transition: transform 0.2s ease; z-index: 1250; border-left: none; }
+      .pdf-side-panel.open { transform: translateX(0); width: 100%; }
+      .pdf-side-panel.open.expanded { width: 100%; }
+    }
+    .pdf-panel-tabs { display: flex; align-items: center; gap: 2px; padding: 6px 6px 0; border-bottom: 1px solid #2a2a2e; flex-shrink: 0; overflow-x: auto; scrollbar-width: none; }
+    .pdf-panel-tabs::-webkit-scrollbar { display: none; }
+    body.light-mode .pdf-panel-tabs { border-color: #e2e2e8 !important; }
+    .pdf-panel-tab { display: flex; align-items: center; gap: 6px; max-width: 180px; padding: 7px 8px; background: transparent; border: none; border-bottom: 2px solid transparent; color: #9a9aa2; font-size: 12.5px; font-family: inherit; cursor: pointer; border-radius: 8px 8px 0 0; flex-shrink: 0; }
+    .pdf-panel-tab svg { width: 14px; height: 14px; flex-shrink: 0; }
+    .pdf-panel-tab-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pdf-panel-tab-close { background: transparent; border: none; color: inherit; cursor: pointer; width: 16px; height: 16px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; border-radius: 4px; font-size: 11px; padding: 0; opacity: 0.7; }
+    .pdf-panel-tab-close:hover { background: rgba(255,255,255,0.1); opacity: 1; }
+    .pdf-panel-tab.active { color: #ececec; border-bottom-color: #4f8ef7; background: rgba(79,142,247,0.06); }
+    body.light-mode .pdf-panel-tab { color: #78787f !important; }
+    body.light-mode .pdf-panel-tab.active { color: #1a1a1d !important; }
+    body.light-mode .pdf-panel-tab-close:hover { background: rgba(0,0,0,0.08) !important; }
+    .pdf-panel-tabs-spacer { flex: 1; min-width: 8px; }
+    .pdf-panel-expand-btn[aria-pressed="true"] { color: #4f8ef7; }
+    .pdf-panel-toolbar { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid #2a2a2e; flex-shrink: 0; gap: 10px; }
+    body.light-mode .pdf-panel-toolbar { border-color: #e2e2e8 !important; }
+    .pdf-panel-label { font-size: 12px; font-weight: 600; color: #8c8c92; letter-spacing: 0.02em; }
+    .pdf-panel-toolbar-right { display: flex; align-items: center; gap: 6px; }
+    .pdf-panel-zoom { background: transparent; border: 1px solid #343438; color: #ccc; font-size: 12px; font-family: inherit; border-radius: 6px; padding: 4px 6px; cursor: pointer; }
+    body.light-mode .pdf-panel-zoom { border-color: #dcdce2 !important; color: #333 !important; }
+    .pdf-panel-content { flex: 1; min-height: 0; position: relative; }
+    .pdf-panel-tab-content { display: none; width: 100%; height: 100%; overflow-y: auto; background: #d9d9dd; flex-direction: column; align-items: center; padding: 20px 0 40px; box-sizing: border-box; }
+    .pdf-panel-tab-content.active { display: flex; }
+    .pdf-panel-page { position: relative; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.25); margin-bottom: 16px; flex-shrink: 0; }
+    .pdf-panel-page canvas { display: block; }
+    .pdf-panel-page .textLayer { position: absolute; inset: 0; overflow: clip; line-height: 1; opacity: 1; }
+    .pdf-panel-page .textLayer span, .pdf-panel-page .textLayer br { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0 0; }
+    .pdf-panel-skeleton { width: min(600px, 80%); height: 70vh; background: linear-gradient(90deg, #e2e2e6 25%, #ececef 37%, #e2e2e6 63%); background-size: 400% 100%; animation: pdfPanelSkeleton 1.4s ease infinite; border-radius: 4px; margin-top: 20px; }
+    @keyframes pdfPanelSkeleton { 0% { background-position: 100% 50%; } 100% { background-position: 0 50%; } }
+    .pdf-panel-error { margin: auto; text-align: center; color: #444; font-size: 13px; padding: 20px; }
+    .pdf-panel-error button { margin-top: 12px; background: #4f8ef7; border: none; color: #fff; font-size: 13px; padding: 7px 16px; border-radius: 7px; cursor: pointer; font-family: inherit; }
+    .pdf-panel-error button:hover { background: #3b7de8; }
     .quoted-context-box { position: relative; width: fit-content; max-width: 220px; max-height: 92px; overflow: hidden; background: rgba(255,255,255,0.06); border-left: 2px solid #8a8a8a; border-radius: 10px; padding: 8px 22px 8px 10px; font-size: 12px; line-height: 1.45; color: #999; margin-bottom: 6px; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
     .quoted-context-box .quote-text { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; text-overflow: ellipsis; }
     .quoted-context-box .quote-dismiss { position: absolute; top: 4px; right: 5px; background: transparent; border: none; color: #666; cursor: pointer; font-size: 12px; line-height: 1; padding: 2px; opacity: 0.7; }
@@ -3480,12 +3516,23 @@ let selectedImages = [];
       chip.className = 'chat-pdf-chip';
       if (opts.status === 'uploading') chip.classList.add('chat-pdf-chip-uploading');
       if (opts.status === 'error') chip.classList.add('chat-pdf-chip-error');
-      if (opts.onClick) { chip.classList.add('chat-pdf-chip-clickable'); chip.onclick = opts.onClick; }
+      if (opts.onClick) {
+        chip.classList.add('chat-pdf-chip-clickable');
+        chip.onclick = opts.onClick;
+        // A plain <div> never gets Tab/Enter/Space for free -- buildActionsDiv-style buttons do,
+        // this card doesn't have that luxury since it also needs to not look like a button.
+        chip.tabIndex = 0;
+        chip.setAttribute('role', 'button');
+        chip.addEventListener('keydown', function(e) {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); opts.onClick(); }
+        });
+      }
 
       const fullName = opts.name || t('chat', 'pdfAttachment');
       const sizeStr = opts.size != null ? formatFileSize(opts.size) : '';
       // Full filename + size live here instead of on the card face (see the CSS comment).
       chip.title = sizeStr ? `${fullName} · ${sizeStr}` : fullName;
+      chip.setAttribute('aria-label', fullName);
 
       const thumb = document.createElement('div');
       thumb.className = 'chat-pdf-chip-thumb';
@@ -4243,7 +4290,10 @@ let selectedImages = [];
           status: selectedPDFRejectedReason ? 'error' : selectedPDFStatus,
           errorMessage: selectedPDFRejectedReason || undefined,
           pages: selectedPDFPages, pagesPending: selectedPDFMetaPending, thumbRef: selectedPDFThumbLocalUrl,
-          onRemove: removePdfAttachment
+          onRemove: removePdfAttachment,
+          // The local file itself, not yet uploaded -- opens straight from its data: URL so the
+          // preview works even before selectedPDFUploadPromise settles.
+          onClick: function() { openPdfPanelLocal(selectedPDF, selectedPDFName); }
         }));
       }
       // A rejected PDF must never be sendable -- see sendMessage's own early guard for the actual
@@ -6466,89 +6516,457 @@ let selectedImages = [];
       document.addEventListener('keydown', _imageLightboxEscHandler);
     }
 
-    // Viewer for a student's own sent PDF card (never shown in SHARE_MODE -- see addMessageRow's
-    // onClick gate, and _build_share_snapshot server-side for why a snapshot has no reference to
-    // open in the first place). Same three-close-paths pattern as showImageLightbox, sized for a
-    // document instead of a photo, using the browser's own built-in PDF viewer inside an iframe
-    // rather than shipping a PDF.js build of our own.
-    function _pdfViewerEscHandler(e) {
-      if (e.key === 'Escape') closePdfViewer();
+    // Claude-style document side panel -- opened by clicking a sent/own PDF card (never in
+    // SHARE_MODE, see addMessageRow's onClick gate) or a composer card (the local file, before
+    // upload). Replaces an old iframe-based modal that rendered nothing in production: it put the
+    // signed Supabase storage URL straight into an <iframe src>, but vercel.json's CSP declares
+    // no frame-src/child-src, so framed content fell back to default-src 'self' and silently
+    // blocked a cross-origin PDF (a console CSP violation, not a lost click handler -- the card's
+    // onclick/the old showPdfViewer call always fired). This panel never frames anything: pages
+    // are fetched through pdf.js (vendored, same loadPdfJsLib/dataUrlToBytes helpers as the
+    // composer's own thumbnail extraction) and drawn on <canvas>, which only needs connect-src
+    // (already allows the storage host) and a same-origin worker (already allowed) -- no CSP
+    // change required.
+    const PDF_PANEL_ZOOM_STEPS = [50, 75, 100, 125, 150, 200];
+    const PDF_PANEL_LOCAL_TAB_KEY = 'local-pdf';
+
+    let pdfPanelEl = null, pdfPanelTabsEl = null, pdfPanelContentEl = null;
+    let pdfPanelZoomSelectEl = null, pdfPanelExpandBtnEl = null, pdfPanelCloseBtnEl = null;
+    const pdfPanelTabs = new Map(); // key (chat-upload ref, or PDF_PANEL_LOCAL_TAB_KEY) -> tab state
+    let pdfPanelOrder = [];
+    let pdfPanelActiveKey = null;
+    let pdfPanelExpanded = false;
+    let pdfPanelOpenerEl = null; // whatever had focus before open, so close can return it
+
+    function _pdfPanelEscHandler(e) {
+      if (e.key === 'Escape') closePdfPanel();
     }
 
-    function closePdfViewer() {
-      const existing = document.getElementById('pdf-viewer-modal');
-      if (existing) existing.remove();
-      document.removeEventListener('keydown', _pdfViewerEscHandler);
+    function pdfPanelDisplayName(name) {
+      return truncateMiddle((name || t('chat', 'pdfAttachment')).replace(/\.pdf$/i, ''), 28);
     }
 
-    function showPdfViewer(ref, name) {
-      closePdfViewer();
+    function buildPdfPanelEl() {
+      const panel = document.createElement('div');
+      panel.className = 'pdf-side-panel';
+      panel.setAttribute('role', 'complementary');
+      panel.setAttribute('aria-label', t('chat', 'pdfAttachment'));
 
-      const modal = document.createElement('div');
-      modal.id = 'pdf-viewer-modal';
-      modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.75);z-index:1100;display:flex;align-items:center;justify-content:center;';
-      modal.onclick = function(e) { if (e.target === modal) closePdfViewer(); };
-
-      const box = document.createElement('div');
-      box.className = 'pdf-viewer-box';
-
-      const header = document.createElement('div');
-      header.className = 'pdf-viewer-header';
-      const title = document.createElement('h3');
-      title.className = 'pdf-viewer-title';
-      title.textContent = name || t('chat', 'pdfAttachment');
-      if (!name) title.setAttribute('data-i18n', 'chat.pdfAttachment');
-      header.appendChild(title);
+      const tabs = document.createElement('div');
+      tabs.className = 'pdf-panel-tabs';
+      tabs.setAttribute('role', 'tablist');
+      const spacer = document.createElement('div');
+      spacer.className = 'pdf-panel-tabs-spacer';
+      const expandBtn = document.createElement('button');
+      expandBtn.type = 'button';
+      expandBtn.className = 'action-btn pdf-panel-expand-btn';
+      expandBtn.title = t('chat', 'pdfPanelExpand');
+      expandBtn.setAttribute('aria-label', t('chat', 'pdfPanelExpand'));
+      expandBtn.setAttribute('aria-pressed', 'false');
+      expandBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
+      expandBtn.onclick = togglePdfPanelExpand;
       const closeBtn = document.createElement('button');
-      closeBtn.className = 'pdf-viewer-close';
-      closeBtn.textContent = '✕';
-      closeBtn.setAttribute('aria-label', 'Close');
-      closeBtn.onclick = closePdfViewer;
-      header.appendChild(closeBtn);
-      box.appendChild(header);
+      closeBtn.type = 'button';
+      closeBtn.className = 'action-btn';
+      closeBtn.title = t('chat', 'pdfPanelClose');
+      closeBtn.setAttribute('aria-label', t('chat', 'pdfPanelClose'));
+      closeBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+      closeBtn.onclick = closePdfPanel;
+      tabs.appendChild(spacer);
+      tabs.appendChild(expandBtn);
+      tabs.appendChild(closeBtn);
+      pdfPanelCloseBtnEl = closeBtn;
 
-      const body = document.createElement('div');
-      body.className = 'pdf-viewer-body';
-      box.appendChild(body);
+      const toolbar = document.createElement('div');
+      toolbar.className = 'pdf-panel-toolbar';
+      const label = document.createElement('span');
+      label.className = 'pdf-panel-label';
+      label.textContent = t('chat', 'pdfAttachment');
+      const right = document.createElement('div');
+      right.className = 'pdf-panel-toolbar-right';
+      const zoomSel = document.createElement('select');
+      zoomSel.className = 'pdf-panel-zoom';
+      zoomSel.setAttribute('aria-label', t('chat', 'pdfPanelZoomLabel'));
+      const fitOpt = document.createElement('option');
+      fitOpt.value = 'fit';
+      fitOpt.textContent = t('chat', 'pdfPanelFitWidth');
+      zoomSel.appendChild(fitOpt);
+      PDF_PANEL_ZOOM_STEPS.forEach(function(p) {
+        const o = document.createElement('option');
+        o.value = String(p);
+        o.textContent = p + '%';
+        zoomSel.appendChild(o);
+      });
+      zoomSel.onchange = function() {
+        if (zoomSel.value === 'fit') setPdfPanelZoom('fit', null);
+        else setPdfPanelZoom('percent', parseInt(zoomSel.value, 10));
+      };
+      const downloadBtn = document.createElement('button');
+      downloadBtn.type = 'button';
+      downloadBtn.className = 'action-btn';
+      downloadBtn.title = t('chat', 'pdfPanelDownload');
+      downloadBtn.setAttribute('aria-label', t('chat', 'pdfPanelDownload'));
+      downloadBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+      downloadBtn.onclick = downloadActivePdfPanelTab;
+      right.appendChild(zoomSel);
+      right.appendChild(downloadBtn);
+      toolbar.appendChild(label);
+      toolbar.appendChild(right);
 
-      modal.appendChild(box);
-      document.body.appendChild(modal);
-      document.addEventListener('keydown', _pdfViewerEscHandler);
+      const content = document.createElement('div');
+      content.className = 'pdf-panel-content';
 
-      // Re-signs on every open (resolveChatUpload's own cache skips the network call when an
-      // already-fetched URL still has >5 minutes left) rather than reusing whatever the sent
-      // card last showed, so a card opened long after the message was sent still gets a fresh,
-      // valid link instead of one that already expired while the tab sat open.
-      function load(force) {
-        body.innerHTML = '';
-        const loading = document.createElement('div');
-        loading.className = 'pdf-viewer-state';
-        loading.textContent = t('common', 'loading');
-        body.appendChild(loading);
-        resolveChatUpload(ref, force).then(function(url) {
-          if (!document.getElementById('pdf-viewer-modal')) return; // closed while this was in flight
-          body.innerHTML = '';
-          if (!url) {
-            const state = document.createElement('div');
-            state.className = 'pdf-viewer-state';
-            const msg = document.createElement('div');
-            msg.textContent = t('chat', 'pdfOpenFailed');
-            state.appendChild(msg);
-            const retryBtn = document.createElement('button');
-            retryBtn.textContent = t('chat', 'retry');
-            retryBtn.onclick = function() { load(true); };
-            state.appendChild(retryBtn);
-            body.appendChild(state);
-            return;
-          }
-          const iframe = document.createElement('iframe');
-          iframe.src = url;
-          iframe.title = name || t('chat', 'pdfAttachment');
-          body.appendChild(iframe);
-        });
-      }
-      load(false);
+      panel.appendChild(tabs);
+      panel.appendChild(toolbar);
+      panel.appendChild(content);
+      document.body.appendChild(panel);
+
+      pdfPanelEl = panel;
+      pdfPanelTabsEl = tabs;
+      pdfPanelContentEl = content;
+      pdfPanelZoomSelectEl = zoomSel;
+      pdfPanelExpandBtnEl = expandBtn;
     }
+
+    function renderPdfPanelTabs() {
+      Array.from(pdfPanelTabsEl.querySelectorAll('.pdf-panel-tab')).forEach(function(el) { el.remove(); });
+      const spacer = pdfPanelTabsEl.querySelector('.pdf-panel-tabs-spacer');
+      pdfPanelOrder.forEach(function(key) {
+        const tab = pdfPanelTabs.get(key);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pdf-panel-tab' + (key === pdfPanelActiveKey ? ' active' : '');
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-selected', key === pdfPanelActiveKey ? 'true' : 'false');
+        btn.title = tab.name || t('chat', 'pdfAttachment');
+        btn.innerHTML = CHAT_PDF_ICON_SVG;
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'pdf-panel-tab-name';
+        nameSpan.textContent = pdfPanelDisplayName(tab.name);
+        btn.appendChild(nameSpan);
+        const closeTabBtn = document.createElement('button');
+        closeTabBtn.type = 'button';
+        closeTabBtn.className = 'pdf-panel-tab-close';
+        closeTabBtn.textContent = '✕';
+        closeTabBtn.setAttribute('aria-label', t('chat', 'pdfPanelCloseTab'));
+        closeTabBtn.onclick = function(e) { e.stopPropagation(); closePdfPanelTab(key); };
+        btn.appendChild(closeTabBtn);
+        btn.onclick = function() { activatePdfPanelTab(key); };
+        pdfPanelTabsEl.insertBefore(btn, spacer);
+      });
+    }
+
+    function ensurePdfPanelReady() {
+      if (!pdfPanelEl) buildPdfPanelEl();
+      if (!pdfPanelEl.classList.contains('open')) {
+        pdfPanelOpenerEl = document.activeElement;
+        pdfPanelEl.classList.add('open');
+        document.addEventListener('keydown', _pdfPanelEscHandler);
+        // A keyboard user who just triggered this from a card shouldn't still be tabbing through
+        // the chat behind a panel that just covered (mobile) or narrowed (desktop) it.
+        setTimeout(function() { if (pdfPanelCloseBtnEl) pdfPanelCloseBtnEl.focus(); }, 0);
+      }
+    }
+
+    function createPdfPanelTab(key, kind, name, source) {
+      const contentEl = document.createElement('div');
+      contentEl.className = 'pdf-panel-tab-content';
+      pdfPanelContentEl.appendChild(contentEl);
+      return {
+        key: key, kind: kind, name: name, source: source, contentEl: contentEl,
+        pdfDoc: null, numPages: 0, pages: [], io: null,
+        zoomMode: 'fit', zoomPercent: 100, lastFitPercent: null,
+        loading: false, error: false, pendingPage: null
+      };
+    }
+
+    // ref: a chat-upload:// reference (see resolveChatUpload). opts.page: optionally scroll to a
+    // given page once loaded -- the hook a future "open at this page" link from an answer needs.
+    function openPdfPanel(ref, name, opts) {
+      ensurePdfPanelReady();
+      let tab = pdfPanelTabs.get(ref);
+      if (!tab) {
+        tab = createPdfPanelTab(ref, 'remote', name, ref);
+        pdfPanelTabs.set(ref, tab);
+        pdfPanelOrder.push(ref);
+      }
+      if (opts && opts.page) tab.pendingPage = opts.page;
+      activatePdfPanelTab(ref);
+    }
+
+    function openPdfPanelAtPage(ref, name, pageNumber) {
+      openPdfPanel(ref, name, { page: pageNumber });
+    }
+
+    // dataUrl: the composer's own selectedPDF (a data: URL, not yet uploaded) -- only one local
+    // file can ever be attached at a time, so re-opening replaces whatever this tab held before.
+    function openPdfPanelLocal(dataUrl, name) {
+      ensurePdfPanelReady();
+      let tab = pdfPanelTabs.get(PDF_PANEL_LOCAL_TAB_KEY);
+      if (tab) destroyPdfPanelTabDoc(tab);
+      tab = createPdfPanelTab(PDF_PANEL_LOCAL_TAB_KEY, 'local', name, dataUrl);
+      pdfPanelTabs.set(PDF_PANEL_LOCAL_TAB_KEY, tab);
+      if (pdfPanelOrder.indexOf(PDF_PANEL_LOCAL_TAB_KEY) === -1) pdfPanelOrder.push(PDF_PANEL_LOCAL_TAB_KEY);
+      activatePdfPanelTab(PDF_PANEL_LOCAL_TAB_KEY);
+    }
+
+    function activatePdfPanelTab(key) {
+      pdfPanelActiveKey = key;
+      pdfPanelTabs.forEach(function(tab, k) { tab.contentEl.classList.toggle('active', k === key); });
+      renderPdfPanelTabs();
+      const tab = pdfPanelTabs.get(key);
+      syncPdfPanelZoomUi(tab);
+      if (!tab.pdfDoc && !tab.loading && !tab.error) loadPdfPanelTabDocument(tab, false);
+      else if (tab.pendingPage) { scrollPdfPanelToPage(tab, tab.pendingPage); tab.pendingPage = null; }
+    }
+
+    function syncPdfPanelZoomUi(tab) {
+      pdfPanelZoomSelectEl.value = tab.zoomMode === 'fit' ? 'fit' : String(tab.zoomPercent);
+      const fitOpt = pdfPanelZoomSelectEl.querySelector('option[value="fit"]');
+      fitOpt.textContent = (tab.zoomMode === 'fit' && tab.lastFitPercent)
+        ? t('chat', 'pdfPanelFitWidth') + ' (' + tab.lastFitPercent + '%)'
+        : t('chat', 'pdfPanelFitWidth');
+    }
+
+    function renderPdfPanelLoadingState(tab) {
+      tab.contentEl.innerHTML = '';
+      const sk = document.createElement('div');
+      sk.className = 'pdf-panel-skeleton';
+      tab.contentEl.appendChild(sk);
+    }
+
+    function renderPdfPanelErrorState(tab) {
+      tab.contentEl.innerHTML = '';
+      const box = document.createElement('div');
+      box.className = 'pdf-panel-error';
+      const msg = document.createElement('div');
+      msg.textContent = t('chat', 'pdfOpenFailed');
+      box.appendChild(msg);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = t('chat', 'retry');
+      btn.onclick = function() { tab.error = false; loadPdfPanelTabDocument(tab, true); };
+      box.appendChild(btn);
+      tab.contentEl.appendChild(box);
+    }
+
+    // force=true re-requests a signed URL (a remote tab's link may have expired) -- tried
+    // automatically once on any failure before giving up and showing the error state, same
+    // "one retry, then surface it" rule the chat's own Storage/Gemini calls follow elsewhere.
+    async function loadPdfPanelTabDocument(tab, force) {
+      tab.loading = true; tab.error = false;
+      renderPdfPanelLoadingState(tab);
+      try {
+        const pdfjsLib = await loadPdfJsLib();
+        let doc;
+        if (tab.kind === 'remote') {
+          const url = await resolveChatUpload(tab.source, force);
+          if (!url) throw new Error('no-signed-url');
+          doc = await pdfjsLib.getDocument({ url: url }).promise;
+        } else {
+          doc = await pdfjsLib.getDocument({ data: dataUrlToBytes(tab.source) }).promise;
+        }
+        tab.pdfDoc = doc; tab.numPages = doc.numPages; tab.loading = false;
+        await buildPdfPanelPages(tab);
+        if (tab.pendingPage) { scrollPdfPanelToPage(tab, tab.pendingPage); tab.pendingPage = null; }
+      } catch (e) {
+        if (tab.kind === 'remote' && !force) return loadPdfPanelTabDocument(tab, true);
+        tab.loading = false;
+        tab.error = true;
+        renderPdfPanelErrorState(tab);
+      }
+    }
+
+    function pdfPanelScaleFor(tab, pageObj) {
+      if (tab.zoomMode === 'percent') return tab.zoomPercent / 100;
+      const base = pageObj.getViewport({ scale: 1 });
+      const available = Math.max(200, tab.contentEl.clientWidth - 40);
+      const scale = available / base.width;
+      tab.lastFitPercent = Math.round(scale * 100);
+      return scale;
+    }
+
+    function sizePdfPanelPlaceholders(tab) {
+      tab.pages.forEach(function(p) {
+        const viewport = p.pageObj.getViewport({ scale: pdfPanelScaleFor(tab, p.pageObj) });
+        p.viewport = viewport;
+        p.el.style.width = Math.round(viewport.width) + 'px';
+        p.el.style.height = Math.round(viewport.height) + 'px';
+      });
+      syncPdfPanelZoomUi(tab);
+    }
+
+    function attachPdfPanelObserver(tab) {
+      if (tab.io) tab.io.disconnect();
+      tab.io = new IntersectionObserver(function(entries) {
+        entries.forEach(function(entry) {
+          if (!entry.isIntersecting) return;
+          renderPdfPanelPage(tab, parseInt(entry.target.dataset.pageNum, 10) - 1);
+        });
+      }, { root: tab.contentEl, rootMargin: '400px 0px' });
+      tab.pages.forEach(function(p) { tab.io.observe(p.el); });
+    }
+
+    async function buildPdfPanelPages(tab) {
+      tab.contentEl.innerHTML = '';
+      tab.pages = [];
+      for (let i = 1; i <= tab.numPages; i++) {
+        const pageObj = await tab.pdfDoc.getPage(i);
+        const wrap = document.createElement('div');
+        wrap.className = 'pdf-panel-page';
+        wrap.dataset.pageNum = String(i);
+        const canvas = document.createElement('canvas');
+        wrap.appendChild(canvas);
+        const textLayerEl = document.createElement('div');
+        textLayerEl.className = 'textLayer';
+        wrap.appendChild(textLayerEl);
+        tab.contentEl.appendChild(wrap);
+        tab.pages.push({ pageObj: pageObj, el: wrap, canvas: canvas, textLayerEl: textLayerEl, rendered: false, rendering: false });
+      }
+      sizePdfPanelPlaceholders(tab);
+      attachPdfPanelObserver(tab);
+    }
+
+    // Re-sizes every page's placeholder for the current zoom and re-observes them, so pages
+    // already visible re-render (IntersectionObserver fires its callback immediately for a
+    // target that's already intersecting the moment it's (re-)observed) while off-screen pages
+    // stay lazy until actually scrolled into view, same as the first load.
+    function refitPdfPanelTab(tab) {
+      if (!tab.pdfDoc) return;
+      tab.pages.forEach(function(p) {
+        p.rendered = false; p.rendering = false;
+        p.canvas.getContext('2d').clearRect(0, 0, p.canvas.width, p.canvas.height);
+        p.textLayerEl.innerHTML = '';
+      });
+      sizePdfPanelPlaceholders(tab);
+      attachPdfPanelObserver(tab);
+    }
+
+    async function renderPdfPanelPage(tab, idx) {
+      const p = tab.pages[idx];
+      if (!p || p.rendered || p.rendering) return;
+      p.rendering = true;
+      const dpr = window.devicePixelRatio || 1;
+      const viewport = p.viewport;
+      p.canvas.width = Math.round(viewport.width * dpr);
+      p.canvas.height = Math.round(viewport.height * dpr);
+      p.canvas.style.width = Math.round(viewport.width) + 'px';
+      p.canvas.style.height = Math.round(viewport.height) + 'px';
+      const renderViewport = p.pageObj.getViewport({ scale: viewport.scale * dpr });
+      try {
+        await p.pageObj.render({ canvasContext: p.canvas.getContext('2d'), viewport: renderViewport }).promise;
+        p.rendered = true;
+        p.textLayerEl.style.width = Math.round(viewport.width) + 'px';
+        p.textLayerEl.style.height = Math.round(viewport.height) + 'px';
+        const pdfjsLib = await loadPdfJsLib();
+        const textLayer = new pdfjsLib.TextLayer({
+          textContentSource: p.pageObj.streamTextContent(),
+          container: p.textLayerEl,
+          viewport: viewport
+        });
+        await textLayer.render();
+      } catch (e) {
+        // A page that fails to render (an embedded font/CMap this slim vendored build doesn't
+        // carry) just stays blank -- same graceful degradation extractPdfPreview's thumbnail
+        // already relies on; the rest of the document still works.
+      }
+      p.rendering = false;
+    }
+
+    function scrollPdfPanelToPage(tab, pageNumber) {
+      const p = tab.pages[pageNumber - 1];
+      if (p) p.el.scrollIntoView({ block: 'start' });
+    }
+
+    function setPdfPanelZoom(mode, percent) {
+      const tab = pdfPanelTabs.get(pdfPanelActiveKey);
+      if (!tab || !tab.pdfDoc) return;
+      tab.zoomMode = mode;
+      if (mode === 'percent') tab.zoomPercent = percent;
+      refitPdfPanelTab(tab);
+    }
+
+    function togglePdfPanelExpand() {
+      pdfPanelExpanded = !pdfPanelExpanded;
+      pdfPanelEl.classList.toggle('expanded', pdfPanelExpanded);
+      pdfPanelExpandBtnEl.setAttribute('aria-pressed', pdfPanelExpanded ? 'true' : 'false');
+      // The panel's own width just started transitioning -- wait for it to settle before reading
+      // contentEl.clientWidth for Fit-width, or the computed scale is wrong by the time it's done.
+      setTimeout(function() {
+        pdfPanelTabs.forEach(function(tab) { if (tab.zoomMode === 'fit') refitPdfPanelTab(tab); });
+      }, 220);
+    }
+
+    function destroyPdfPanelTabDoc(tab) {
+      if (tab.io) { tab.io.disconnect(); tab.io = null; }
+      if (tab.pdfDoc) { tab.pdfDoc.destroy(); tab.pdfDoc = null; }
+    }
+
+    function closePdfPanelTab(key) {
+      const tab = pdfPanelTabs.get(key);
+      if (!tab) return;
+      destroyPdfPanelTabDoc(tab);
+      tab.contentEl.remove();
+      pdfPanelTabs.delete(key);
+      pdfPanelOrder = pdfPanelOrder.filter(function(k) { return k !== key; });
+      if (pdfPanelOrder.length === 0) { closePdfPanel(); return; }
+      if (pdfPanelActiveKey === key) activatePdfPanelTab(pdfPanelOrder[pdfPanelOrder.length - 1]);
+      else renderPdfPanelTabs();
+    }
+
+    function closePdfPanel() {
+      if (!pdfPanelEl || !pdfPanelEl.classList.contains('open')) return;
+      pdfPanelTabs.forEach(function(tab) { destroyPdfPanelTabDoc(tab); tab.contentEl.remove(); });
+      pdfPanelTabs.clear();
+      pdfPanelOrder = [];
+      pdfPanelActiveKey = null;
+      pdfPanelExpanded = false;
+      pdfPanelEl.classList.remove('open', 'expanded');
+      document.removeEventListener('keydown', _pdfPanelEscHandler);
+      renderPdfPanelTabs();
+      if (pdfPanelOpenerEl && pdfPanelOpenerEl.isConnected) pdfPanelOpenerEl.focus();
+      pdfPanelOpenerEl = null;
+    }
+
+    async function downloadActivePdfPanelTab() {
+      const tab = pdfPanelTabs.get(pdfPanelActiveKey);
+      if (!tab) return;
+      let blobUrl = null;
+      try {
+        let blob;
+        if (tab.kind === 'remote') {
+          const url = await resolveChatUpload(tab.source, false);
+          if (!url) return;
+          blob = await (await fetch(url)).blob();
+        } else {
+          blob = new Blob([dataUrlToBytes(tab.source)], { type: 'application/pdf' });
+        }
+        // A plain `a.href = <cross-origin signed url>` would have the browser ignore `download`
+        // entirely for a different-origin resource -- routing it through a same-origin blob: URL
+        // first is what actually makes the saved filename stick.
+        blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = /\.pdf$/i.test(tab.name || '') ? tab.name : (tab.name || t('chat', 'pdfAttachment')) + '.pdf';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } catch (e) {
+        // No feedback card for a failed download specifically -- same as every other silent-fail
+        // convenience action in this file (e.g. a failed Copy); the file is still viewable either way.
+      } finally {
+        if (blobUrl) setTimeout(function() { URL.revokeObjectURL(blobUrl); }, 4000);
+      }
+    }
+
+    let pdfPanelResizeTimer = null;
+    window.addEventListener('resize', function() {
+      if (!pdfPanelEl || !pdfPanelEl.classList.contains('open')) return;
+      clearTimeout(pdfPanelResizeTimer);
+      pdfPanelResizeTimer = setTimeout(function() {
+        pdfPanelTabs.forEach(function(tab) { if (tab.zoomMode === 'fit' && tab.pdfDoc) refitPdfPanelTab(tab); });
+      }, 150);
+    });
 
     // Collapsed to match the base RPC floor (server.py's DIAGRAM_MATCH_THRESHOLD) -- any match
     // at all, combined with VISUAL_INTENT: yes, now auto-embeds. There's no longer a distinct
@@ -7175,7 +7593,7 @@ let selectedImages = [];
         // PDF attachment card -- msgObj.pdfName is set synchronously at send time (before the
         // real Storage upload resolves, same idea as the images.data seeding above) so a fresh
         // PDF-only send shows this immediately; msgObj.pdf (the persisted ref) is what survives a
-        // reload and is what makes the card clickable (opens showPdfViewer, see below). A shared
+        // reload and is what makes the card clickable (opens openPdfPanel, see below). A shared
         // snapshot (SHARE_MODE) only ever carries hasPdf/pdfName/pdfPages, never msgObj.pdf or
         // pdfThumb (see _build_share_snapshot server-side) -- so its card renders here too, with
         // a page count when one was ever recorded, but no thumbnail, no onClick and nothing to
@@ -7184,7 +7602,7 @@ let selectedImages = [];
           contentWrapper.appendChild(buildPdfCardEl({
             name: msgObj.pdfName, size: msgObj.pdfSize, pages: msgObj.pdfPages,
             thumbRef: (!SHARE_MODE && msgObj.pdfThumb) ? msgObj.pdfThumb : undefined,
-            onClick: (!SHARE_MODE && msgObj.pdf) ? function() { showPdfViewer(msgObj.pdf, msgObj.pdfName); } : undefined
+            onClick: (!SHARE_MODE && msgObj.pdf) ? function() { openPdfPanel(msgObj.pdf, msgObj.pdfName); } : undefined
           }));
         }
         // A quoted "Ask about this" selection used to vanish the moment the message sent --
