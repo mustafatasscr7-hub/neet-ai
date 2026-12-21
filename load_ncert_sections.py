@@ -78,7 +78,9 @@ def main():
 
     in_path = Path(args.input_path)
     class_num, subject, chapter = parse_filename(in_path)
-    sections = parse_sections(in_path.read_text(encoding="utf-8"))
+    # utf-8-sig: strips a leading BOM if this manually-cleaned file was saved with one (common on
+    # Windows, rare on Mac) instead of leaving a literal U+FEFF in the parsed text.
+    sections = parse_sections(in_path.read_text(encoding="utf-8-sig"))
 
     print(f"Class: {class_num}  Subject: {subject}  Chapter: {chapter}")
     print(f"Parsed {len(sections)} sections:")
@@ -128,4 +130,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # See ncert_clean_manual.py's own __main__ guard: a Windows console's default codepage makes
+    # print() raise UnicodeEncodeError on non-ASCII chapter text; force UTF-8 stdout instead.
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

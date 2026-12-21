@@ -393,4 +393,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # See ncert_clean_manual.py's own __main__ guard: a Windows console's default codepage makes
+    # print() raise UnicodeEncodeError on non-ASCII chapter text; force UTF-8 stdout instead.
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

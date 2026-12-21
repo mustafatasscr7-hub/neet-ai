@@ -532,6 +532,7 @@ from process_mock_exam_vision import apply_vision_to_flagged_questions, MOCK_VIS
 from process_pyq_scanned import scan_scanned_pdf_bytes, estimate_scanned_pdf_cost, DEFAULT_MAX_PAGES as SCANNED_DEFAULT_MAX_PAGES
 from process_pyq_scanned_ocr import scan_ocr_pdf_bytes, start_ocr_job, get_ocr_job, ocr_job_is_live
 from utils.krutidev2unicode import kru2uni
+import ncert_clean_manual as ncert_clean_mod
 import ncert_ingest_core as ncert_ingest_core_mod
 import ncert_verify as ncert_verify_mod
 import load_ncert_section_keywords as ncert_kw_mod
@@ -20476,11 +20477,11 @@ def _apply_section_edit_action(sections: list, action: str, index, heading: str 
     if action == "save":
         if not (0 <= index < n):
             return None, "Invalid section index."
-        new_heading = (heading or "").strip()
+        new_heading = ncert_clean_mod.normalize_text(heading or "", collapse_newlines=True)
         if not new_heading:
             return None, "Heading is required."
         sections[index]["heading"] = new_heading
-        sections[index]["text"] = text or ""
+        sections[index]["text"] = ncert_clean_mod.normalize_text(text or "")
         sections[index].pop("keywords", None)  # stale once the text under it has changed
         return _renumber_sections(sections), None
 
@@ -20525,14 +20526,14 @@ def _apply_section_edit_action(sections: list, action: str, index, heading: str 
     # insert_above / insert_below -- index == n (one past the last section) is valid here, unlike
     # every action above: it means "append after the last section" (e.g. "Insert section below"
     # on the last row, or a persistent "Add section" button at the end of the list).
-    new_heading = (heading or "").strip()
+    new_heading = ncert_clean_mod.normalize_text(heading or "", collapse_newlines=True)
     if not new_heading:
         return None, "Heading is required for the new section."
     if not (0 <= index <= n):
         return None, "Invalid section index."
     insert_at = index if action == "insert_above" else index + 1
     insert_at = max(0, min(insert_at, len(sections)))
-    sections.insert(insert_at, {"heading": new_heading, "text": text or ""})
+    sections.insert(insert_at, {"heading": new_heading, "text": ncert_clean_mod.normalize_text(text or "")})
     return _renumber_sections(sections), None
 
 
@@ -20942,7 +20943,7 @@ def _sanitize_client_sections(
     _apply_section_edit_action/_write_chapter_sections_safely already follow."""
     cls = (body.get("class") or "").strip()
     subject = (body.get("subject") or "").strip()
-    chapter_title = (body.get("chapter_title") or "").strip()
+    chapter_title = ncert_clean_mod.normalize_text(body.get("chapter_title") or "", collapse_newlines=True)
     raw_sections = body.get("sections")
     if not chapter_title or not isinstance(raw_sections, list) or not raw_sections:
         return None, None, None, None, empty_error
@@ -20957,7 +20958,7 @@ def _sanitize_client_sections(
     for i, s in enumerate(raw_sections):
         if not isinstance(s, dict):
             return None, None, None, None, f"Section {i + 1} is malformed."
-        heading = (s.get("heading") or "").strip()
+        heading = ncert_clean_mod.normalize_text(s.get("heading") or "", collapse_newlines=True)
         if not heading:
             return None, None, None, None, f"Section {i + 1}: heading is required."
         raw_ordinal = s.get("ordinal")
@@ -20967,7 +20968,7 @@ def _sanitize_client_sections(
             if raw_ordinal in seen_ordinals:
                 return None, None, None, None, f"Duplicate ordinal {raw_ordinal} in the submitted sections."
             seen_ordinals.add(raw_ordinal)
-        text = s.get("text") or ""
+        text = ncert_clean_mod.normalize_text(s.get("text") or "")
         total_chars += len(heading) + len(text)
         if total_chars > NCERT_CONTENT_MAX_APPLY_SECTION_CHARS:
             return None, None, None, None, f"This chapter's edited text is too large to re-apply directly (over {NCERT_CONTENT_MAX_APPLY_SECTION_CHARS} characters).{too_large_suffix}"
@@ -21185,8 +21186,8 @@ async def admin_ncert_content_section(request: Request, _: None = Depends(verify
     cls = (body.get("class") or "").strip()
     subject = (body.get("subject") or "").strip()
     chapter = (body.get("chapter") or "").strip()
-    heading = (body.get("heading") or "").strip()
-    text = body.get("text") or ""
+    heading = ncert_clean_mod.normalize_text(body.get("heading") or "", collapse_newlines=True)
+    text = ncert_clean_mod.normalize_text(body.get("text") or "")
     ordinal = body.get("ordinal")
     regenerate_keywords = bool(body.get("regenerate_keywords"))
 

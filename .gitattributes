@@ -1,0 +1,6 @@
+# core.autocrlf is on for this repo's Windows checkouts, which otherwise lets Git rewrite line
+# endings in tracked text/data files on checkout/commit -- pin the NCERT pipeline's own data
+# files to LF so they read identically on Windows and Mac, and never let a PDF go through the
+# text/EOL filter at all.
+*.sql text eol=lf
+*.pdf binary

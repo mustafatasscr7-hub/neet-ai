@@ -248,8 +248,13 @@ def test_harmless_ligature():
     sections[0]["text"] = sections[0]["text"].replace("classification", "classiﬁcation", 1)
     verify = v.verify_text_coverage(pdf_bytes, sections)
     check("a ligature-only difference passes verification", verify["status"] == "PASS", verify)
+    # normalize_ws_quotes now expands ligatures itself (the cross-platform text-normalize fix), so
+    # the injected "classiﬁcation" ligature is already resolved before the paragraph diff runs --
+    # the two paragraphs come out byte-equal and are matched for free, with no difference entry at
+    # all, rather than reaching _classify_mismatch's own (now largely redundant for ligatures)
+    # "ligature or soft-hyphen difference" explainer.
     lig = by_type(verify["differences"], "ligature or soft-hyphen difference")
-    check("exactly one ligature difference, classified harmless", len(lig) == 1 and lig[0]["category"] == "harmless", verify["differences"])
+    check("no difference reported -- the ligature is already normalized away before diffing", len(lig) == 0, verify["differences"])
 
 
 def test_harmless_dash_quote():

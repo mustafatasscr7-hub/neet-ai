@@ -11,6 +11,7 @@ and prints a validation report against the source PDF's text layer (if
 import argparse
 import re
 import sys
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
@@ -60,12 +61,57 @@ def title_case(s: str) -> str:
     return " ".join(out)
 
 
+# Marks with no visual width that different OSes/browsers/clipboards inject inconsistently
+# (zero width space/joiners, word joiner, the BOM when it lands mid-string, soft hyphen). None of
+# these are Unicode whitespace (so the \s+ collapse below never touches them) and none carry
+# meaning on their own, so they are dropped outright rather than turned into a space.
+_INVISIBLE_RE = re.compile("[​‌‍⁠﻿­]")
+# Presentation-form ligatures a PDF's embedded font (or a browser's paste) can hand back as one
+# glyph instead of the plain letters -- expand them so stored text always has the plain letters,
+# regardless of which platform's font fallback produced the extraction/paste.
+_LIGATURE_EXPAND = {
+    "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl",
+}
+
+
+def normalize_text(s: str, *, collapse_newlines: bool = False) -> str:
+    """The one text normalizer every NCERT entry point (PDF extraction, the manual-paste CLI, and
+    the admin page's paste/edit endpoints in server.py) should run pasted/extracted text through,
+    so the stored text is identical regardless of OS, browser or PDF library. Conservative by
+    design: it only ever touches whitespace, line endings, invisible marks and ligature
+    presentation forms -- it never changes a content word, a number, a meaningful single space, or
+    (deliberately, unlike normalize_ws_quotes below) a quote or dash character: a hand-typed
+    figure/reaction line in the admin editor can use an en dash or curly quote on purpose, and
+    must come back byte-identical (see test_apply_stateless_preserves_figure_line_symbols_byte_identical
+    in test_admin_ncert_content.py).
+
+    collapse_newlines=True flattens the whole string to one line (headings, titles, and any other
+    field that should never contain a line break). False (the default) preserves "\n" as a
+    paragraph separator -- needed for the admin page's multi-paragraph section/chapter text -- and
+    only collapses horizontal whitespace runs (plain space, tab, NBSP, narrow NBSP and the other
+    Unicode space separators, which \\s already matches)."""
+    if not s:
+        return s
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = unicodedata.normalize("NFC", s)
+    for lig, expanded in _LIGATURE_EXPAND.items():
+        s = s.replace(lig, expanded)
+    s = _INVISIBLE_RE.sub("", s)
+    if collapse_newlines:
+        s = re.sub(r"\s+", " ", s)
+    else:
+        s = re.sub(r"[^\S\n]+", " ", s)
+        s = re.sub(r" *\n *", "\n", s)
+        s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
 def normalize_ws_quotes(s: str) -> str:
+    s = normalize_text(s, collapse_newlines=True)
     s = s.replace("’", "'").replace("‘", "'")
     s = s.replace("“", '"').replace("”", '"')
     s = s.replace("–", "-").replace("—", "-")
-    s = re.sub(r"\s+", " ", s)
-    return s.strip()
+    return s
 
 
 def is_junk_line(line: str) -> bool:
@@ -545,7 +591,10 @@ def main():
     args = ap.parse_args()
 
     in_path = Path(args.input_path)
-    raw_text = in_path.read_text(encoding="utf-8")
+    # utf-8-sig: a BOM-prefixed UTF-8 file (the common default when this is saved from Notepad or
+    # redirected output on Windows; Mac editors typically do not add one) would otherwise leave a
+    # literal U+FEFF at the very start of raw_text that plain "utf-8" decoding does not strip.
+    raw_text = in_path.read_text(encoding="utf-8-sig")
 
     pdf_doc = None
     if args.pdf:
@@ -578,4 +627,9 @@ def main():
 
 
 if __name__ == "__main__":
+    # A Windows console's default codepage (cp1252/cp850, not UTF-8) makes print() raise
+    # UnicodeEncodeError on any non-ASCII character this script prints (a Greek letter in a
+    # formula, a heading with an accent) -- force UTF-8 stdout so this runs the same on Windows
+    # as it already does on Mac/Linux's UTF-8 terminals.
+    sys.stdout.reconfigure(encoding="utf-8")
     main()
