@@ -251,10 +251,16 @@ app.add_middleware(_HSTSMiddleware)
 # Methods/headers scoped to what the frontend actually sends to this API (grepped across every
 # .html file) -- GET/POST/PATCH/DELETE for the real calls, OPTIONS because browsers need it for
 # the CORS preflight itself; Content-Type and X-Admin-Key (the admin tools' own auth header) are
-# the only two headers ever sent. expose_headers narrowed to X-Cache specifically -- the only
-# custom response header any frontend page actually reads (chat.html/pyqbank.html/
-# savedquestions.html/scoreboard.html all check res.headers.get('X-Cache')); everything else was
-# never consumed and a browser already exposes the CORS-safelisted headers by default regardless.
+# the only two headers ever sent. expose_headers narrowed to X-Cache and X-Chat-Status -- the only
+# custom response headers any frontend page actually reads (chat.html/pyqbank.html/
+# savedquestions.html/scoreboard.html check res.headers.get('X-Cache'); chat.html's /chat call also
+# reads X-Chat-Status, see _leading_chat_status_code); everything else was never consumed and a
+# browser already exposes the CORS-safelisted headers by default regardless. X-Chat-Status is a
+# genuinely cross-origin header (frontend on vercel.app, this API on railway.app) -- without this
+# entry, response.headers.get('X-Chat-Status') silently returns null in every real browser call
+# despite the header being sent, the exact same class of bug this file already hit once with
+# Authorization and X-Request-Id below (never visible in same-process tests, only in a real
+# cross-origin fetch).
 #
 # Authorization added after the fact -- the user_id/JWT-verification fix (a later commit) started
 # sending a real Bearer token on /chat, /solve, /title, /summarize-answer, /session/heartbeat and
@@ -288,7 +294,7 @@ app.add_middleware(
     # call, not just retries, so every cross-origin /chat call has failed preflight with
     # "Disallowed CORS headers" since that commit shipped.
     allow_headers=["Content-Type", "X-Admin-Key", "Authorization", "X-Device-Id", "X-Request-Id"],
-    expose_headers=["X-Cache"],
+    expose_headers=["X-Cache", "X-Chat-Status"],
 )
 
 # Request body size cap, enforced before any endpoint or pydantic parsing touches the bytes.
@@ -6325,6 +6331,63 @@ def _encode_pdf_file_info_marker(file_info_updates: dict) -> str:
     encoded = base64.b64encode(json.dumps(file_info_updates).encode("utf-8")).decode("ascii")
     return f"{PDF_FILE_INFO_MARKER_PREFIX}{encoded}{PDF_FILE_INFO_MARKER_SUFFIX}"
 
+# Leading status signal for a PDF/image doubt -- tells the client, before ANY byte of the /chat
+# response body arrives, that this turn is about to read an attached PDF and/or image through
+# Gemini (the slow part: Files API upload or a Storage fetch, then the vision call itself), so it
+# can show a status line ("Reading your PDF...") for that whole wait instead of a generic
+# thinking indicator.
+#
+# Unlike RUNNING_SUMMARY_MARKER_PREFIX/NCERT_SECTIONS_MARKER_PREFIX/PDF_FILE_INFO_MARKER_PREFIX
+# above, this is NOT a body trailer -- it is the plain HTTP response header named by
+# _CHAT_STATUS_HEADER, set on the /chat route's StreamingResponse itself, before the body starts
+# streaming at all. Those three stay body trailers because what they carry (a new running summary,
+# a verified NCERT quote, a refreshed Files API uri) is only known AFTER stream_response has
+# already generated the real answer -- a response header can't carry that, it has to be fixed
+# before the body generator even starts. This marker is the opposite: everything it needs (is a
+# PDF/image attached or active this turn) is known from the raw request alone, before
+# stream_response runs at all, so it has no need to ride the body and every reason not to --
+# chat.html's appendToFullText() treats the FIRST NUL byte it ever sees anywhere in the stream as
+# the start of a trailer and permanently stops appending anything after it to the rendered answer
+# (correct for a trailer, which is always last). A NUL-delimited marker at the HEAD of the stream
+# would trip that same logic immediately and swallow the entire real answer behind it in any
+# client that doesn't know to treat THIS specific marker as a special case -- including an old
+# (cached) chat.html tab still running during a deploy, and the mobile app, which doesn't parse
+# this at all yet. A response header has none of that risk: a client that doesn't know this header
+# simply never reads it, so it is genuinely invisible rather than merely "safely ignored after
+# being parsed" -- and it is available before the first body byte besides, which no body marker
+# could beat. See _leading_chat_status_code for how the value is computed, and the /chat route for
+# where it's attached; remember to also add any new header name here to expose_headers above, or a
+# real cross-origin browser call will silently never see it (response.headers.get returns null)
+# even though it's genuinely in the response -- the exact mistake this file already made once for
+# Authorization/X-Request-Id, see expose_headers' own comment.
+#
+# Allowed values (header absent entirely when neither applies this turn):
+#   reading_pdf    -- a PDF is attached fresh this turn, or still active via pdf_history
+#   looking_image  -- an image is attached fresh this turn, active via image_history, or this
+#                     message is a text correction of an earlier image answer (see
+#                     _detect_image_correction) that will re-fetch and re-examine it
+#   reading_files  -- both of the above at once
+_CHAT_STATUS_HEADER = "X-Chat-Status"
+
+def _leading_chat_status_code(text: str, history: list, images: list, pdf, pdf_history: list, image_history: list) -> Optional[str]:
+    """The value for `_CHAT_STATUS_HEADER` on this /chat call, or None for a plain text doubt with
+    no PDF/image involved at all. Mirrors stream_response's own `if images or image_history or pdf
+    or pdf_history:` branch condition (the actual Gemini-media gate) plus the one case that gate
+    doesn't cover by itself -- a pure text correction of an earlier image answer, which
+    _detect_image_correction resolves into a real image re-fetch inside stream_response before
+    that same branch runs. Deliberately computed here, in the route handler, from the raw request
+    fields alone (cheap and synchronous, no I/O) rather than inside stream_response itself, so it's
+    ready before the StreamingResponse -- and therefore the header -- is even constructed."""
+    has_pdf = bool(pdf or pdf_history)
+    has_image = bool(images or image_history or _detect_image_correction(text, history, images, pdf))
+    if has_pdf and has_image:
+        return "reading_files"
+    if has_pdf:
+        return "reading_pdf"
+    if has_image:
+        return "looking_image"
+    return None
+
 # The worst case this whole file's provider-routing logic can produce: every model option a given
 # request had has been exhausted and there's genuinely nothing left to answer with. Distinct from
 # Sentry's baseline auto-capture (point 1 above) two ways -- tagged/leveled so it's visually
@@ -9628,9 +9691,11 @@ async def chat(message: Message, request: Request, _: None = Depends(rate_limit(
     validate_doubt_length(message.text)
     await enforce_daily_budget(message.user_id, ip)
     await validate_pdf_limits(message.pdf, message.user_id)
+    chat_status_code = _leading_chat_status_code(message.text, message.history, message.images, message.pdf, message.pdf_history, message.image_history)
     return StreamingResponse(
        stream_response(message.text, message.history, message.images, message.pdf, message.answer_style, message.student_name, message.language, message.user_id, message.personalize, message.key_points, message.skip_cache, ip, message.running_summary, message.dropped_question, message.dropped_answer, message.pdf_history, message.pdf_name, message.pdf_ref, message.image_history),
-        media_type="text/plain"
+        media_type="text/plain",
+        headers={_CHAT_STATUS_HEADER: chat_status_code} if chat_status_code else None
     )
 
 _TITLE_MARKDOWN_RE = re.compile(r'[*_`#>~\[\]]+')

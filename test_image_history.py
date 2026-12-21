@@ -131,9 +131,38 @@ def test_answer_cache_skip_reason_covers_image_history():
           server._answer_cache_skip_reason([], None, [], "", False) is None)
 
 
+def test_leading_chat_status_code():
+    print("\n# the /chat route's X-Chat-Status header -- see _leading_chat_status_code -- must "
+          "match stream_response's own media-branch gate exactly, plus the image-correction case "
+          "that gate alone doesn't cover")
+    pdf_hist = [server.ChatPdfHistoryEntry(ref="chat-upload://u1/notes.pdf", name="notes.pdf")]
+    img_hist = [_entry("chat-upload://u1/a.jpg")]
+    check("no media at all -> None",
+          server._leading_chat_status_code("what is osmosis", [], [], None, [], []) is None)
+    check("fresh pdf only -> reading_pdf",
+          server._leading_chat_status_code("explain this", [], [], "base64pdfbytes", [], []) == "reading_pdf")
+    check("pdf_history only (pure follow-up, no fresh pdf) -> reading_pdf",
+          server._leading_chat_status_code("why", [], [], None, pdf_hist, []) == "reading_pdf")
+    check("fresh image only -> looking_image",
+          server._leading_chat_status_code("solve this", [], [_fresh()], None, [], []) == "looking_image")
+    check("image_history only (pure follow-up, no fresh image) -> looking_image",
+          server._leading_chat_status_code("explain step 3", [], [], None, [], img_hist) == "looking_image")
+    check("pdf and image together -> reading_files",
+          server._leading_chat_status_code("help with both", [], [_fresh()], "base64pdfbytes", [], []) == "reading_files")
+    correction_history = [
+        {"role": "user", "images": ["chat-upload://u1/old.jpg"]},
+        {"role": "ai", "text": "That's a monocot leaf."},
+    ]
+    check("text correction of an earlier image answer -> looking_image even with no fresh/history image",
+          server._leading_chat_status_code("no this is a dicot", correction_history, [], None, [], []) == "looking_image")
+    check("same correction history but a genuinely new question -> no false positive",
+          server._leading_chat_status_code("what is the krebs cycle", correction_history, [], None, [], []) is None)
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     test_answer_cache_skip_reason_covers_image_history()
+    test_leading_chat_status_code()
     test_correction_redirect_forwards_every_parameter()
     for fn in (test_resolve_chat_images_pure_followup_no_fresh_attachment, test_resolve_chat_images_missing_object_is_dropped_not_fatal,
                test_resolve_chat_images_fresh_always_kept_history_fills_remaining_room, test_resolve_chat_images_no_media_is_a_noop):

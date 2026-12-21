@@ -2072,7 +2072,11 @@
        until real new content actually arrives, so a failed/aborted retry always has something
        correct to fall back to instead of an empty bubble. */
     .message-bubble.regenerating { position: relative; opacity: 0.35; pointer-events: none; transition: opacity 0.15s ease; }
-    .inline-regen-spinner { display: flex; justify-content: center; padding: 16px 0; }
+    /* gap/align-items only matter once a .thinking-text sibling is added for a media status line
+       (see streamAIResponse's chatStatusCode handling) -- with just the orb alone (the common
+       case), a single flex child centers identically with or without these, so this is a no-op
+       change for every retry that isn't reading a PDF/image. */
+    .inline-regen-spinner { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 16px 0; }
     .version-nav { display: flex; align-items: center; gap: 2px; color: #777; user-select: none; }
     .version-nav-btn { background: transparent; border: none; color: #777; cursor: pointer; width: 18px; height: 18px; display: flex; align-items: center; justify-content: center; border-radius: 4px; font-size: 13px; line-height: 1; padding: 0; transition: background 0.15s ease, color 0.15s ease; }
     .version-nav-btn:hover:not(:disabled) { background: #1a1a1a; color: #ccc; }
@@ -11112,6 +11116,41 @@ function plainTextFromMarkdown(text) {
           focusMessageInput();
           sfbAfterStream(false);
           return;
+        }
+
+        // Leading status signal for a PDF/image doubt -- see server.py's own
+        // _leading_chat_status_code/_CHAT_STATUS_HEADER comment for why this rides a response
+        // header instead of a body marker. Read before the body is touched at all (the earliest
+        // point this could possibly be known), so it can override whatever generic phrase the
+        // typing indicator above started with -- including on a pure follow-up turn (no
+        // options.pdf/options.images this message, only pdf_history/image_history) and on Retry,
+        // neither of which the options.pdf/options.images check above ever covered. Absent
+        // entirely for a plain text doubt, so this is a no-op there.
+        const chatStatusCode = response.headers.get('X-Chat-Status');
+        const CHAT_STATUS_KEYS = { reading_pdf: 'mediaStatusPdf', looking_image: 'mediaStatusImage', reading_files: 'mediaStatusFiles' };
+        const chatStatusKey = chatStatusCode && CHAT_STATUS_KEYS[chatStatusCode];
+        if (chatStatusKey) {
+          if (typingRow) {
+            // Same "stop the cycling interval first" fix the SIMULATED_STREAM_MARKER/reconnecting
+            // handling below already needs -- it fires every 2s regardless and would otherwise
+            // stomp this text right back to a generic phrase on its next tick.
+            clearInterval(typingRow._thinkingInterval);
+            const thinkingTextEl = typingRow.querySelector('.thinking-text');
+            if (thinkingTextEl) {
+              thinkingTextEl.textContent = t('chat', chatStatusKey);
+              thinkingTextEl.classList.remove('reconnecting');
+            }
+          } else if (inlineSpinner) {
+            // Retry never had a text slot before (just the bare orb) -- added on demand here only,
+            // so a retry with no media status keeps its exact original spinner-only look.
+            let thinkingTextEl = inlineSpinner.querySelector('.thinking-text');
+            if (!thinkingTextEl) {
+              thinkingTextEl = document.createElement('span');
+              thinkingTextEl.className = 'thinking-text';
+              inlineSpinner.appendChild(thinkingTextEl);
+            }
+            thinkingTextEl.textContent = t('chat', chatStatusKey);
+          }
         }
 
         // Not created/cleared until the first real chunk arrives (see ensureAiRow below) --
