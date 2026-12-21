@@ -13,7 +13,6 @@ import anthropic
 import requests
 import httpx
 import openai
-import redis.asyncio as redis_asyncio
 from google import genai
 from google.genai import types as genai_types
 from google.genai import errors as genai_errors
@@ -171,14 +170,21 @@ async def lifespan(app: FastAPI):
     # its in-memory fallback, unchanged from before Redis existed. Short timeouts so a hung Redis
     # never adds real latency to a request; connection itself is lazy (redis-py opens it on first
     # command), so a bad REDIS_URL fails at the first real call, not here, and never blocks startup.
+    # The import itself is deferred to here (never at module load) so the app, and the test suite,
+    # run without the redis package installed when REDIS_URL isn't set.
     if REDIS_URL:
-        redis_client = redis_asyncio.from_url(
-            REDIS_URL,
-            socket_connect_timeout=_REDIS_CONNECT_TIMEOUT_SECONDS,
-            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
-            decode_responses=True,
-        )
-        _redis_rate_script = redis_client.register_script(_RATE_TAKE_SCRIPT)
+        try:
+            import redis.asyncio as redis_asyncio
+        except ImportError:
+            print("Redis package unavailable -- falling back to in-memory", flush=True)
+        else:
+            redis_client = redis_asyncio.from_url(
+                REDIS_URL,
+                socket_connect_timeout=_REDIS_CONNECT_TIMEOUT_SECONDS,
+                socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+                decode_responses=True,
+            )
+            _redis_rate_script = redis_client.register_script(_RATE_TAKE_SCRIPT)
     # See _warm_openai_embedding_connection's own comment (below openai_async_client's definition)
     # for why this exists -- runs before the `yield`, so it completes before uvicorn accepts any
     # real connection.

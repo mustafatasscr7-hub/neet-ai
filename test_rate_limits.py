@@ -10,6 +10,7 @@ httpx.MockTransport, the OTP send is stubbed, and the clock is a fake so windows
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import time as real_time
 import uuid
@@ -632,6 +633,27 @@ def test_cors(client):
     check("preflight 200 and x-device-id allowed", r.status_code == 200 and "x-device-id" in allowed, f"{r.status_code} {allowed}")
 
 
+def test_imports_and_limiter_work_without_redis_package():
+    """server.py must import, and the rate limiter / dup guard must still work on their
+    in-memory fallback, even when the redis package itself cannot be imported at all (not
+    just when REDIS_URL is unset) -- the real-world case this guards is "redis isn't
+    installed", which must never be fatal."""
+    script = (
+        "import sys\n"
+        "sys.modules['redis'] = None\n"
+        "sys.modules['redis.asyncio'] = None\n"
+        "import asyncio\n"
+        "import server\n"
+        "assert server.redis_client is None\n"
+        "assert asyncio.run(server._rate_take_async([('no-redis-test', 1000, 60)])) is None\n"
+        "assert asyncio.run(server._is_duplicate_chat_request('')) is False\n"
+        "print('OK')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], cwd=os.path.dirname(os.path.abspath(server.__file__)),
+                           capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0 and "OK" in proc.stdout, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     fake = FakeSupabase()
@@ -653,5 +675,6 @@ if __name__ == "__main__":
     test_chat_alternate_method(tc, fake)
     test_solve_alternate_method(tc, fake)
     test_cors(tc)
+    test_imports_and_limiter_work_without_redis_package()
     print(f"\nTOTAL: {len(_passed)} passed, {len(_failed)} failed")
     sys.exit(1 if _failed else 0)
