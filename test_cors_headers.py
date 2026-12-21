@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import conftest  # noqa: F401  -- sets dummy provider-key env vars before server.py's module load
 import server
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.testclient import TestClient
 
 _passed = []
 _failed = []
@@ -90,8 +91,33 @@ def test_headers_and_methods_allowed():
     check("OPTIONS is in allow_methods", "OPTIONS" in allowed_methods, str(kwargs["allow_methods"]))
 
 
+def test_chat_status_header_exposed():
+    """allow_headers (checked above) governs REQUEST headers; it says nothing about whether a
+    RESPONSE header a page reads via res.headers.get(...) is actually visible cross-origin -- that
+    is expose_headers' job alone, and server.py's X-Chat-Status comment already documents this
+    exact failure mode: without an expose_headers entry, response.headers.get('X-Chat-Status')
+    silently returns null in a real browser even though the header is genuinely in the response.
+    Drives a real request through the whole ASGI app (including CORSMiddleware) with an Origin
+    header, the same way a real cross-origin browser call would, and reads the actual
+    Access-Control-Expose-Headers response header back -- not just the static config. Uses a
+    too-long doubt (413) so this is a real end-to-end /chat call that never reaches Supabase or a
+    model provider: validate_doubt_length rejects it before either of those run."""
+    print("\n# A real cross-origin /chat response exposes X-Chat-Status")
+    client = TestClient(server.app)
+    resp = client.post(
+        "/chat",
+        json={"text": "x" * (server.MAX_DOUBT_LENGTH + 1), "history": []},
+        headers={"Origin": "https://neet-ai-jet.vercel.app"},
+    )
+    check("doubt-too-long request actually reached the app (sanity check)", resp.status_code == 413, str(resp.status_code))
+    exposed = resp.headers.get("access-control-expose-headers", "")
+    check("Access-Control-Expose-Headers is present on a real cross-origin /chat response", bool(exposed), str(dict(resp.headers)))
+    check("Access-Control-Expose-Headers contains X-Chat-Status", "x-chat-status" in exposed.lower(), exposed)
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     test_headers_and_methods_allowed()
+    test_chat_status_header_exposed()
     print(f"\nTOTAL: {len(_passed)} passed, {len(_failed)} failed")
     sys.exit(1 if _failed else 0)
