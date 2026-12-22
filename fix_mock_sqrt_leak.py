@@ -20,7 +20,7 @@ import server
 from process_mock_exam_vision import _normalize_sqrt_leak
 
 URL = server.SUPABASE_URL
-HEADERS = {"apikey": server.SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {server.SUPABASE_SERVICE_KEY}"}
+HEADERS = {"apikey": server.SUPABASE_SERVICE_KEY}
 TEXT_FIELDS = ("question", "option_a", "option_b", "option_c", "option_d")
 
 

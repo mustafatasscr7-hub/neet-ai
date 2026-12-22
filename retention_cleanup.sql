@@ -240,7 +240,7 @@ begin
     foreach v_name in array v_names loop
       perform net.http_delete(
         url := rtrim(v_url, '/') || '/storage/v1/object/chat-uploads/' || v_name,
-        headers := jsonb_build_object('apikey', v_key, 'Authorization', 'Bearer ' || v_key),
+        headers := jsonb_build_object('apikey', v_key),
         timeout_milliseconds := 10000
       );
     end loop;

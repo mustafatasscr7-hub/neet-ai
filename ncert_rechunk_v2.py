@@ -668,7 +668,6 @@ def run_chapters(load: bool, resume: bool = True):
         client = openai.OpenAI(api_key=openai_key)
         headers = {
             "apikey": supabase_service_key,
-            "Authorization": f"Bearer {supabase_service_key}",
             "Content-Type": "application/json",
             "Prefer": "resolution=merge-duplicates",
         }

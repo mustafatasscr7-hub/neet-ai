@@ -42,7 +42,7 @@ KEYWORDS_SYSTEM = (
 
 
 def fetch_sections():
-    headers = {"apikey": SERVICE_KEY, "Authorization": f"Bearer {SERVICE_KEY}"}
+    headers = {"apikey": SERVICE_KEY}
     resp = requests.get(
         f"{SUPABASE_URL}/rest/v1/ncert_sections", headers=headers,
         params={"select": "id,chapter,heading,text,keywords", "order": "chapter,ordinal"},
@@ -62,7 +62,7 @@ def generate_keywords(client, heading: str, text: str) -> str:
 
 def write_keywords(section_id: int, keywords: str):
     headers = {
-        "apikey": SERVICE_KEY, "Authorization": f"Bearer {SERVICE_KEY}",
+        "apikey": SERVICE_KEY,
         "Content-Type": "application/json", "Prefer": "return=minimal",
     }
     resp = requests.patch(

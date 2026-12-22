@@ -26,7 +26,7 @@ PAGE_SIZE = 1000
 
 
 def fetch_all_sections():
-    headers = {"apikey": SERVICE_KEY, "Authorization": f"Bearer {SERVICE_KEY}"}
+    headers = {"apikey": SERVICE_KEY}
     rows = []
     offset = 0
     while True:

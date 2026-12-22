@@ -18,7 +18,7 @@ import httpx
 import server
 
 URL = server.SUPABASE_URL
-HEADERS = {"apikey": server.SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {server.SUPABASE_SERVICE_KEY}"}
+HEADERS = {"apikey": server.SUPABASE_SERVICE_KEY}
 BUCKET = server.CHAT_UPLOADS_BUCKET
 
 

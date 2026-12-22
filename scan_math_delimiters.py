@@ -27,7 +27,7 @@ from question_math_repair import has_unbalanced_math, repair_math_delimiters
 # Normally created by server.py's FastAPI lifespan, which doesn't run for a standalone script.
 server.async_client = httpx.AsyncClient()
 
-H = {"apikey": server.SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {server.SUPABASE_SERVICE_KEY}"}
+H = {"apikey": server.SUPABASE_SERVICE_KEY}
 URL = server.SUPABASE_URL
 TEXT_FIELDS = ("question", "option_a", "option_b", "option_c", "option_d")
 SELECT = "id,mock_name,mock_position,source," + ",".join(TEXT_FIELDS)

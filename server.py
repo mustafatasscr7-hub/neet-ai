@@ -2060,10 +2060,20 @@ async def _check_otp_limits(phone: str, ip: str):
     if blocked:
         raise HTTPException(status_code=429, detail=RATE_LIMIT_DETAIL)
 
-ADMIN_HEADERS = {
-    "apikey": SUPABASE_SERVICE_KEY,
-    "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"
-}
+# Supabase's newer "sb_secret_..." key format (unlike the legacy service_role JWT it will
+# eventually replace) is rejected outright if it is ever sent as Authorization: Bearer -- apikey
+# alone is both necessary and sufficient for service-role access to REST/Storage/RPC, so every
+# server-side call authenticated with SUPABASE_SERVICE_KEY goes through this one helper instead
+# of building its own header dict, to keep that one fact true everywhere at once. This has no
+# effect on a USER's own "Authorization: Bearer <their access token>" headers elsewhere in this
+# file -- those are a completely different credential and are untouched by this.
+def service_headers(extra: Optional[dict] = None) -> dict:
+    headers = {"apikey": SUPABASE_SERVICE_KEY, "Content-Type": "application/json"}
+    if extra:
+        headers.update(extra)
+    return headers
+
+ADMIN_HEADERS = service_headers()
 
 # ---------- Daily AI usage budget (per-user, rolling 24h cooldown from when the limit is hit) ----------
 from datetime import datetime, timezone, timedelta, date
@@ -3077,10 +3087,7 @@ async def get_embedding(text: str):
     question_hash = hashlib.sha256(text.encode()).hexdigest()
     # Service-role key: embedding_cache has RLS with no anon INSERT policy, so writes
     # via the anon key were silently rejected (401) — reads worked, writes never did.
-    headers = {
-        "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"
-    }
+    headers = service_headers()
 
     cache_resp = await async_client.get(
         f"{SUPABASE_URL}/rest/v1/embedding_cache?question_hash=eq.{question_hash}&select=embedding",
@@ -3635,11 +3642,7 @@ async def search_ncert(query: str, limit: int = 3, stats: dict = None):
     # function does, server-side. Both RPCs below run as their own SECURITY DEFINER regardless of
     # caller (typical for a Supabase RPC), so this switch is defense-in-depth rather than the only
     # thing keeping retrieval working -- confirmed live post-lockdown either way, not assumed.
-    headers = {
-        "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
-        "Content-Type": "application/json"
-    }
+    headers = service_headers()
     language = _detect_query_language(query)
     if stats is not None:
         stats["language"] = language
@@ -3755,11 +3758,7 @@ async def search_ncert_v2(query: str, limit: int = 3, stats: dict = None):
     served the request without re-deriving it."""
     if not NCERT_V2_ENABLED:
         return []
-    headers = {
-        "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
-        "Content-Type": "application/json"
-    }
+    headers = service_headers()
     try:
         embedding = await get_embedding(query)
         response = await async_client.post(
@@ -4973,11 +4972,7 @@ async def search_pyq(query: str, limit: int = 5, chapter: str = ""):
     # 09-20) -- this function's own direct pyq reads (_backfill_pyq_chapters, the chapter-fallback
     # lookup below) needed switching regardless of whether match_pyq itself (an RPC, typically
     # SECURITY DEFINER and so unaffected by SELECT policy either way) would have kept working.
-    headers = {
-        "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
-        "Content-Type": "application/json"
-    }
+    headers = service_headers()
     # chat.html's PYQ button sends `query` as buildPyqSearchQuery's own "{studentText} — {chapter}"
     # concatenation (chapter copied verbatim from the answer's own citation line, never typed by
     # the student) -- confirmed live this was inflating the merge-variant retry below to 11-17
@@ -5124,7 +5119,7 @@ async def fetch_student_mistake_rows(user_id: str) -> list:
     # Uses the service-role key deliberately: this table is RLS-scoped to the authenticated
     # owner, and this request is made server-side on the student's behalf (already filtered to
     # their own user_id below), not through their session.
-    headers = {"apikey": SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"}
+    headers = service_headers()
     try:
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/saved_questions",
@@ -5150,7 +5145,7 @@ async def fetch_mock_wrong_rows(user_id: str) -> list:
     questions) since that's already far more than 60 days of real usage would ever produce."""
     if not user_id:
         return []
-    headers = {"apikey": SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"}
+    headers = service_headers()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
     try:
         resp = await async_client.get(
@@ -5435,7 +5430,7 @@ async def fetch_recent_doubt_rows(user_id: str) -> list:
     only -- compute_doubt_scores turns this into per-chapter counts/scores."""
     if not user_id:
         return []
-    headers = {"apikey": SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"}
+    headers = service_headers()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=DOUBT_SUGGESTION_LOOKBACK_DAYS)).isoformat()
     try:
         resp = await async_client.get(
@@ -7438,7 +7433,7 @@ ANSWER_CACHE_PROMPT_VERSION = ANSWER_CACHE_FORMAT_TAG + "-" + hashlib.sha256("\x
     SYSTEM_PROMPT, SYSTEM_PROMPT_NO_CLARIFY, CONCISE_STYLE_CONTEXT, HINDI_LANG_CONTEXT, HINGLISH_GUARD,
     MNEMONIC_QUALITY_GUARD, INERT_PAIR_GUARD, MCQ_AMBIGUOUS_GUARD,
 ]).encode()).hexdigest()[:10]
-_ANSWER_CACHE_HEADERS = {"apikey": SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"}
+_ANSWER_CACHE_HEADERS = service_headers()
 
 def _answer_cache_language(language: str) -> str:
     return "hi" if language == "hi" else "en"
@@ -9279,10 +9274,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
         print(f"STREAMING ERROR: {e}")
         yield _error_stream_chunk(language)
 
-SOLVE_CACHE_HEADERS = {
-    "apikey": SUPABASE_SERVICE_KEY,
-    "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"
-}
+SOLVE_CACHE_HEADERS = service_headers()
 
 async def get_cached_pyq_solution(pyq_id: str, language: str):
     """A PYQ's correct solution never changes once generated, so it's cached forever, keyed on
@@ -11180,10 +11172,7 @@ async def _sample_random_mock_questions() -> list:
     """Random full mock: 90 Biology + 45 Physics + 45 Chemistry from active pyq rows. Raises if a
     fetch comes back as anything but a list of rows."""
     import random
-    headers = {
-        "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"
-    }
+    headers = service_headers()
     # is_active=eq.true was missing here -- every other student-facing pyq query (pyqbank.html's
     # chapter browser, etc.) already filters on it, but this random-sample endpoint didn't, so a
     # question deactivated for a report (see /report-question) could still be handed out in a
@@ -11245,7 +11234,7 @@ async def get_available_mock_tests(user_id: str = "", verified_user_id: str = De
             # their own user_id below) -- same justification as fetch_student_mistake_rows() above.
             taken_resp = await async_client.get(
                 f"{SUPABASE_URL}/rest/v1/mock_results",
-                headers={"apikey": SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"},
+                headers=service_headers(),
                 params={
                     "user_id": f"eq.{user_id}",
                     "mock_test_id": "not.is.null",
@@ -11383,10 +11372,7 @@ async def get_pyq_chapters(subject: str, _: None = Depends(rate_limit(30, 60))):
         # -> 09-20) -- this was one of several server.py readers still on the anon key even though
         # nothing about it required anon access specifically. See the pyq RLS lockdown migration
         # for the full list of readers switched at the same time.
-        headers = {
-            "apikey": SUPABASE_SERVICE_KEY,
-            "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"
-        }
+        headers = service_headers()
         # total: a plain exact count (same query pyqbank.html's own showSubjects/showClasses used
         # to run directly against Supabase before being routed through this endpoint) -- NOT
         # derived from summing the chapter counts below, since a row can have is_active=true with
@@ -11472,10 +11458,7 @@ async def pyq_browse(subject: str, chapter: str, year: int = None, limit: int = 
     if offset < 0:
         return {"error": "offset must be >= 0"}
     try:
-        headers = {
-            "apikey": SUPABASE_SERVICE_KEY,
-            "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"
-        }
+        headers = service_headers()
         params = {
             "subject": f"eq.{subject}",
             "chapter": f"eq.{chapter}",
@@ -11525,10 +11508,7 @@ async def _sample_personalised_questions(selections: list, requested_count) -> t
     # Service-role key: pyq's own anon SELECT policy was removed (scraping audit, 2026-09-19
     # -> 09-20) -- this was left on the anon key when the count/select trim above shipped
     # (RLS was still open at the time), switched now along with every other server.py reader.
-    headers = {
-        "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"
-    }
+    headers = service_headers()
     pool = []
     seen_subjects = set()
     for sel in selections:
@@ -11581,10 +11561,7 @@ async def get_personalised_catalog(subject: str):
     try:
         # Service-role key: personalised_test_sets' anon SELECT policy was removed (scraping
         # audit, 2026-09-19) -- no frontend page reads this table directly, only this endpoint.
-        headers = {
-            "apikey": SUPABASE_SERVICE_KEY,
-            "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"
-        }
+        headers = service_headers()
         # await async_client, not the blocking http_requests -- noticed directly adjacent to
         # start_personalised_catalog_test's own identical fix (rate-limiter audit, 2026-09-20),
         # same class of bug, same one-line fix.
@@ -11611,10 +11588,7 @@ async def _catalog_test_questions(subject: str, test_number: int, select: str):
     # intentionally separate, parked decision at the time, since pyqbank.html read it directly
     # too) -- now that pyq's anon SELECT has also been removed (2026-09-20), both use the same
     # headers, so the separate pyq_headers variable this used to need is gone.
-    headers = {
-        "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"
-    }
+    headers = service_headers()
     # await async_client, not the blocking http_requests (sync `requests`) both of these used
     # to call -- same class of bug as /pyq-chapters and /personalised-test-questions' own
     # fixes (rate-limiter audit, 2026-09-20): a blocking call inside an async def handler ties
@@ -16061,11 +16035,7 @@ async def admin_pyq_diagram_upload(body: DiagramUploadRequest, _: None = Depends
     try:
         response = http_requests.post(
             f"{SUPABASE_URL}/storage/v1/object/Q-Daigrams-BIO/{path}",
-            headers={
-                "apikey": SUPABASE_SERVICE_KEY,
-                "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
-                "Content-Type": body.media_type
-            },
+            headers=service_headers({"Content-Type": body.media_type}),
             data=file_bytes
         )
         if response.status_code >= 400:
@@ -16096,11 +16066,7 @@ async def admin_diagram_upload(body: DiagramUploadRequest, _: None = Depends(ver
     try:
         response = http_requests.post(
             f"{SUPABASE_URL}/storage/v1/object/{DIAGRAMS_BUCKET}/{path}",
-            headers={
-                "apikey": SUPABASE_SERVICE_KEY,
-                "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
-                "Content-Type": body.media_type
-            },
+            headers=service_headers({"Content-Type": body.media_type}),
             data=file_bytes
         )
         if response.status_code >= 400:

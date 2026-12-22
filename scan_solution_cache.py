@@ -38,7 +38,7 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
-H = {"apikey": server.SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {server.SUPABASE_SERVICE_KEY}"}
+H = {"apikey": server.SUPABASE_SERVICE_KEY}
 URL = server.SUPABASE_URL
 
 # Rough token estimates for the cost preview -- ~4 chars/token, Gemini bills ~258 tokens per image.

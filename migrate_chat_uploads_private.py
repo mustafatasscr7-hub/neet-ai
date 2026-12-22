@@ -30,7 +30,7 @@ import httpx
 import server
 
 URL = server.SUPABASE_URL
-HEADERS = {"apikey": server.SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {server.SUPABASE_SERVICE_KEY}"}
+HEADERS = {"apikey": server.SUPABASE_SERVICE_KEY}
 PUBLIC_BUCKET = server.DIAGRAMS_BUCKET
 PRIVATE_BUCKET = server.CHAT_UPLOADS_BUCKET
 PUBLIC_KEY_RE = re.compile(rf"chat-uploads/(?:(?P<uid>{server._CHAT_UPLOAD_UUID})/)?(?P<pdfs>pdfs/)?(?P<hex>[0-9a-f]{{32}})\.(?P<ext>jpg|jpeg|png|webp|gif|pdf)")

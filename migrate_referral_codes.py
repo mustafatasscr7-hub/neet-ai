@@ -15,7 +15,7 @@ import server
 
 async def main():
     server.async_client = httpx.AsyncClient()
-    headers = {"apikey": server.SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {server.SUPABASE_SERVICE_KEY}"}
+    headers = {"apikey": server.SUPABASE_SERVICE_KEY}
 
     resp = await server.async_client.get(
         f"{server.SUPABASE_URL}/auth/v1/admin/users", headers=headers, params={"per_page": 200}

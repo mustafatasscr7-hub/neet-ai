@@ -1337,7 +1337,6 @@ def scan_mock_test_pdf(pdf_bytes, ranges, max_workers=3):
 def insert_question(q, subject="Biology"):
     headers = {
         "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json"
     }
     payload = {

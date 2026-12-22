@@ -48,7 +48,6 @@ def upload_chunk(content, subject, class_num, filename):
     embedding = get_embedding(content)
     headers = {
         "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json"
     }
     data = {

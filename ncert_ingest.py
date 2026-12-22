@@ -128,7 +128,7 @@ def write_chapter_log(supabase_url, service_key, cls, subj, chapter_title, sourc
     fails the chapter's own load.
 
     verify: the dict ncert_verify.verify_text_coverage returned for this chapter, or None."""
-    headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}", "Content-Type": "application/json"}
+    headers = {"apikey": service_key, "Content-Type": "application/json"}
     row = {
         "class": cls, "subject": subj, "chapter": chapter_title, "source": source,
         "keywords_cost_usd": round(cost, 6), "model_calls": model_calls, "model": model,
@@ -149,7 +149,7 @@ def write_chapter_log(supabase_url, service_key, cls, subj, chapter_title, sourc
 
 def write_sections(supabase_url, service_key, cls, subj, chapter_title, sections):
     headers = {
-        "apikey": service_key, "Authorization": f"Bearer {service_key}",
+        "apikey": service_key,
         "Content-Type": "application/json",
         "Prefer": "resolution=merge-duplicates,return=minimal",
     }
@@ -167,7 +167,7 @@ def write_sections(supabase_url, service_key, cls, subj, chapter_title, sections
     )
     resp.raise_for_status()
 
-    get_headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}"}
+    get_headers = {"apikey": service_key}
     resp2 = requests.get(
         f"{supabase_url}/rest/v1/ncert_sections", headers=get_headers,
         params={
@@ -235,7 +235,7 @@ def main():
     existing = set()
     if supabase_url and service_key:
         try:
-            existing = fetch_existing_chapters(supabase_url, {"apikey": service_key, "Authorization": f"Bearer {service_key}"})
+            existing = fetch_existing_chapters(supabase_url, {"apikey": service_key})
         except Exception as e:
             print(f"Warning: could not fetch existing ncert_sections for the skip-check: {e}", file=sys.stderr)
     else:

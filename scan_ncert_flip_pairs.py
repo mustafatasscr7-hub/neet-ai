@@ -81,7 +81,7 @@ def rank(rows: list, errata: list, limit: int) -> list:
 def fetch_hindi_chunks() -> list:
     load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
     url, key = os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"]
-    headers = {"apikey": key, "Authorization": f"Bearer {key}"}
+    headers = {"apikey": key}
     rows, page = [], 1000
     with httpx.Client(timeout=60) as client:
         while True:
