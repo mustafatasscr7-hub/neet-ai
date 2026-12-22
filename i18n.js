@@ -1290,7 +1290,8 @@ const TRANSLATIONS = {
       statusCorrect: 'Correct (+4)',
       statusWrong: 'Wrong (-1)',
       statusSkipped: 'Skipped (0)',
-      lateSubmission: 'Submitted after the time limit.'
+      lateSubmission: 'Submitted after the time limit.',
+      resultNotSaved: 'This result could not be saved. It will not appear in your history or the scoreboard. Please take the test again.'
     },
     hi: {
       scoreboardBtn: 'स्कोरबोर्ड',
@@ -1305,7 +1306,8 @@ const TRANSLATIONS = {
       statusCorrect: 'सही (+4)',
       statusWrong: 'गलत (-1)',
       statusSkipped: 'छोड़ा गया (0)',
-      lateSubmission: 'समय सीमा के बाद जमा किया गया।'
+      lateSubmission: 'समय सीमा के बाद जमा किया गया।',
+      resultNotSaved: 'यह परिणाम सेव नहीं हो सका। यह आपके इतिहास या स्कोरबोर्ड में नहीं दिखेगा। कृपया टेस्ट फिर से लें।'
     }
   },
 
