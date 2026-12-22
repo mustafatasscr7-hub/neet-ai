@@ -1,12 +1,13 @@
-"""Regression test for server.py's SYSTEM_PROMPT: the chat system prompt is a non-raw triple-
-quoted string that contains a couple of literal backslash sequences for LaTeX delimiter examples
-(see the diagram-rule text near line 913), which used to trigger a SyntaxWarning ("\\(" is an
-invalid escape sequence). The fix escaped just those two backslashes (not a blanket r\"\"\" on the
-whole string, which would also stop the string's other, intentional "\\\\" escapes from
-collapsing to a single backslash -- changing the prompt's real content). This test pins the
-runtime string's sha256, captured BEFORE that fix, so any future edit to this file that changes
-the prompt's actual text -- not just its source-level escaping -- fails loudly here instead of
-silently shipping a different system prompt.
+"""Regression test for server.py's SYSTEM_PROMPT: pins the runtime string's sha256/length so any
+future edit that changes the prompt's actual text fails loudly here instead of silently shipping
+a different system prompt.
+
+Deliberately re-pinned on 2026-12-23 for the answer-quality fix pass: SYSTEM_PROMPT grew two new
+pieces of intended content -- the student-safety classification branch (checked before the main
+academic/conversational classification check, item B) and the assertion-reason/"none of
+these"/"all of the above"/multiple-correct clause on the options-format rule (item H). This is a
+deliberate re-pin to the new content, not a weakening of the check -- it still fails on any
+UNINTENDED future edit to the prompt text, same as before.
 
 Run with: python test_system_prompt_unchanged.py
 """
@@ -18,10 +19,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import conftest  # noqa: F401  -- sets dummy provider-key env vars before server.py's module load
 import server
 
-# Captured from server.SYSTEM_PROMPT on the exact commit before the escaping fix (same runtime
-# value either way -- the fix only removes the SyntaxWarning, it does not change this string).
-EXPECTED_SHA256 = "048d139e2787d9567ef627c0023647db8b9d6f3a4890f53dc6e64bee36548e02"  # pragma: allowlist secret -- a content hash, not a credential
-EXPECTED_LENGTH = 50472
+# Captured from server.SYSTEM_PROMPT on the commit that added the safety branch (item B) and the
+# options-format clause (item H) -- see the module docstring above.
+EXPECTED_SHA256 = "5d6b8b3341dcd25bd45cf0fd22658a63057ef34c245fe5573db052a8f393833d"  # pragma: allowlist secret -- a content hash, not a credential
+EXPECTED_LENGTH = 53154
 
 _passed = []
 _failed = []

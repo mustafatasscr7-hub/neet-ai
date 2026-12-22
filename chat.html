@@ -276,6 +276,8 @@
     body.light-mode .action-btn.feedback-btn.voted-up, body.light-mode .action-btn.feedback-btn.voted-down { background: rgba(79, 142, 247, 0.12) !important; color: #4f8ef7 !important; }
     body.light-mode .action-btn.feedback-btn.voted-up:hover, body.light-mode .action-btn.feedback-btn.voted-down:hover { background: rgba(79, 142, 247, 0.18) !important; color: #4f8ef7 !important; }
     body.light-mode .muted-text { color: #7a7a85 !important; }
+    .capped-notice { color: #9a9aa5; font-size: 13px; margin-top: 8px; }
+    body.light-mode .capped-notice { color: #7a7a85; }
 
     /* PYQ modal (opened from chat via "Previous Year Questions") */
     body.light-mode .pyq-modal-box { background: #ffffff !important; color: #0d0d0d !important; box-shadow: 0 12px 40px rgba(0,0,0,0.15) !important; }
@@ -11641,6 +11643,14 @@ function plainTextFromMarkdown(text) {
             return (parsed && typeof parsed === 'object' && Object.keys(parsed).length) ? parsed : null;
           } catch (e) { return null; }
         }
+        // Set when the answer was cut off by the provider's own max_tokens (server.py's
+        // OUTPUT_CAPPED_MARKER_PREFIX) -- same out-of-band trailer mechanism as RSUM/NCSEC/
+        // PDFINFO above, but with no payload: its mere presence in the buffer is the whole
+        // signal. Used only to show a muted notice in the rendered bubble; never added to
+        // fullText, so it never reaches what actually gets saved to currentConversation/Supabase.
+        function decodeOutputCappedMarker() {
+          return /\u0000CAPPED\u0000/.test(runningSummaryMarkerBuffer);
+        }
         // Writes a refreshed uri/expiry onto every message in currentConversation whose own .pdf
         // ref matches -- mutates the SAME objects the next client.from('chats').update(...) call
         // already persists verbatim, so this needs no save of its own; it just has to run before
@@ -11948,6 +11958,7 @@ function plainTextFromMarkdown(text) {
         // it already had.
         const newRunningSummary = inRunningSummaryMarker ? decodeRunningSummaryMarker() : null;
         const newNcertSectionsQuotes = inRunningSummaryMarker ? decodeNcertSectionsMarker() : null;
+        const answerWasCapped = inRunningSummaryMarker ? decodeOutputCappedMarker() : false;
         // Applied here, before any of the persistence branches below -- every one of them ends
         // in a client.from('chats').update({ messages: currentConversation }) that must already
         // see these refreshed uri/expiry values on whichever message(s) they belong to.
@@ -12160,7 +12171,10 @@ function plainTextFromMarkdown(text) {
           fullText = t('chat', 'emptyReplyFallback');
         }
         const { cleanText: cleanFullText, metaHtml, chapterText } = extractAnswerMeta(fullText, !!(newNcertSectionsQuotes && newNcertSectionsQuotes.length));
-        textArea.innerHTML = metaHtml + parseWithMath(cleanFullText) + renderNcertSectionsCardHtml(newNcertSectionsQuotes);
+        // Render-only notice (see decodeOutputCappedMarker above) -- never folded into fullText,
+        // so it never reaches aiMsg.text/newVersion.text below and so never gets saved.
+        const cappedNoticeHtml = answerWasCapped ? `<div class="capped-notice">${escapeHtml(t('chat', 'answerCapped'))}</div>` : '';
+        textArea.innerHTML = metaHtml + parseWithMath(cleanFullText) + renderNcertSectionsCardHtml(newNcertSectionsQuotes) + cappedNoticeHtml;
         await renderMermaidBlocksIn(textArea);
 
         // diagramPrefetch/isAutoEmbed were already resolved (and, if matched, already embedded
