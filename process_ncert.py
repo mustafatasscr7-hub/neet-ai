@@ -1,6 +1,6 @@
 import os
 import time
-import PyPDF2
+import pypdf
 import requests
 import openai
 from dotenv import load_dotenv
@@ -20,7 +20,7 @@ def extract_text_from_pdf(pdf_path):
     text = ""
     try:
         with open(pdf_path, 'rb') as f:
-            reader = PyPDF2.PdfReader(f)
+            reader = pypdf.PdfReader(f)
             for page in reader.pages:
                 extracted = page.extract_text()
                 if extracted:

@@ -29,6 +29,8 @@ import math
 import random
 import re
 import shutil
+import socket
+from urllib.parse import urlsplit, urljoin
 from question_math_repair import repair_math_delimiters
 import subprocess
 import tempfile
@@ -910,7 +912,7 @@ Rules:
      dashed) — there is no situation where that's correct, it always renders as a broken-looking
      loop. And never draw a second edge between a pair of nodes that's already connected — one
      edge per connection, with the label (if any) on that same edge.
-   - Keep node label text plain — no LaTeX/KaTeX escaping (`\(`, `\)`, `$...$`) inside a node's
+   - Keep node label text plain — no LaTeX/KaTeX escaping (`\\(`, `\\)`, `$...$`) inside a node's
      brackets. Rule 7's math formatting is for the answer text outside the diagram; inside a
      Mermaid label it just renders as literal stray backslashes. Write a formula as plain text
      (`H2O`, `2 ATP`) or a plain-text label instead.
@@ -1627,8 +1629,27 @@ import time
 
 ADMIN_MAX_ATTEMPTS = 3
 ADMIN_COOLDOWN_SECONDS = 300  # 5 minutes
-_admin_login_attempts = {}  # ip -> {"count": int, "blocked_until": float}
+_admin_login_attempts = {}  # ip -> {"count": int, "blocked_until": float, "last_seen": float}
+_ADMIN_LOGIN_ATTEMPTS_MAX = 5000  # backstop against a single burst from many distinct IPs within one cooldown window
 _contractor_key_collision_warned = False  # set once verify_admin_or_contractor_pdf has logged the CONTRACTOR_PDF_KEY == ADMIN_PASSWORD misconfig, so it isn't re-logged on every request
+
+def _prune_admin_login_attempts(now: float) -> None:
+    """A record with count < ADMIN_MAX_ATTEMPTS is never popped by a later success (the IP never
+    tries again), so without this sweep a determined or distributed prober -- one attempt each
+    from many source IPs -- leaves one entry here forever, growing the dict without bound. Called
+    on every verify_* request before the record is read. Drops an entry once its lockout (if any)
+    has cleared AND it has been untouched for a full cooldown window; a record still mid-lockout,
+    or one that just failed, is left alone. The size cap is a backstop for a single burst of
+    distinct IPs within one cooldown window, before the age-based sweep above would apply."""
+    stale = [ip for ip, rec in _admin_login_attempts.items()
+             if rec["blocked_until"] <= now and now - rec.get("last_seen", 0) >= ADMIN_COOLDOWN_SECONDS]
+    for ip in stale:
+        del _admin_login_attempts[ip]
+    overflow = len(_admin_login_attempts) - _ADMIN_LOGIN_ATTEMPTS_MAX
+    if overflow > 0:
+        oldest = sorted(_admin_login_attempts.items(), key=lambda kv: kv[1].get("last_seen", 0))[:overflow]
+        for ip, _rec in oldest:
+            del _admin_login_attempts[ip]
 
 def _key_matches(presented: Optional[str], expected: Optional[str]) -> bool:
     """Constant-time credential comparison -- every admin/contractor/API key check against a
@@ -1692,6 +1713,7 @@ def _client_ip(request: Request) -> str:
 def verify_admin(request: Request, x_admin_key: str = Header(None)):
     ip = _client_ip(request)
     now = time.time()
+    _prune_admin_login_attempts(now)
     record = _admin_login_attempts.get(ip, {"count": 0, "blocked_until": 0})
 
     if record["blocked_until"] > now:
@@ -1703,6 +1725,7 @@ def verify_admin(request: Request, x_admin_key: str = Header(None)):
         if record["count"] >= ADMIN_MAX_ATTEMPTS:
             record["blocked_until"] = now + ADMIN_COOLDOWN_SECONDS
             record["count"] = 0
+        record["last_seen"] = now
         _admin_login_attempts[ip] = record
         raise HTTPException(status_code=401, detail="Unauthorized")
 
@@ -1736,6 +1759,7 @@ def verify_contractor_pdf_review(request: Request, x_admin_key: str = Header(Non
     CONTRACTOR_PDF_KEY only, never ADMIN_PASSWORD, so this stays a fully independent credential."""
     ip = _client_ip(request)
     now = time.time()
+    _prune_admin_login_attempts(now)
     record = _admin_login_attempts.get(ip, {"count": 0, "blocked_until": 0})
     if record["blocked_until"] > now:
         remaining = int(record["blocked_until"] - now)
@@ -1745,6 +1769,7 @@ def verify_contractor_pdf_review(request: Request, x_admin_key: str = Header(Non
         if record["count"] >= ADMIN_MAX_ATTEMPTS:
             record["blocked_until"] = now + ADMIN_COOLDOWN_SECONDS
             record["count"] = 0
+        record["last_seen"] = now
         _admin_login_attempts[ip] = record
         raise HTTPException(status_code=401, detail="Unauthorized")
     _admin_login_attempts.pop(ip, None)
@@ -1768,6 +1793,7 @@ def verify_admin_or_contractor_pdf(request: Request, x_admin_key: str = Header(N
     global _contractor_key_collision_warned
     ip = _client_ip(request)
     now = time.time()
+    _prune_admin_login_attempts(now)
     record = _admin_login_attempts.get(ip, {"count": 0, "blocked_until": 0})
     if record["blocked_until"] > now:
         remaining = int(record["blocked_until"] - now)
@@ -1781,6 +1807,7 @@ def verify_admin_or_contractor_pdf(request: Request, x_admin_key: str = Header(N
         if record["count"] >= ADMIN_MAX_ATTEMPTS:
             record["blocked_until"] = now + ADMIN_COOLDOWN_SECONDS
             record["count"] = 0
+        record["last_seen"] = now
         _admin_login_attempts[ip] = record
         raise HTTPException(status_code=401, detail="Unauthorized")
     _admin_login_attempts.pop(ip, None)
@@ -9479,15 +9506,113 @@ async def stream_solve_response(req: SolveRequest, cached_solution, ip: str):
         print(f"SOLVE STREAMING ERROR: {e}")
         yield _error_stream_chunk(req.language)
 
+# SSRF guard for every server-side fetch of a URL that came from request input, as opposed to a
+# URL built from server config/constants like f"{SUPABASE_URL}/..." (those never go through
+# here). /solve's diagram_url and option_*_diagram_url are the one such case in this codebase --
+# confirmed by grepping every async_client/http_requests call site in server.py for a fetch URL
+# not built from a fixed, trusted host constant. Without this, a client could point either field
+# at an internal service or the cloud metadata endpoint (169.254.169.254) and have this server
+# fetch it on their behalf, then hand the response to Gemini.
+_SAFE_FETCH_MAX_REDIRECTS = 5
+_SAFE_FETCH_MAX_BYTES = 15 * 1024 * 1024  # generous for one diagram image; blocks a huge/slow response from tying up a worker
+_SAFE_FETCH_TIMEOUT_SECONDS = 15.0
+# Same frontend origin as the CORSMiddleware allow_origins entry above -- a diagram_url has no
+# real reason to ever point anywhere but this app's own Supabase storage, but a same-domain entry
+# is kept too since that's what was asked for ("the app's own domains").
+_SAFE_FETCH_APP_HOSTS = frozenset({"neet-ai-jet.vercel.app"})
+
+def _safe_fetch_allowed_hosts() -> frozenset:
+    """Built fresh each call (cheap) rather than frozen at import time, so it picks up
+    SUPABASE_URL under tests instead of baking in whatever value existed at module load."""
+    hosts = set(_SAFE_FETCH_APP_HOSTS)
+    if SUPABASE_URL:
+        storage_host = urlsplit(SUPABASE_URL).hostname
+        if storage_host:
+            hosts.add(storage_host)
+    return frozenset(hosts)
+
+def _is_unsafe_ip(ip_str: str) -> bool:
+    """Private/loopback/link-local (covers the 169.254.0.0/16 metadata range)/unique-local/
+    multicast/reserved/unspecified, for IPv4 and IPv6 -- an address this server must never
+    connect to on a client's behalf. Also unwraps an IPv4-mapped IPv6 address (::ffff:a.b.c.d)
+    before checking it: IPv6Address.is_loopback etc. only recognize the native IPv6 forms (::1),
+    not an IPv4-mapped loopback/link-local address smuggled through the IPv6 syntax."""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return (
+        ip.is_private or ip.is_loopback or ip.is_link_local or
+        ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    )
+
+async def _resolves_to_unsafe_ip(host: str, port: int) -> bool:
+    """Resolves the host itself (not just string-matching it) and checks EVERY address DNS
+    returns, for both address families -- a host that resolves to a private/internal address
+    (DNS rebinding, or just an internal hostname on the allowlist's own domain) is rejected the
+    same as a literal private IP in the URL would be. A resolution failure is treated as unsafe,
+    never as "skip the check"."""
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return True
+    if not infos:
+        return True
+    return any(_is_unsafe_ip(info[4][0]) for info in infos)
+
+async def safe_fetch_url(url: str, *, expect_image: bool = True):
+    """Fetches a client-influenced URL, but only after it passes every SSRF check below; use this
+    instead of a bare async_client call for any URL that isn't built from server config. https
+    only; host must be in _safe_fetch_allowed_hosts(); no embedded userinfo (rules out
+    https://user:pass@host tricks); the host is DNS-resolved and every returned address checked,
+    IPv4 and IPv6 alike. Redirects are never auto-followed by httpx here -- each hop is
+    re-validated from scratch by looping back to the top with the new URL, so a redirect to a
+    disallowed address is caught exactly like a direct request to it would be. The response body
+    is streamed with a running byte count, not buffered first and measured after, so an
+    oversized/slow response is aborted while still arriving rather than after. Content-type is
+    checked before any body bytes are read. Raises HTTPException(400, ...) for anything rejected
+    -- never a 5xx, so a hostile or merely broken diagram_url can't look like a server error."""
+    for _ in range(_SAFE_FETCH_MAX_REDIRECTS + 1):
+        parsed = urlsplit(url)
+        if parsed.scheme != "https":
+            raise HTTPException(status_code=400, detail="Only https URLs are allowed")
+        if parsed.username or parsed.password:
+            raise HTTPException(status_code=400, detail="URL must not contain credentials")
+        host = parsed.hostname
+        if not host or host not in _safe_fetch_allowed_hosts():
+            raise HTTPException(status_code=400, detail="URL host is not allowed")
+        if await _resolves_to_unsafe_ip(host, parsed.port or 443):
+            raise HTTPException(status_code=400, detail="URL resolves to a disallowed address")
+
+        async with async_client.stream("GET", url, timeout=_SAFE_FETCH_TIMEOUT_SECONDS, follow_redirects=False) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location")
+                if not location:
+                    raise HTTPException(status_code=400, detail="Redirect with no location")
+                url = urljoin(url, location)
+                continue
+            resp.raise_for_status()
+            content_type = resp.headers.get("content-type", "image/png").split(";")[0].strip()
+            if expect_image and not content_type.lower().startswith("image/"):
+                raise HTTPException(status_code=400, detail="Expected an image response")
+            chunks = bytearray()
+            async for chunk in resp.aiter_bytes():
+                chunks.extend(chunk)
+                if len(chunks) > _SAFE_FETCH_MAX_BYTES:
+                    raise HTTPException(status_code=400, detail="Response too large")
+            return bytes(chunks), content_type
+    raise HTTPException(status_code=400, detail="Too many redirects")
+
 async def _fetch_gemini_image_part(url: str):
-    """Fetches a diagram's real bytes from its public Storage URL and wraps them as a Gemini
-    Part. mime_type comes from the actual response header, not guessed off the URL's extension --
-    works regardless of which format the diagram was uploaded in (PNG/JPG/WEBP/SVG, see the
-    2026-09-17 SVG-upload audit/fix)."""
-    resp = await async_client.get(url)
-    resp.raise_for_status()
-    mime = resp.headers.get("content-type", "image/png").split(";")[0].strip()
-    return genai_types.Part.from_bytes(data=resp.content, mime_type=mime)
+    """Fetches a diagram's real bytes from its public Storage URL, through the SSRF-guarded
+    safe_fetch_url above, and wraps them as a Gemini Part. mime_type comes from the actual
+    response header, not guessed off the URL's extension -- works regardless of which format the
+    diagram was uploaded in (PNG/JPG/WEBP/SVG, see the 2026-09-17 SVG-upload audit/fix)."""
+    content, mime = await safe_fetch_url(url, expect_image=True)
+    return genai_types.Part.from_bytes(data=content, mime_type=mime)
 
 # 2026-09-17 diagram-dependent-PYQ audit: a PYQ with a stem diagram_url or per-option
 # option_x_diagram_url is frequently unanswerable from its text alone (per-option cases in
@@ -9597,6 +9722,11 @@ async def stream_solve_response_with_diagram(req: SolveRequest, cached_solution,
 
 @app.post("/solve")
 async def solve_question(req: SolveRequest, request: Request, _: None = Depends(rate_limit(15, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
+    # Same guard /chat uses (_is_duplicate_chat_request, defined below -- generic over the
+    # request_id string itself, not chat-specific despite the name): a retried /solve with the
+    # same X-Request-Id must not run the paid model, and bill for it, a second time.
+    if await _is_duplicate_chat_request(request.headers.get("X-Request-Id", "")):
+        raise HTTPException(status_code=409, detail="duplicate_request")
     ip = _client_ip(request)
     _guest_device.set(_device_id(request))
     # Overwritten in place (not a separate variable) so every downstream read of req.user_id --
@@ -9741,6 +9871,10 @@ def _clean_title(raw: str, fallback: str = "New Chat") -> str:
 
 @app.post("/title")
 async def generate_title(message: Message, request: Request, _: None = Depends(rate_limit(15, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
+    # Same guard /chat and /solve use -- a retried /title with the same X-Request-Id must not
+    # run the paid model a second time.
+    if await _is_duplicate_chat_request(request.headers.get("X-Request-Id", "")):
+        raise HTTPException(status_code=409, detail="duplicate_request")
     ip = _client_ip(request)
     _guest_device.set(_device_id(request))
     message.user_id = verified_user_id

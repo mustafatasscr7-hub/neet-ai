@@ -56,13 +56,13 @@ capitalised text already and are matched directly by _PLAIN_HEADING_RE.
 
 ---- One pathological page (lebo101.pdf, "Sexual Reproduction in Flowering Plants") ----
 One single page in the whole 100-PDF set has a 281 MB *decompressed* content stream (confirmed via
-PyPDF2 -- its own embedded images are tiny, ~1275x203px, so this isn't an oversized-image problem;
+pypdf -- its own embedded images are tiny, ~1275x203px, so this isn't an oversized-image problem;
 it's an enormous number of drawing operators, almost certainly a very fine-detail vector
-illustration). Both pdfplumber AND PyPDF2 independently balloon to multiple GB of RAM trying to
+illustration). Both pdfplumber AND pypdf independently balloon to multiple GB of RAM trying to
 tokenize that page's operators into their object models -- this, not a leak in this script, is
 what hung the machine when the original full-100-PDF dry run reached it. Fixed with a cheap
 pre-check (see MAX_PAGE_CONTENT_STREAM_BYTES / _page_content_stream_size): a page's own
-decompressed content-stream size is checked via PyPDF2 (fast -- it's one zlib.decompress() call,
+decompressed content-stream size is checked via pypdf (fast -- it's one zlib.decompress() call,
 nowhere near as expensive as what pdfminer does with the result) BEFORE pdfplumber ever touches
 the page; a page over the threshold is skipped (that one physical page's body text is lost, logged
 as a warning) rather than risking the same blowup again.
@@ -82,7 +82,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import pdfplumber
-import PyPDF2
+import pypdf
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -245,7 +245,7 @@ def _extract_tagged_lines(pdf_path: str, warnings: dict = None):
     MAX_PAGE_CONTENT_STREAM_BYTES) before pdfplumber touches it, for the one page found so far
     whose content stream alone is large enough to blow past that same memory budget by itself."""
     tagged = []
-    pypdf_reader = PyPDF2.PdfReader(pdf_path)
+    pypdf_reader = pypdf.PdfReader(pdf_path)
     with pdfplumber.open(pdf_path) as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
             size = _page_content_stream_size(pypdf_reader.pages[page_num - 1])

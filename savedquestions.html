@@ -1130,7 +1130,12 @@
 
     async function deleteQuestion(id) {
       if (!(await showConfirmModal(t('savedquestions','confirmRemove'), { confirmLabel: t('savedquestions','remove'), danger: true }))) return;
-      const { error } = await client.from('saved_questions').delete().eq('id', id);
+      const { data: { session } } = await client.auth.getSession();
+      if (!session) { alert(t('savedquestions','failedRemove')); return; }
+      // Ownership filter as defense in depth alongside RLS, same as loadSavedQuestions' own
+      // .eq('user_id', ...) select above -- without it this call relied entirely on RLS to stop
+      // one user deleting another user's row by id.
+      const { error } = await client.from('saved_questions').delete().eq('id', id).eq('user_id', session.user.id);
       if (error) { alert(t('savedquestions','failedRemove')); return; }
       allQuestions = allQuestions.filter(q => q.id !== id);
       document.getElementById('qcard-' + id)?.remove();
