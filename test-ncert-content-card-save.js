@@ -36,10 +36,14 @@ function makeModule(initialEls) {
   const sandbox = {
     console, Object,
     window: { _editState: {} },
-    // onFieldEdited reads this module-level constant (see BOX_PREFIX_RE in admin-ncert-content.html,
-    // test-ncert-box-prefix.js) to toggle the live "Box" tag -- not part of this extracted block,
-    // so it has to be supplied the same way wordCount/updateLiveWc etc. are below.
-    BOX_PREFIX_RE: /^\s*box\s*-\s*/i,
+    // onFieldEdited reads this module-level constant (see HEADING_PREFIXES in
+    // admin-ncert-content.html, test-ncert-heading-prefix.js) to toggle the live heading tags --
+    // not part of this extracted block, so it has to be supplied the same way wordCount/
+    // updateLiveWc etc. are below.
+    HEADING_PREFIXES: [
+      { key: 'box', label: 'Box', prefix: 'Box - ', re: /^\s*box\s*-\s*/i },
+      { key: 'solved', label: 'Solved Example', prefix: 'Solved Example - ', re: /^\s*solved\s+example\s*-\s*/i },
+    ],
     document: {
       getElementById(id) {
         if (!els[id]) els[id] = fakeEl();

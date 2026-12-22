@@ -200,10 +200,10 @@
      field differs from what was last saved, and it disappears again only once that section is
      actually saved (its own Save button, or a batch Save all/Apply that covers it). */
   .edited-dot { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 10px; background: #4f8ef722; color: #4f8ef7; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; vertical-align: middle; }
-  /* Quiet marker beside any section heading starting with the "Box - " prefix (see
-     fkToggleBoxPrefix) -- same tag language as .edited-dot, kept as its own class since the two
+  /* Quiet marker beside any section heading starting with one of HEADING_PREFIXES (see
+     fkToggleHeadingPrefix) -- same tag language as .edited-dot, kept as its own class since the two
      mark unrelated things and can both show at once. */
-  .box-tag { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 10px; background: #4f8ef722; color: #4f8ef7; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; vertical-align: middle; }
+  .heading-prefix-tag { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 10px; background: #4f8ef722; color: #4f8ef7; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; vertical-align: middle; }
   .save-all-bar { padding: 10px 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .save-all-bar-top { border-bottom: 1px solid #1a1a1a; }
   .save-all-bar-bottom { border-top: 1px solid #1a1a1a; }
@@ -620,34 +620,51 @@
 
   const FK_FIGURE_LINE_LABEL = '(A) ';
 
-  // "Box" heading prefix -- a plain-text marker the admin types in front of a heading to flag it
-  // (e.g. for a later pass), not a real field: no DB column, saved as part of the heading string
-  // itself through the existing save path. BOX_PREFIX is what gets inserted; BOX_PREFIX_RE is
-  // deliberately looser (case-insensitive, any run of spaces around the hyphen) so a heading typed
-  // or pasted as "box-Title" or "BOX  -  Title" still toggles/tags correctly.
-  const BOX_PREFIX = 'Box - ';
-  const BOX_PREFIX_RE = /^\s*box\s*-\s*/i;
+  // Heading prefixes -- plain-text markers the admin types in front of a heading to flag it (e.g.
+  // for a later pass), not real fields: no DB column, saved as part of the heading string itself
+  // through the existing save path. `prefix` is what gets inserted; `re` is deliberately looser
+  // (case-insensitive, any run of spaces around the hyphen) so a heading typed or pasted as
+  // "box-Title" or "BOX  -  Title" still toggles/tags correctly. Mutually exclusive by convention:
+  // fkToggleHeadingPrefix only ever leaves one of these at the start of a heading at a time.
+  const HEADING_PREFIXES = [
+    { key: 'box', label: 'Box', prefix: 'Box - ', re: /^\s*box\s*-\s*/i },
+    { key: 'solved', label: 'Solved Example', prefix: 'Solved Example - ', re: /^\s*solved\s+example\s*-\s*/i },
+  ];
 
-  // Inserts/removes BOX_PREFIX at the very start of the field, routed through fkInsertAtCaret (not
-  // a direct .value write) purely so the native execCommand path keeps this one step on the
-  // browser's own Ctrl/Cmd+Z undo stack, same as every other Formula keyboard insert. Leaves the
-  // caret at the end of the whole field (not just after the prefix) so typing/continuing the title
-  // picks up where the admin left off either way.
-  function fkToggleBoxPrefix(targetId) {
+  // Inserts, removes or swaps a HEADING_PREFIXES entry at the very start of the field, routed
+  // through fkInsertAtCaret (not a direct .value write) purely so the native execCommand path keeps
+  // this one step on the browser's own Ctrl/Cmd+Z undo stack, same as every other Formula keyboard
+  // insert. If the heading already starts with a DIFFERENT known prefix, that one is replaced
+  // rather than stacked (clicking Solved Example on a "Box - " heading swaps it, and vice versa).
+  // Leaves the caret at the end of the whole field (not just after the prefix) so typing/continuing
+  // the title picks up where the admin left off either way.
+  function fkToggleHeadingPrefix(targetId, key) {
     const el = document.getElementById(targetId);
-    if (!el) return;
-    const existing = BOX_PREFIX_RE.exec(el.value || '');
+    const def = HEADING_PREFIXES.find(p => p.key === key);
+    if (!el || !def) return;
     el.focus();
-    if (existing) {
-      el.setSelectionRange(0, existing[0].length);
+    const ownMatch = def.re.exec(el.value || '');
+    if (ownMatch) {
+      el.setSelectionRange(0, ownMatch[0].length);
       fkInsertAtCaret(el, '');
     } else {
-      el.setSelectionRange(0, 0);
-      fkInsertAtCaret(el, BOX_PREFIX);
+      const other = HEADING_PREFIXES.find(p => p.key !== key && p.re.test(el.value || ''));
+      const otherMatch = other ? other.re.exec(el.value || '') : null;
+      el.setSelectionRange(0, otherMatch ? otherMatch[0].length : 0);
+      fkInsertAtCaret(el, def.prefix);
     }
     const end = el.value.length;
     el.setSelectionRange(end, end);
     el.focus();
+  }
+
+  // One quiet tag per matching HEADING_PREFIXES entry (in practice at most one, since the toggle
+  // keeps them mutually exclusive) -- shared by the live section list and the live per-card update
+  // in onFieldEdited below, so both read the exact same match.
+  function headingPrefixTagsHtml(heading, idBase) {
+    return HEADING_PREFIXES.map(def =>
+      `<span class="heading-prefix-tag" id="${idBase}-${def.key}" style="${def.re.test(heading || '') ? '' : 'display:none;'}" title="Heading starts with the ${def.label} prefix">${def.label}</span>`
+    ).join('');
   }
 
   // For a yellow figure box the ingest strips on purpose (a reaction/structure diagram, not real
@@ -838,15 +855,15 @@
   // callers in renderSectionEditorForm/renderInsertForm) -- opening the panel never covers or
   // shifts the box itself. mode 'symbols' (headings) shows only the Greek-letter/operator row;
   // mode 'full' (section/insert body text) shows every row, including the reaction builder.
-  function renderFormulaKeyboardButton(targetId, withFigureLine, withBoxToggle) {
+  function renderFormulaKeyboardButton(targetId, withFigureLine, withPrefixToggles) {
     const open = fkDefaultOpen();
     const figureBtn = withFigureLine
       ? `<button type="button" class="fk-toggle" title="Insert a new (A) style figure line here and open the Formula keyboard" onmousedown="event.preventDefault()" onclick="fkInsertFigureLine('${targetId}')">Figure line</button>`
       : '';
-    const boxBtn = withBoxToggle
-      ? `<button type="button" class="fk-toggle" title="Toggle the &quot;Box - &quot; heading prefix" onmousedown="event.preventDefault()" onclick="fkToggleBoxPrefix('${targetId}')">Box</button>`
+    const prefixBtns = withPrefixToggles
+      ? HEADING_PREFIXES.map(def => `<button type="button" class="fk-toggle" title="Toggle the &quot;${def.prefix}&quot; heading prefix" onmousedown="event.preventDefault()" onclick="fkToggleHeadingPrefix('${targetId}', '${def.key}')">${def.label}</button>`).join('')
       : '';
-    return `<div class="fk-bar"><button type="button" class="fk-toggle" id="fk-btn-${targetId}" aria-expanded="${open}" onmousedown="event.preventDefault()" onclick="fkTogglePanel('${targetId}')">Formula keyboard</button>${figureBtn}${boxBtn}</div>`;
+    return `<div class="fk-bar"><button type="button" class="fk-toggle" id="fk-btn-${targetId}" aria-expanded="${open}" onmousedown="event.preventDefault()" onclick="fkTogglePanel('${targetId}')">Formula keyboard</button>${figureBtn}${prefixBtns}</div>`;
   }
 
   function renderFormulaKeyboardPanel(targetId, mode) {
@@ -960,11 +977,11 @@
       const s = sections[i];
       const open = state.openIndex === i;
       const dot = `<span class="edited-dot" id="${containerId}-dot-${i}" style="${s._dirty ? '' : 'display:none;'}" title="Unsaved changes">Unsaved</span>`;
-      const boxTag = `<span class="box-tag" id="${containerId}-boxtag-${i}" style="${BOX_PREFIX_RE.test(s.heading || '') ? '' : 'display:none;'}" title="Heading starts with the Box prefix">Box</span>`;
+      const prefixTags = headingPrefixTagsHtml(s.heading, `${containerId}-tag-${i}`);
       html += `
         <div class="edit-section-row">
           <div class="edit-section-row-head" onclick="toggleSectionEditor('${containerId}', ${i})">
-            <span class="heading">${escapeHtml(s.heading)}${boxTag}${dot}</span>
+            <span class="heading">${escapeHtml(s.heading)}${prefixTags}${dot}</span>
             <span class="meta">${wordCount(s.text)} words</span>
           </div>
           <div class="edit-section-editor${open ? ' open' : ''}">${open ? renderSectionEditorForm(containerId, i, s) : ''}</div>
@@ -1034,8 +1051,10 @@
     updateLiveWc(containerId, i);
     const dot = document.getElementById(`${containerId}-dot-${i}`);
     if (dot) dot.style.display = s._dirty ? 'inline-block' : 'none';
-    const boxTag = document.getElementById(`${containerId}-boxtag-${i}`);
-    if (boxTag) boxTag.style.display = BOX_PREFIX_RE.test(s.heading || '') ? 'inline-block' : 'none';
+    HEADING_PREFIXES.forEach(def => {
+      const tagEl = document.getElementById(`${containerId}-tag-${i}-${def.key}`);
+      if (tagEl) tagEl.style.display = def.re.test(s.heading || '') ? 'inline-block' : 'none';
+    });
     // The manual editor's Save all button has no dirty count to refresh (it always writes the
     // whole chapter) -- only chapter mode's batch-edit bar needs this.
     if (state.mode.type === 'chapter') updateSaveAllButtons(containerId);
