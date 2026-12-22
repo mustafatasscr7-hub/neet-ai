@@ -199,7 +199,7 @@ async def lifespan(app: FastAPI):
     # restart loses every one of them), so anything stale is durably marked here. See
     # _repair_stuck_processed_pdfs's own docstring for why this matters beyond the Processed PDFs
     # list's own read-time "Interrupted" computation.
-    asyncio.create_task(_repair_stuck_processed_pdfs())
+    _spawn_background(_repair_stuck_processed_pdfs())
     yield
     geoip_task.cancel()
     keepalive_task.cancel()
@@ -479,7 +479,15 @@ async def _warm_openai_embedding_connection(context: str):
     to break."""
     try:
         t0 = time.perf_counter()
-        await openai_async_client.embeddings.create(model="text-embedding-3-small", input="warmup")
+        # 5s cap: the boot-time call (context="boot") runs inside lifespan() before the app can
+        # become ready at all -- with no timeout here, a hung/slow OpenAI at deploy time could
+        # block both workers from ever becoming ready during the exact outage this needs to
+        # survive. The SDK's own default timeout is several minutes, far too long for a startup
+        # gate; the periodic keep-alive call below shares this function and gets the same cap.
+        await asyncio.wait_for(
+            openai_async_client.embeddings.create(model="text-embedding-3-small", input="warmup"),
+            timeout=5,
+        )
         print(f"OPENAI CONNECTION WARM-UP ({context}): {(time.perf_counter() - t0) * 1000:.0f}ms", flush=True)
     except Exception as e:
         print(f"OPENAI CONNECTION WARM-UP ({context}) FAILED (non-fatal): {e}", flush=True)
@@ -3048,14 +3056,25 @@ async def _user_id_from_referral_code(code: str):
 
 REFERRAL_BONUS_TOKENS = 50000
 
-async def _credit_bonus_tokens(user_id: str, amount: int):
+async def _credit_bonus_tokens(user_id: str, amount: int) -> bool:
+    """Returns whether the credit actually landed -- callers (see _try_credit_referral_reward)
+    must know this, since silently swallowing a failed credit here used to let a referral get
+    marked "completed" even when the bonus tokens never reached the account."""
     try:
-        await async_client.post(
+        resp = await async_client.post(
             f"{SUPABASE_URL}/rest/v1/rpc/increment_bonus_tokens", headers=ADMIN_HEADERS,
             json={"p_user_id": user_id, "p_amount": amount}
         )
-    except Exception:
-        pass
+        if resp.status_code >= 400:
+            raise RuntimeError(f"increment_bonus_tokens {resp.status_code}: {resp.text[:200]}")
+        return True
+    except Exception as e:
+        print(f"CREDIT BONUS TOKENS FAILED user_id={user_id} amount={amount}: {e}", flush=True)
+        try:
+            sentry_sdk.capture_exception(e)
+        except Exception:
+            pass
+        return False
 
 async def log_token_usage_with_bonus(user_id: str, tokens: int, ip: str = ""):
     """Same contract as log_token_usage, except a logged-in student's referral bonus balance is
@@ -3075,8 +3094,18 @@ async def log_token_usage_with_bonus(user_id: str, tokens: int, ip: str = ""):
         )
         if resp.status_code < 400:
             bonus_used = resp.json() or 0
-    except Exception:
+    except Exception as e:
+        # If the RPC actually committed server-side but this response was lost (timeout/network
+        # blip), bonus_used=0 below still charges the full `tokens` to the daily budget too --
+        # a possible double-charge for this one request. No behavior change here beyond making
+        # that window traceable instead of silent.
         bonus_used = 0
+        print(f"DECREMENT BONUS TOKENS FAILED (possible double-charge) user_id={user_id} tokens={tokens}: {e}", flush=True)
+        try:
+            sentry_sdk.add_breadcrumb(category="billing", message="decrement_bonus_tokens failed, charged full amount to daily budget", level="warning", data={"user_id": user_id, "tokens": tokens})
+            sentry_sdk.capture_message("decrement_bonus_tokens failed -- possible double-charge", level="warning")
+        except Exception:
+            pass
     remaining = tokens - bonus_used
     if remaining > 0:
         await log_token_usage(user_id, remaining, ip)
@@ -3093,17 +3122,27 @@ async def get_embedding(text: str):
         f"{SUPABASE_URL}/rest/v1/embedding_cache?question_hash=eq.{question_hash}&select=embedding",
         headers=headers
     )
-    cached = cache_resp.json()
+    # A non-200 (429/5xx) body is a JSON error dict, not a row list -- truthy, so without this
+    # check a transient cache-read failure raised out of `cached[0]` below instead of just
+    # falling through to a fresh embedding (the same as a genuine cache miss).
+    cached = cache_resp.json() if cache_resp.status_code == 200 else []
 
     if cached:
         return cached[0]["embedding"]
 
     # AsyncOpenAI (openai_async_client) -- migrated from a sync client specifically so a burst of
     # concurrent embedding calls (see _match_with_merge_fallback's retry variants) can achieve real
-    # parallelism instead of each blocking the event loop in turn.
-    response = await openai_async_client.embeddings.create(
-        model="text-embedding-3-small",
-        input=text
+    # parallelism instead of each blocking the event loop in turn. Bounded to 10s: this call had
+    # no timeout at all before, so a slow/hung OpenAI could hang a request (and, before the /chat
+    # NCERT-retrieval gather got its own try/except, the whole answer) indefinitely. Any exception
+    # here -- including this new TimeoutError -- still propagates exactly as before; every
+    # existing caller's own error handling is unchanged.
+    response = await asyncio.wait_for(
+        openai_async_client.embeddings.create(
+            model="text-embedding-3-small",
+            input=text
+        ),
+        timeout=10,
     )
     embedding = response.data[0].embedding
 
@@ -3342,8 +3381,21 @@ def _cap_ncert_chars(rows: list, max_chars: int) -> list:
 # query volume is small enough (a few hundred/month across ALL embedding call sites combined,
 # confirmed via a real embedding_cache growth-rate check before this cutover) that skipping
 # caching has no material cost.
-def _get_gemini_query_embedding(text: str):
-    resp = gemini_client.models.embed_content(model="gemini-embedding-001", contents=text)
+async def _get_gemini_query_embedding(text: str):
+    """Runs the sync embed_content call off the event loop (a worker has only 2 processes total
+    -- a hung call here must never block every other request on it) with a 15s per-call timeout.
+    Deliberately NOT a timeout on gemini_client itself (see its constructor): that client also
+    serves image/PDF answer streaming, which legitimately runs far longer than 15s. On timeout
+    or any other failure, returns None -- _match_with_merge_fallback treats that exactly like a
+    failed search lookup (see its own retry-then-empty fallback) instead of raising out of the
+    student's /chat response."""
+    try:
+        resp = await asyncio.wait_for(
+            asyncio.to_thread(gemini_client.models.embed_content, model="gemini-embedding-001", contents=text),
+            timeout=15,
+        )
+    except Exception:
+        return None
     return resp.embeddings[0].values
 
 # General input-normalization fallback for embedding-based matching (diagram/PYQ/NCERT search) --
@@ -3449,6 +3501,10 @@ async def _match_with_merge_fallback(query: str, embed_fn, search_fn, offtopic_g
         return await result if asyncio.iscoroutine(result) else result
 
     embedding = await _embed(query)
+    if embedding is None:
+        # embed_fn itself failed (e.g. _get_gemini_query_embedding timed out) -- same empty-
+        # result fallback as a failed search_fn lookup below, never a raised exception.
+        return []
     results, raw_top_score = await search_fn(embedding)
     if results is None:
         results, raw_top_score = await search_fn(embedding)
@@ -3466,6 +3522,8 @@ async def _match_with_merge_fallback(query: str, embed_fn, search_fn, offtopic_g
 
     async def _try_variant(variant):
         v_embedding = await _embed(variant_transform(variant) if variant_transform else variant)
+        if v_embedding is None:
+            return None
         v_results, _ = await search_fn(v_embedding)
         return v_results
 
@@ -6549,6 +6607,8 @@ async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: 
         await _alert_all_providers_down(f"/chat ({doubt_type})", e, user_id)
         raise
 
+_LOG_PROVIDER_USAGE_LAST_ALERT_AT = 0.0
+
 async def log_provider_usage(provider: str, peak_window: bool, input_tokens: int, output_tokens: int, cost: float, endpoint: str, user_id: str = "", cache_hit_tokens: int = 0, output_capped: bool = False, status: str = "ok"):
     """Additive to log_token_usage() (which drives per-user daily budget enforcement, keyed by
     total tokens only) -- this is purely for cost/provider analytics: one row per completed
@@ -6583,8 +6643,19 @@ async def log_provider_usage(provider: str, peak_window: bool, input_tokens: int
         if resp.status_code >= 400 and "column" in resp.text:
             legacy = {k: v for k, v in row.items() if k not in ("cache_hit_tokens", "output_capped", "status")}
             await async_client.post(url, headers=headers, json=legacy)
-    except Exception:
-        pass
+    except Exception as e:
+        # This used to swallow silently -- a sustained provider_usage_log outage made cost/token
+        # analytics go blind with no trace anywhere. Rate-limited to at most once/minute/process
+        # so a real outage (this is on every billed request) can't flood Sentry with duplicates.
+        print(f"PROVIDER USAGE LOG FAILED (non-fatal, analytics only): {e}", flush=True)
+        global _LOG_PROVIDER_USAGE_LAST_ALERT_AT
+        now = time.monotonic()
+        if now - _LOG_PROVIDER_USAGE_LAST_ALERT_AT > 60:
+            _LOG_PROVIDER_USAGE_LAST_ALERT_AT = now
+            try:
+                sentry_sdk.capture_exception(e)
+            except Exception:
+                pass
 
 # Output-cap bookkeeping shared by every model helper below. Verification calls (/chat-verify)
 # run under their own deliberately small caps, so hitting one says nothing about the answer the
@@ -6985,6 +7056,47 @@ async def _first_token_timeout_guard(agen, timeout: float = _FIRST_TOKEN_TIMEOUT
         raise TimeoutError(f"no first token within {timeout}s")
     yield first_chunk
     async for chunk in it:
+        yield chunk
+
+# Overall stall cap for Gemini image/PDF doubts (_stream_gemini_media) -- the one request shape
+# with NO fallback provider, so unlike the text path above (which only guards the first token,
+# since a mid-stream failure there still has nowhere to fail over to either) this also needs
+# protection against a stream that starts fine and then stalls for good. Deliberately a total
+# elapsed-time budget, not a per-chunk gap: a real image/PDF answer can legitimately keep
+# producing chunks past 120s total (see gemini_client's own unbounded connection timeout), so
+# this only fires once the WHOLE response -- first token included -- has taken longer than
+# `timeout`, same failure shape (TimeoutError + aclose()) as _first_token_timeout_guard above.
+async def _stall_timeout_guard(agen, timeout: float):
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    it = agen.__aiter__()
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            try:
+                await it.aclose()
+            except Exception:
+                pass
+            raise TimeoutError(f"stream exceeded {timeout}s overall")
+        try:
+            chunk = await asyncio.wait_for(it.__anext__(), remaining)
+        except StopAsyncIteration:
+            return
+        except asyncio.TimeoutError:
+            try:
+                await it.aclose()
+            except Exception:
+                pass
+            raise TimeoutError(f"stream exceeded {timeout}s overall")
+        yield chunk
+
+_GEMINI_MEDIA_STREAM_TIMEOUT_SECS = 120.0
+
+async def _stream_with_stream_timeout_guard(agen, timeout: float = _GEMINI_MEDIA_STREAM_TIMEOUT_SECS):
+    """Composes the two guards above for _stream_gemini_media: a 15s first-token wait (same as
+    the text providers) plus a 120s cap on the whole response, so a stalled image/PDF stream
+    always ends in a clean, student-visible error instead of hanging the request forever."""
+    async for chunk in _first_token_timeout_guard(_stall_timeout_guard(agen, timeout)):
         yield chunk
 
 async def _stream_with_peak_fallback(system: str, messages: list, user_id: str, ip: str, endpoint: str, billing_context: dict = None, force_qwen: bool = False, max_tokens: int = ANSWER_MAX_TOKENS):
@@ -8507,10 +8619,20 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         # dispatch and the spelling-retry re-search agree on it even before the first search
         # returns -- see _search_ncert_for_chat and NCERT_V2_ENABLED above.
         retrieval_language = _detect_query_language(text)
-        retrieved, mistake_rows, mock_wrong_rows, diagram_exists, plan_for_sections, sections_cache_for_chat = await asyncio.gather(
-            _search_ncert_for_chat(text, retrieval_language, stats=search_stats), mistake_rows_coro, mock_wrong_rows_coro, diagram_exists_coro,
-            plan_for_sections_coro, sections_cache_coro,
-        )
+        try:
+            retrieved, mistake_rows, mock_wrong_rows, diagram_exists, plan_for_sections, sections_cache_for_chat = await asyncio.gather(
+                _search_ncert_for_chat(text, retrieval_language, stats=search_stats), mistake_rows_coro, mock_wrong_rows_coro, diagram_exists_coro,
+                plan_for_sections_coro, sections_cache_coro,
+            )
+        except Exception as e:
+            # Any one of these (most likely NCERT retrieval's own OpenAI embedding call) failing
+            # must never take down the whole /chat answer -- fall back to "nothing retrieved"
+            # exactly as a genuine no-match would look, and still let the answer stream.
+            try:
+                sentry_sdk.capture_exception(e)
+            except Exception:
+                pass
+            retrieved, mistake_rows, mock_wrong_rows, diagram_exists, plan_for_sections, sections_cache_for_chat = [], [], [], False, "", {}
         # One-time spelling-fix retry (see _ncert_spelling_rewrite): only for a genuine miss on a
         # short, text-only doubt -- never for an image/PDF doubt (nothing here to misspell) and
         # never more than once, so a query that still finds nothing just behaves as it always has.
@@ -8836,7 +8958,13 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # media doubt with no NCERT retrieval match could show a confidently wrong citation
             # with nothing catching it, since this branch returns before ever reaching the text
             # branch's own _force_citation_when_no_retrieval call.
-            async for chunk in _force_citation_when_no_retrieval(_stream_gemini_media(media_parts, doubt_type, media_files, full_system, media_user_message, user_id, ip), show_old_chapter):
+            # Gemini is the ONLY provider for this request shape (see _stream_gemini_media's own
+            # comment) -- no fallback to fail over to, so it gets its own stall protection
+            # instead of relying on _stream_with_peak_fallback's two-provider failover: a 15s
+            # first-token wait plus a 120s overall cap (see _stream_with_stream_timeout_guard).
+            # A TimeoutError here is caught by this function's own outer except below, same as
+            # any other failure, and surfaces as the normal friendly stream error.
+            async for chunk in _force_citation_when_no_retrieval(_stream_with_stream_timeout_guard(_stream_gemini_media(media_parts, doubt_type, media_files, full_system, media_user_message, user_id, ip)), show_old_chapter):
                 yield chunk
             if resolved_pdfs and resolved_pdfs.dropped_names:
                 # Covers both reasons a candidate never made it into resolved_pdfs.parts -- trimmed
@@ -8861,7 +8989,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # actually sent a dropped exchange (i.e. the sliding-2 window just overflowed this
             # turn) -- most turns in most sessions never reach this at all.
             summarization_task = (
-                asyncio.create_task(_update_running_summary(running_summary, dropped_question, dropped_answer, user_id, ip, language))
+                _spawn_background(_update_running_summary(running_summary, dropped_question, dropped_answer, user_id, ip, language))
                 if dropped_question and dropped_answer else None
             )
             if _looks_hinglish(text):
@@ -9879,12 +10007,13 @@ async def generate_title(message: Message, request: Request, _: None = Depends(r
     # case, and _clean_title's own regex backstop falls back to the same value.
     fallback_title = "Casual Chat" if message.language != "hi" else "सामान्य चैट"
     title_lang = "entirely in Hindi (Devanagari script) — every word in Hindi, no English words mixed in" if message.language == "hi" else "in English"
-    response = await client.messages.create(
-        model=DEEPSEEK_MODEL,
-        max_tokens=15,
-        thinking={"type": "disabled"},
-        system=(
-            f"Generate a short chat-sidebar title {title_lang} for this conversation, based ONLY on "
+    try:
+        response = await asyncio.wait_for(client.messages.create(
+            model=DEEPSEEK_MODEL,
+            max_tokens=15,
+            thinking={"type": "disabled"},
+            system=(
+                f"Generate a short chat-sidebar title {title_lang} for this conversation, based ONLY on "
             "the student's message below -- the way a chat app names a conversation, never based on "
             "how you personally would respond to it. You are a labeler, not a participant in this "
             "conversation.\n\n"
@@ -9909,7 +10038,10 @@ async def generate_title(message: Message, request: Request, _: None = Depends(r
             "around it."
         ),
         messages=[{"role": "user", "content": message.text}]
-    )
+        ), timeout=10)
+    except Exception as e:
+        print(f"TITLE GENERATION ERROR (non-fatal, falling back): {e}")
+        return {"title": fallback_title}
     await log_token_usage(message.user_id, response.usage.input_tokens + response.usage.output_tokens, ip)
     await _log_deepseek_message_usage(response, "/title", message.user_id, 15)
     return {"title": _clean_title(response.content[0].text, fallback_title)}
@@ -9927,21 +10059,25 @@ async def summarize_answer(req: SummarizeAnswerRequest, request: Request, _: Non
     await enforce_daily_budget(req.user_id, ip)
     client = deepseek_async_client
     lang_instruction = HINDI_ONLY_CORE if req.language == "hi" else "Respond in English."
-    response = await client.messages.create(
-        model=DEEPSEEK_MODEL,
-        max_tokens=220,
-        thinking={"type": "disabled"},
-        system=(
-            "Condense the given NEET doubt answer into 3-5 short bullet points suitable for "
-            "last-minute revision. Genuinely condense and re-synthesize -- do not just copy the "
-            "answer's existing 'Key Points' section verbatim. Each bullet is one short line: no "
-            "sub-bullets, no headings, no restating the question, no filler. Preserve any "
-            "LaTeX/KaTeX math notation ($...$ or $$...$$) exactly as it appears in the source if "
-            f"it's essential to a point. {lang_instruction} Return ONLY the bullet points as a "
-            "markdown list ('- ' prefix), nothing before or after."
-        ),
-        messages=[{"role": "user", "content": req.text}]
-    )
+    try:
+        response = await asyncio.wait_for(client.messages.create(
+            model=DEEPSEEK_MODEL,
+            max_tokens=220,
+            thinking={"type": "disabled"},
+            system=(
+                "Condense the given NEET doubt answer into 3-5 short bullet points suitable for "
+                "last-minute revision. Genuinely condense and re-synthesize -- do not just copy the "
+                "answer's existing 'Key Points' section verbatim. Each bullet is one short line: no "
+                "sub-bullets, no headings, no restating the question, no filler. Preserve any "
+                "LaTeX/KaTeX math notation ($...$ or $$...$$) exactly as it appears in the source if "
+                f"it's essential to a point. {lang_instruction} Return ONLY the bullet points as a "
+                "markdown list ('- ' prefix), nothing before or after."
+            ),
+            messages=[{"role": "user", "content": req.text}]
+        ), timeout=10)
+    except Exception as e:
+        print(f"SUMMARIZE ANSWER ERROR (non-fatal, falling back): {e}")
+        return {"summary": ""}
     await log_token_usage(req.user_id, response.usage.input_tokens + response.usage.output_tokens, ip)
     await _log_deepseek_message_usage(response, "/summarize-answer", req.user_id, 220)
     return {"summary": response.content[0].text}
@@ -9996,13 +10132,25 @@ async def merge_guest_usage(req: MergeGuestUsageRequest, request: Request, verif
             params={column: f"eq.{value}", "usage_date": f"eq.{today}", "select": "tokens_used", "limit": 1}
         )).json()
         tokens = rows[0]["tokens_used"] if rows else 0
+        merged = 0
         if tokens > 0:
-            await log_token_usage(req.user_id, tokens)
-            await async_client.patch(
-                f"{SUPABASE_URL}/rest/v1/{table}", headers=ADMIN_HEADERS,
-                params={column: f"eq.{value}", "usage_date": f"eq.{today}"}, json={"tokens_used": 0}
+            # Claim FIRST, conditioned on tokens_used still being exactly what was just read
+            # (PostgREST filters a PATCH the same way it filters a GET) -- without this, a
+            # failure between crediting the account and zeroing this row (timeout, worker
+            # restart) left the row non-zero, and since this endpoint runs on every page load
+            # the SAME tokens got logged to the account again next call, double-counting usage.
+            # Only a PATCH that actually matched a row (seen via Prefer: return=representation)
+            # goes on to credit the account.
+            claim_resp = await async_client.patch(
+                f"{SUPABASE_URL}/rest/v1/{table}", headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
+                params={column: f"eq.{value}", "usage_date": f"eq.{today}", "tokens_used": f"eq.{tokens}"},
+                json={"tokens_used": 0}
             )
-        return {"merged": tokens}
+            claimed = claim_resp.json() if claim_resp.status_code == 200 else []
+            if claimed:
+                await log_token_usage(req.user_id, tokens)
+                merged = tokens
+        return {"merged": merged}
     except Exception as e:
         print(f"MERGE GUEST USAGE ERROR (user_id={req.user_id}): {e}", flush=True)
         return {"merged": 0, "error": "Something went wrong. Please try again."}
@@ -10220,7 +10368,7 @@ async def delete_chats(req: ChatsDeleteRequest, _: None = Depends(rate_limit(60,
         # Fire-and-forget, same asyncio.create_task pattern used elsewhere in this file -- the
         # chat rows are already gone, so a slow or failed storage cleanup must never hold up or
         # fail this response. See _cleanup_deleted_chat_uploads for the cross-chat reference check.
-        asyncio.create_task(_cleanup_deleted_chat_uploads(verified_user_id, [row.get("messages") for row in deleted_rows]))
+        _spawn_background(_cleanup_deleted_chat_uploads(verified_user_id, [row.get("messages") for row in deleted_rows]))
         return {"deleted": deleted, "shares_revoked": revoked}
     except HTTPException:
         raise
@@ -11536,6 +11684,13 @@ async def _sample_personalised_questions(selections: list, requested_count) -> t
             headers=headers,
             params=params
         )
+        if response.status_code != 200:
+            # A non-200 body is a JSON error dict, not a row list -- extending the pool with it
+            # would leak its string keys into the question pool as if they were real questions.
+            # Skip this subject rather than fail the whole request; the next gather/subject still
+            # gets a chance.
+            print(f"PERSONALISED QUESTIONS: pyq fetch failed for subject={sel.subject}: {response.status_code}", flush=True)
+            continue
         pool.extend(response.json())
     available = len(pool)
     selected = random.sample(pool, min(count, available)) if available else []
@@ -12053,14 +12208,46 @@ async def _try_credit_referral_reward(referred_id: str):
         # fill this column with.
         purchase_id = f"admin-{referred_id}-{int(datetime.now(timezone.utc).timestamp())}"
 
-        await _credit_bonus_tokens(referrer_id, REFERRAL_BONUS_TOKENS)
-        await _credit_bonus_tokens(referred_id, REFERRAL_BONUS_TOKENS)
-
-        await async_client.patch(
-            f"{SUPABASE_URL}/rest/v1/referrals", headers=ADMIN_HEADERS,
-            params={"id": f"eq.{referral['id']}"},
+        # Atomic claim FIRST, conditioned on status still being pending (PostgREST filters a
+        # PATCH the same way it filters a GET) -- without this, two concurrent admin_set_user_plan
+        # calls for the same student (a retry, or an admin double-click) could both read the same
+        # pending row above and both go on to credit both sides, double-paying the bonus. Only the
+        # call whose PATCH actually matched a row (returned here via Prefer: return=representation)
+        # proceeds to credit anyone.
+        claim_resp = await async_client.patch(
+            f"{SUPABASE_URL}/rest/v1/referrals", headers={**ADMIN_HEADERS, "Prefer": "return=representation"},
+            params={"id": f"eq.{referral['id']}", "status": "eq.pending"},
             json={"status": "completed", "reward_granted_at": now_iso, "subscription_purchase_id": purchase_id}
         )
+        claimed = claim_resp.json() if claim_resp.status_code == 200 else []
+        if not claimed:
+            # Lost the claim race (or it was already completed) -- never credit on top of that.
+            return None
+
+        referrer_ok = await _credit_bonus_tokens(referrer_id, REFERRAL_BONUS_TOKENS)
+        referred_ok = await _credit_bonus_tokens(referred_id, REFERRAL_BONUS_TOKENS)
+        if not (referrer_ok and referred_ok):
+            # At least one credit failed -- a referral must never sit "completed" with a bonus
+            # that never actually landed, so put it back to pending for a clean retry next time
+            # this student's plan changes, and make the partial failure impossible to miss.
+            try:
+                await async_client.patch(
+                    f"{SUPABASE_URL}/rest/v1/referrals", headers=ADMIN_HEADERS,
+                    params={"id": f"eq.{referral['id']}"},
+                    json={"status": "pending", "reward_granted_at": None, "subscription_purchase_id": None}
+                )
+            except Exception as revert_err:
+                print(f"REFERRAL REWARD REVERT FAILED (id={referral['id']}): {revert_err}", flush=True)
+            partial_failure = RuntimeError(
+                f"referral reward partially failed: referrer_ok={referrer_ok} referred_ok={referred_ok} referral_id={referral['id']}"
+            )
+            print(f"REFERRAL REWARD CREDIT ERROR: {partial_failure}", flush=True)
+            try:
+                sentry_sdk.capture_exception(partial_failure)
+            except Exception:
+                pass
+            return None
+
         return {"referrer_id": referrer_id, "referred_id": referred_id, "bonus_each": REFERRAL_BONUS_TOKENS}
     except Exception as e:
         print(f"REFERRAL REWARD CREDIT ERROR: {e}", flush=True)
@@ -13077,7 +13264,7 @@ async def admin_pyq_reject(body: PyqRejectRequest, _: None = Depends(verify_admi
         # slows this response down.
         pair = {(row.get("subject"), row.get("language"))}
         _invalidate_pyq_dup_caches(pair)
-        asyncio.create_task(_recheck_duplicate_flagged_rows(pair))
+        _spawn_background(_recheck_duplicate_flagged_rows(pair))
         return {"updated": row}
     except Exception as e:
         print(f"ADMIN PYQ REJECT ERROR: {e}", flush=True)
@@ -13116,7 +13303,7 @@ async def admin_pyq_unreject(body: PyqUnrejectRequest, _: None = Depends(verify_
         # fire-and-forget, and never slows this response down.
         pair = {(row.get("subject"), row.get("language"))}
         _invalidate_pyq_dup_caches(pair)
-        asyncio.create_task(_recheck_duplicate_flagged_rows(pair))
+        _spawn_background(_recheck_duplicate_flagged_rows(pair))
         return {"updated": row}
     except Exception as e:
         print(f"ADMIN PYQ UNREJECT ERROR: {e}", flush=True)
@@ -13194,7 +13381,7 @@ async def admin_pyq_reject_bulk(body: PyqRejectBulkRequest, _: None = Depends(ve
                  for r in updated if r["id"] in rows_by_id}
         if pairs:
             _invalidate_pyq_dup_caches(pairs)
-            asyncio.create_task(_recheck_duplicate_flagged_rows(pairs))
+            _spawn_background(_recheck_duplicate_flagged_rows(pairs))
         if err:
             return {
                 "error": err, "rejected_count": len(updated),
@@ -14239,7 +14426,7 @@ async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, source: str = 
         row = updated[0]
         _invalidate_processed_pdfs_cache()  # review_status -> pending, plus the fields just edited
         if sent & {"question", "chapter", "option_a", "option_b", "option_c", "option_d"}:
-            asyncio.create_task(_embed_pyq_row_background(
+            _spawn_background(_embed_pyq_row_background(
                 row["id"], row.get("question"), row.get("chapter"),
                 row.get("option_a"), row.get("option_b"), row.get("option_c"), row.get("option_d")
             ))
@@ -14339,7 +14526,7 @@ async def admin_mock_needs_fix_update(pyq_id: str, body: ContractorPyqFix, _: No
         row = updated[0]
         _invalidate_processed_pdfs_cache()  # review_status -> pending, plus the fields just edited
         if sent & {"question", "chapter", "option_a", "option_b", "option_c", "option_d"}:
-            asyncio.create_task(_embed_pyq_row_background(
+            _spawn_background(_embed_pyq_row_background(
                 row["id"], row.get("question"), row.get("chapter"),
                 row.get("option_a"), row.get("option_b"), row.get("option_c"), row.get("option_d")
             ))
@@ -14419,7 +14606,7 @@ async def admin_pyq_update(pyq_id: str, body: AdminPyqUpdate, _: None = Depends(
             # fire-and-forget, and never slows this response down.
             pair = {(row.get("subject"), row.get("language"))}
             _invalidate_pyq_dup_caches(pair)
-            asyncio.create_task(_recheck_duplicate_flagged_rows(pair))
+            _spawn_background(_recheck_duplicate_flagged_rows(pair))
         return {"updated": row}
     except Exception as e:
         print(f"ADMIN PYQ UPDATE ERROR: {e}", flush=True)
@@ -14453,7 +14640,7 @@ async def admin_pyq_bulk_update(body: AdminPyqBulkUpdate, _: None = Depends(veri
             pairs = {(r.get("subject"), r.get("language")) for r in updated if r.get("subject")}
             if pairs:
                 _invalidate_pyq_dup_caches(pairs)
-                asyncio.create_task(_recheck_duplicate_flagged_rows(pairs))
+                _spawn_background(_recheck_duplicate_flagged_rows(pairs))
         return {"updated_count": len(updated)}
     except Exception as e:
         print(f"ADMIN PYQ BULK UPDATE ERROR: {e}", flush=True)
@@ -14513,7 +14700,7 @@ async def admin_pyq_delete(pyq_id: str, _: None = Depends(verify_admin)):
         if deleted[0].get("subject"):
             pair = {(deleted[0].get("subject"), deleted[0].get("language"))}
             _invalidate_pyq_dup_caches(pair)
-            asyncio.create_task(_recheck_duplicate_flagged_rows(pair))
+            _spawn_background(_recheck_duplicate_flagged_rows(pair))
         _invalidate_processed_pdfs_cache()  # a deleted row can no longer count toward any PDF's totals
         # Returning the deleted row (not just success:true) is what lets the admin tool's
         # Ctrl+Z undo restore it -- this is a hard DELETE, so this response is the only place
@@ -14561,7 +14748,7 @@ async def contractor_pyq_delete(pyq_id: str, _: None = Depends(verify_contractor
         if deleted[0].get("subject"):
             pair = {(deleted[0].get("subject"), deleted[0].get("language"))}
             _invalidate_pyq_dup_caches(pair)
-            asyncio.create_task(_recheck_duplicate_flagged_rows(pair))
+            _spawn_background(_recheck_duplicate_flagged_rows(pair))
         _invalidate_processed_pdfs_cache()
         return {"success": True, "deleted": deleted[0]}
     except Exception as e:
@@ -17244,7 +17431,7 @@ async def admin_pyq_bulk_create(body: PyqBulkCreate, role: str = Depends(verify_
         else:
             created = []
         for row in created:
-            asyncio.create_task(_embed_pyq_row_background(
+            _spawn_background(_embed_pyq_row_background(
                 row["id"], row.get("question"), row.get("chapter"),
                 row.get("option_a"), row.get("option_b"), row.get("option_c"), row.get("option_d")
             ))
@@ -17257,7 +17444,7 @@ async def admin_pyq_bulk_create(body: PyqBulkCreate, role: str = Depends(verify_
                 asyncio.create_task(_log_pyq_upload(row["id"], CONTRACTOR_UPLOADER_NAME, _pyq_row_has_diagram(row)))
         # Fire-and-forget: flags (and, if AUTO_APPROVE_ENABLED, approves) the new rows -- never
         # allowed to fail or slow this response down, see _auto_check_new_rows_background.
-        asyncio.create_task(_auto_check_new_rows_background(created))
+        _spawn_background(_auto_check_new_rows_background(created))
         # duplicate_item_indexes is the 0-based position, within THIS request's `questions`, of
         # every item skipped as a duplicate -- callers that submit more than one question per
         # request (saveAllReviewed and its contractor twin) need this instead of assuming
@@ -17852,7 +18039,7 @@ async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str,
         if resp.status_code >= 400:
             return {"error": resp.text}
         created = resp.json()[0]
-        asyncio.create_task(_embed_pyq_row_background(
+        _spawn_background(_embed_pyq_row_background(
             created["id"], created.get("question"), created.get("chapter"),
             created.get("option_a"), created.get("option_b"), created.get("option_c"), created.get("option_d")
         ))

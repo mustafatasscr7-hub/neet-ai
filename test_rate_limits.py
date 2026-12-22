@@ -113,9 +113,14 @@ class FakeSupabase:
             dates = params["usage_date"]
             days = dates[4:-1].split(",") if dates.startswith("in.(") else [dates[3:]]
             matches = [r for (t, k, d), r in self.rows.items() if t == table and k == key and d in days]
+            if "tokens_used" in params:  # optional conditional-PATCH filter, e.g. merge_guest_usage's atomic claim
+                want = int(params["tokens_used"][3:])  # "eq.<value>"
+                matches = [r for r in matches if r["tokens_used"] == want]
             if request.method == "PATCH":
                 for r in matches:
                     r.update(json.loads(request.content))
+                if "return=representation" in request.headers.get("prefer", ""):
+                    return httpx.Response(200, json=[dict(r) for r in matches])
                 return httpx.Response(204)
             return httpx.Response(200, json=[dict(r) for r in matches])
         return httpx.Response(200, json=self.tables.get(table, []) if request.method == "GET" else [])
