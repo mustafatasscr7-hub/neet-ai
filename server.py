@@ -2447,6 +2447,29 @@ async def validate_pdf_limits(pdf_b64: "str | None", user_id: str):
             "exceeds_size": exceeds_size, "exceeds_pages": exceeds_pages
         })
 
+# Per-message image-attachment count cap, by plan. chatAttachments.ts's maxImagesForPlan() (and
+# its mobile port) already stop a normal client from attaching more than this before upload, but
+# that's a UI gate only -- nothing server-side counted images on /chat before this, so a modified
+# client (or a direct API call) could send any number regardless of plan. Free/Pro/Max map 1:1
+# here, unlike PDF_LIMITS' tier collapsing, since every plan string get_user_plan can return is
+# already one of these three keys.
+MAX_IMAGES_PER_PLAN = {"free": 1, "pro": 3, "max": 3}
+
+async def validate_image_limits(images: "list | None", user_id: str):
+    """Raises HTTPException(413) before any model call if the request has more images than the
+    user's plan allows -- same timing/shape as validate_pdf_limits above, called from the /chat
+    route handler directly, not from inside stream_response's generator."""
+    count = len(images) if images else 0
+    if count == 0:
+        return
+    plan = await get_user_plan(user_id)
+    limit = MAX_IMAGES_PER_PLAN.get(plan, MAX_IMAGES_PER_PLAN["free"])
+    if count > limit:
+        message = f"Your plan allows up to {limit} image{'s' if limit != 1 else ''} per message."
+        if plan == "free":
+            message += " Upgrade to Pro for more."
+        raise HTTPException(status_code=413, detail={"message": message, "max_images": limit, "count": count})
+
 # ---------- Device-limit enforcement (Pro = 1 device, Max = 2, Free = unenforced) ----------
 # Free is deliberately excluded -- no paid incentive to share a free account, and enforcing this
 # adds friction/support burden for zero revenue protection (explicit product decision, not an
@@ -10534,6 +10557,7 @@ async def chat(message: Message, request: Request, _: None = Depends(rate_limit(
     validate_doubt_length(message.text)
     await enforce_daily_budget(message.user_id, ip)
     await validate_pdf_limits(message.pdf, message.user_id)
+    await validate_image_limits(message.images, message.user_id)
     chat_status_code = _leading_chat_status_code(message.text, message.history, message.images, message.pdf, message.pdf_history, message.image_history)
     return StreamingResponse(
        _sanitize_stream_output(stream_response(message.text, message.history, message.images, message.pdf, message.answer_style, message.student_name, message.language, message.user_id, message.personalize, message.key_points, message.skip_cache, ip, message.running_summary, message.dropped_question, message.dropped_answer, message.pdf_history, message.pdf_name, message.pdf_ref, message.image_history)),
