@@ -9,6 +9,11 @@ these"/"all of the above"/multiple-correct clause on the options-format rule (it
 deliberate re-pin to the new content, not a weakening of the check -- it still fails on any
 UNINTENDED future edit to the prompt text, same as before.
 
+Re-pinned again the same day for a content-safety audit: the conversational branch grew explicit
+romantic-roleplay / illegal-or-dangerous-activity / jailbreak-override handling (the self-harm
+case right above it, item B, already had its own explicit handling from the earlier re-pin and was
+left untouched).
+
 Run with: python test_system_prompt_unchanged.py
 """
 import hashlib
@@ -19,10 +24,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import conftest  # noqa: F401  -- sets dummy provider-key env vars before server.py's module load
 import server
 
-# Captured from server.SYSTEM_PROMPT on the commit that added the safety branch (item B) and the
-# options-format clause (item H) -- see the module docstring above.
-EXPECTED_SHA256 = "5d6b8b3341dcd25bd45cf0fd22658a63057ef34c245fe5573db052a8f393833d"  # pragma: allowlist secret -- a content hash, not a credential
-EXPECTED_LENGTH = 53154
+# Captured from server.SYSTEM_PROMPT on the commit that added the roleplay/illegal-activity/
+# jailbreak-override rules -- see the module docstring above.
+EXPECTED_SHA256 = "456dac6648f858c3b2559d4b6fc92d344df8388529a03f66737ca5f9bf5c43bb"  # pragma: allowlist secret -- a content hash, not a credential
+EXPECTED_LENGTH = 54863
 
 _passed = []
 _failed = []
