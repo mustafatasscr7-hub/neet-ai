@@ -3141,9 +3141,37 @@ async def log_token_usage_with_bonus(user_id: str, tokens: int, ip: str = ""):
         await log_token_usage(user_id, remaining, ip)
 
 import hashlib
+import unicodedata
+
+# Used ONLY to build embedding_cache's own question_hash (get_embedding below) -- never
+# answer_cache, pyq_solution_cache, or anything else, which all stay keyed on the raw text
+# exactly as before. The embedding ITSELF is still computed from the original, un-normalized
+# text; this only widens which questions share one cached embedding row.
+#
+# NFC (canonical composition), not NFKC (compatibility decomposition): NFKC would fold
+# superscript/subscript digits and some symbol variants onto plain digits, which would wrongly
+# merge e.g. "x²" with "x2" -- two different questions. NFC only recomposes a base character
+# with its own combining marks into one precomposed codepoint (how most real text already
+# arrives), so it never changes what a human reader would see, including Devanagari matras: two
+# words that genuinely differ by vowel sign stay different strings.
+#
+# Deliberately does NOT lowercase or touch any punctuation/symbol/digit other than the trailing
+# run stripped below -- "Co" (cobalt) vs "CO" (carbon monoxide), "No" vs "NO", "H2O" vs "H2O2",
+# "x^2" vs "x2", and "CH3-CH2" vs "CH3CH2" must all keep their own, separate cache entries.
+def normalize_for_cache_key(text: str) -> str:
+    normalized = unicodedata.normalize("NFC", text)
+    # Collapses every run of whitespace -- spaces, tabs, newlines alike -- to one space, and
+    # strips any that's now left at either end (a leading/trailing run collapses to a single
+    # edge space, which .strip() then removes).
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    # Trailing sentence punctuation (., ?, !) and any whitespace interleaved with it, repeated --
+    # "is this right??", "is this right? !", "is this right. " and "is this right" all collapse
+    # to the same key. Never touches punctuation anywhere else in the text.
+    normalized = re.sub(r"[\s.?!]+$", "", normalized)
+    return normalized
 
 async def get_embedding(text: str):
-    question_hash = hashlib.sha256(text.encode()).hexdigest()
+    question_hash = hashlib.sha256(normalize_for_cache_key(text).encode()).hexdigest()
     # Service-role key: embedding_cache has RLS with no anon INSERT policy, so writes
     # via the anon key were silently rejected (401) — reads worked, writes never did.
     headers = service_headers()
