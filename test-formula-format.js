@@ -181,7 +181,7 @@ console.log('Editing aids -- paste cleanup (normalize_text port)');
   test('CRLF normalized to LF', () => assert.strictEqual(FormulaFormat.normalizePaste('Line one\r\nLine two'), 'Line one\nLine two'));
   test('lone CR normalized to LF', () => assert.strictEqual(FormulaFormat.normalizePaste('Line one\rLine two'), 'Line one\nLine two'));
   test('zero-width space removed', () => assert.strictEqual(FormulaFormat.normalizePaste('wo​rd'), 'word'));
-  test('zero-width joiner removed', () => assert.strictEqual(FormulaFormat.normalizePaste('wo‍rd'), 'word'));
+  test('zero-width joiner removed', () => assert.strictEqual(FormulaFormat.normalizePaste('wo' + String.fromCharCode(0x200d) + 'rd'), 'word'));
   test('BOM removed', () => assert.strictEqual(FormulaFormat.normalizePaste('﻿word'), 'word'));
   test('soft hyphen removed', () => assert.strictEqual(FormulaFormat.normalizePaste('wo­rd'), 'word'));
   test('ligature fi expanded', () => assert.strictEqual(FormulaFormat.normalizePaste('ﬁle'), 'file'));

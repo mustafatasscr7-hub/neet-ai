@@ -10643,8 +10643,34 @@ async def create_share(req: ShareCreateRequest, _: None = Depends(rate_limit(10,
                   "visibility": visibility}
         )
         if insert_resp.status_code == 409:
-            # id already belongs to some other row (chat_shares.id is a global primary key, not
-            # scoped to this user) -- the client generates a new one and retries silently.
+            # Two shapes of 409 are possible here, told apart by which column(s) Postgres names
+            # in the conflict: (a) the client-chosen id collided with some OTHER row's global
+            # primary key (chat_shares.id isn't scoped to this user) -- the client generates a
+            # new one and retries. (b) a race on THIS chat_id+user_id pair -- a concurrent
+            # request already created (or is committing) the active share this request was also
+            # about to create. Once a partial unique index on chat_shares(chat_id, user_id) WHERE
+            # revoked_at IS NULL exists, Postgres reports that case as 23505 naming chat_id/
+            # user_id, not id; re-read and return that row exactly like the early idempotent
+            # check above, so the race never surfaces as a 500 or a confusing id_taken. This is a
+            # harmless no-op today, before that index is added -- conflict (b) simply can't occur
+            # yet, so every 409 still falls through to the existing id_taken behavior below.
+            conflict_body, conflict_detail = {}, ""
+            try:
+                conflict_body = insert_resp.json()
+                conflict_detail = str(conflict_body.get("details") or conflict_body.get("message") or "")
+            except Exception:
+                pass
+            if conflict_body.get("code") == "23505" and "chat_id" in conflict_detail:
+                dup_resp = await async_client.get(
+                    f"{SUPABASE_URL}/rest/v1/chat_shares", headers=ADMIN_HEADERS,
+                    params={"chat_id": f"eq.{req.chat_id}", "user_id": f"eq.{verified_user_id}", "revoked_at": "is.null",
+                            "select": "id,created_at,updated_at,visibility", "limit": 1}
+                )
+                dup_rows = dup_resp.json() if dup_resp.status_code < 400 else []
+                if dup_rows:
+                    row = dup_rows[0]
+                    return {"id": row["id"], "url": _share_url(row["id"]), "created_at": row["created_at"], "updated_at": row["updated_at"],
+                            "visibility": row.get("visibility") or "public"}
             raise HTTPException(status_code=409, detail="id_taken")
         if insert_resp.status_code >= 400:
             raise RuntimeError(f"chat_shares insert: {insert_resp.status_code} {insert_resp.text[:200]}")
@@ -19965,9 +19991,52 @@ SESSION_FEEDBACK_RATINGS = ("bad", "fine", "good")
 SESSION_FEEDBACK_COMMENT_MAX = 500
 SESSION_FEEDBACK_MIN_INTERVAL_SECONDS = 3600
 SESSION_FEEDBACK_SELECT = "id,user_id,rating,comment,chat_id,ai_reply_count,created_at"
-# User ids with a POST /session-feedback in progress -- closes the gap between the "rated in the
-# last hour?" lookup and the insert, so a double-submit can't slip two rows in.
-_session_feedback_inflight = set()
+# Closes the gap between the "rated in the last hour?" lookup and the insert, so a double-submit
+# can't slip two rows in. Same SET NX EX idiom as _is_duplicate_chat_request above -- Redis first
+# (shared across every worker/replica) when reachable, falling back to the in-process set
+# otherwise, same single-instance caveat as every other in-memory fallback in this file. The
+# Redis value is a random per-request token, not a fixed "1" -- release is a compare-and-delete
+# (below) so a lock that outlived this request's own 60s hold (an abnormally slow request) and
+# was legitimately re-acquired by someone else is never deleted out from under them.
+_REDIS_SESSION_FEEDBACK_LOCK_PREFIX = "neet:sflock:"
+_SESSION_FEEDBACK_LOCK_TTL_SECONDS = 60
+_SESSION_FEEDBACK_UNLOCK_SCRIPT = (
+    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
+)
+_session_feedback_inflight = set()  # in-process fallback, used only when Redis is unavailable
+
+async def _acquire_session_feedback_lock(user_id: str) -> "str | None":
+    """A token to hand back to _release_session_feedback_lock on success, or None if someone
+    else already holds the lock (reject as a duplicate submit)."""
+    now = time.monotonic()
+    if _redis_available(now):
+        try:
+            token = secrets.token_hex(16)
+            acquired = await redis_client.set(
+                _REDIS_SESSION_FEEDBACK_LOCK_PREFIX + user_id, token,
+                nx=True, ex=_SESSION_FEEDBACK_LOCK_TTL_SECONDS
+            )
+            _redis_on_success()
+            return token if acquired else None
+        except Exception as exc:
+            _redis_on_failure(exc)
+    if user_id in _session_feedback_inflight:
+        return None
+    _session_feedback_inflight.add(user_id)
+    return "memory"
+
+async def _release_session_feedback_lock(user_id: str, token: str):
+    if token == "memory":
+        _session_feedback_inflight.discard(user_id)
+        return
+    if _redis_available(time.monotonic()):
+        try:
+            await redis_client.eval(_SESSION_FEEDBACK_UNLOCK_SCRIPT, 1, _REDIS_SESSION_FEEDBACK_LOCK_PREFIX + user_id, token)
+            _redis_on_success()
+        except Exception as exc:
+            _redis_on_failure(exc)
+    # Redis having just gone unavailable between acquire and release is never fatal here either --
+    # the key simply expires on its own TTL instead of being deleted early.
 
 class SessionFeedbackRequest(BaseModel):
     rating: str
@@ -19988,9 +20057,9 @@ async def session_feedback_create(req: SessionFeedbackRequest, _: None = Depends
         raise HTTPException(status_code=400, detail="Invalid chat_id")
     if not 0 <= req.ai_reply_count <= 100000:
         raise HTTPException(status_code=400, detail="Invalid ai_reply_count")
-    if verified_user_id in _session_feedback_inflight:
+    lock_token = await _acquire_session_feedback_lock(verified_user_id)
+    if lock_token is None:
         raise HTTPException(status_code=429, detail="Feedback already sent recently")
-    _session_feedback_inflight.add(verified_user_id)
     try:
         since = datetime.now(timezone.utc) - timedelta(seconds=SESSION_FEEDBACK_MIN_INTERVAL_SECONDS)
         recent = await async_client.get(
@@ -20021,7 +20090,7 @@ async def session_feedback_create(req: SessionFeedbackRequest, _: None = Depends
         print(f"SESSION FEEDBACK ERROR: {type(e).__name__}", flush=True)
         raise HTTPException(status_code=502, detail="Could not save feedback")
     finally:
-        _session_feedback_inflight.discard(verified_user_id)
+        await _release_session_feedback_lock(verified_user_id, lock_token)
 
 @app.get("/admin/session-feedback")
 async def admin_session_feedback_list(

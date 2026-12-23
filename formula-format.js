@@ -26,10 +26,10 @@
 // the first time and never reappear).
 'use strict';
 
-var FF_SUB_DIGIT_MAP = { '0': '₀', '1': '₁', '2': '₂', '3': '₃', '4': '₄', '5': '₅', '6': '₆', '7': '₇', '8': '₈', '9': '₉', '+': '₊', '-': '₋' };
-var FF_SUP_DIGIT_MAP = { '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹', '+': '⁺', '-': '⁻' };
-var FF_SUB_REV_MAP = { '₀': '0', '₁': '1', '₂': '2', '₃': '3', '₄': '4', '₅': '5', '₆': '6', '₇': '7', '₈': '8', '₉': '9', '₊': '+', '₋': '-' };
-var FF_SUP_REV_MAP = { '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9', '⁺': '+', '⁻': '-' };
+var FF_SUB_DIGIT_MAP = { '0': '\u2080', '1': '\u2081', '2': '\u2082', '3': '\u2083', '4': '\u2084', '5': '\u2085', '6': '\u2086', '7': '\u2087', '8': '\u2088', '9': '\u2089', '+': '\u208a', '-': '\u208b' };
+var FF_SUP_DIGIT_MAP = { '0': '\u2070', '1': '\u00b9', '2': '\u00b2', '3': '\u00b3', '4': '\u2074', '5': '\u2075', '6': '\u2076', '7': '\u2077', '8': '\u2078', '9': '\u2079', '+': '\u207a', '-': '\u207b' };
+var FF_SUB_REV_MAP = { '\u2080': '0', '\u2081': '1', '\u2082': '2', '\u2083': '3', '\u2084': '4', '\u2085': '5', '\u2086': '6', '\u2087': '7', '\u2088': '8', '\u2089': '9', '\u208a': '+', '\u208b': '-' };
+var FF_SUP_REV_MAP = { '\u2070': '0', '\u00b9': '1', '\u00b2': '2', '\u00b3': '3', '\u2074': '4', '\u2075': '5', '\u2076': '6', '\u2077': '7', '\u2078': '8', '\u2079': '9', '\u207a': '+', '\u207b': '-' };
 
 function ffMapChars(text, map) {
   var out = '';
@@ -299,10 +299,10 @@ function ffMergeSpacedCharges(text) {
 }
 
 var FF_ARROW_RE_MAP = [
-  [/<=>/g, '⇌'],
-  [/<->/g, '↔'],
-  [/=>/g, '→'],
-  [/->/g, '→'],
+  [/<=>/g, '\u21cc'],
+  [/<->/g, '\u2194'],
+  [/=>/g, '\u2192'],
+  [/->/g, '\u2192'],
 ];
 // Each normalize* pass below takes a {count} accumulator and bumps it once per actual
 // replacement it makes, so the "Formatted N items" toast covers text-wide substitutions
@@ -315,13 +315,13 @@ function ffNormalizeArrows(text, acc) {
   return text;
 }
 
-// "6.022 x 10^23" / "6.022 X 10^23" -> "6.022 × 10²³". Only fires on the literal "10^" marker, so
+// "6.022 x 10^23" / "6.022 X 10^23" -> "6.022" + times sign + "10" + superscript "23". Only fires on the literal "10^" marker, so
 // it never touches an ordinary "x" used as a variable or multiplication word elsewhere.
 var FF_SCI_NOTATION_RE = /(\d(?:\.\d+)?)\s*[xX]\s*10\^(-?\d+)/g;
 function ffNormalizeSciNotation(text, acc) {
   return text.replace(FF_SCI_NOTATION_RE, function (full, mantissa, exp) {
     acc.count++;
-    return mantissa + ' × 10' + ffMapChars(exp, FF_SUP_DIGIT_MAP);
+    return mantissa + ' \u00d7 10' + ffMapChars(exp, FF_SUP_DIGIT_MAP);
   });
 }
 
@@ -332,15 +332,15 @@ function ffNormalizeCaret(text, acc) {
   return text.replace(FF_CARET_RE, function (full, exp) { acc.count++; return ffMapChars(exp, FF_SUP_DIGIT_MAP); });
 }
 
-// "<number> deg" -> "<number>°" -- requires "deg" as its own word right next to the number, so
+// "<number> deg" -> "<number>" + the degree sign -- requires "deg" as its own word right next to the number, so
 // "degree"/"degraded" are never affected. "deg C"/"deg F"/"deg K" (the common temperature-unit
 // idiom) also drops the space before the unit letter; a bare "<number> deg" with no unit letter
 // following keeps whatever whitespace came after "deg" untouched.
 var FF_DEGREE_UNIT_RE = /(-?\d+(?:\.\d+)?)\s*deg\s*([CFK])\b/g;
 var FF_DEGREE_RE = /(-?\d+(?:\.\d+)?)\s*deg\b/g;
 function ffNormalizeDegree(text, acc) {
-  text = text.replace(FF_DEGREE_UNIT_RE, function (full, num, unit) { acc.count++; return num + '°' + unit; });
-  return text.replace(FF_DEGREE_RE, function (full, num) { acc.count++; return num + '°'; });
+  text = text.replace(FF_DEGREE_UNIT_RE, function (full, num, unit) { acc.count++; return num + '\u00b0' + unit; });
+  return text.replace(FF_DEGREE_RE, function (full, num) { acc.count++; return num + '\u00b0'; });
 }
 
 // Splits `text` into alternating [outsideMath, mathSpan, outsideMath, ...] on $...$/$$...$$
@@ -378,7 +378,7 @@ function ffFormatSegment(text) {
     var j = idx + dir;
     while (j >= 0 && j < pieces.length) {
       if (/^\s*$/.test(pieces[j])) { j += dir; continue; }
-      if (pieces[j] === '+' || /^[→←↔⇌⇄]$/.test(pieces[j])) { j += dir; continue; } // see through a bare "+"/arrow to the formula beyond it
+      if (pieces[j] === '+' || /^[\u2192\u2190\u2194\u21cc\u21c4]$/.test(pieces[j])) { j += dir; continue; } // see through a bare "+"/arrow to the formula beyond it
       var c = classified[j];
       return !!(c && (c.tier === 'strong' || c.tier === 'ion'));
     }
@@ -427,15 +427,15 @@ function ffToggleScript(text, map, revMap) {
 function ffToggleSub(text) { return ffToggleScript(text, FF_SUB_DIGIT_MAP, FF_SUB_REV_MAP); }
 function ffToggleSup(text) { return ffToggleScript(text, FF_SUP_DIGIT_MAP, FF_SUP_REV_MAP); }
 
-var FF_ARROWS = ['→', '←', '↔', '⇌', '⇄', '↑', '↓'];
-var FF_SYMBOLS = ['°', '±', '×', '÷', '−', '·', '≤', '≥', '≈', '∞', 'μ', 'Å', '‰', 'α', 'β', 'γ', 'δ', 'σ', 'π', 'Δ'];
+var FF_ARROWS = ['\u2192', '\u2190', '\u2194', '\u21cc', '\u21c4', '\u2191', '\u2193'];
+var FF_SYMBOLS = ['\u00b0', '\u00b1', '\u00d7', '\u00f7', '\u2212', '\u00b7', '\u2264', '\u2265', '\u2248', '\u221e', '\u03bc', '\u00c5', '\u2030', '\u03b1', '\u03b2', '\u03b3', '\u03b4', '\u03c3', '\u03c0', '\u0394'];
 
 // Paste cleanup -- the same rules as ncert_clean_manual.py's normalize_text() (commit 9f210e3):
 // CRLF/CR -> LF, NFC composition, ligature expansion, invisible-mark removal, horizontal
 // whitespace collapse that preserves paragraph newlines. Deliberately leaves quotes/dashes alone,
 // same as the server-side version, so a hand-typed en dash or curly quote survives untouched.
-var FF_LIGATURES = { 'ﬀ': 'ff', 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬃ': 'ffi', 'ﬄ': 'ffl' };
-var FF_INVISIBLE_RE = /[​‌‍⁠﻿­]/g;
+var FF_LIGATURES = { '\ufb00': 'ff', '\ufb01': 'fi', '\ufb02': 'fl', '\ufb03': 'ffi', '\ufb04': 'ffl' };
+var FF_INVISIBLE_RE = /[\u200b\u200c\u200d\u2060\ufeff\u00ad]/g;
 function ffNormalizePaste(s) {
   if (!s) return s;
   s = s.replace(/\r\n/g, '\n').replace(/\r/g, '\n');

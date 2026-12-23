@@ -94,6 +94,7 @@ class FakeSupabase:
         self.invites = []  # list of {share_id, email, created_at} -- no real id needed for tests
         self.insert_calls = 0
         self.view_rpc_calls = 0
+        self.force_insert_conflict = None  # {"kind": "chat_pair", "winner": {...}} or {"kind": "id_pkey"}
 
     def seed_chat(self, chat_id, user_id, title, messages):
         self.chats[chat_id] = {"id": chat_id, "user_id": user_id, "title": title, "messages": messages}
@@ -142,6 +143,26 @@ class FakeSupabase:
                     headers["content-range"] = f"0-0/{len(matches)}"
                 return httpx.Response(200, json=matches, headers=headers)
             if method == "POST":
+                if self.force_insert_conflict:
+                    conflict = self.force_insert_conflict
+                    self.force_insert_conflict = None
+                    if conflict["kind"] == "chat_pair":
+                        # Simulates another request's insert committing concurrently, right
+                        # between this request's own early SELECT (which found nothing) and its
+                        # INSERT -- the future partial unique index would report this as 23505
+                        # naming chat_id/user_id, never id.
+                        winner = conflict["winner"]
+                        self.shares[winner["id"]] = dict(winner)
+                        return httpx.Response(409, json={
+                            "code": "23505",
+                            "details": f"Key (chat_id, user_id)=({winner['chat_id']}, {winner['user_id']}) already exists.",
+                            "message": "duplicate key value violates unique constraint \"chat_shares_active_chat_user_key\"",
+                        })
+                    return httpx.Response(409, json={
+                        "code": "23505",
+                        "details": "Key (id)=(some-other-share-id) already exists.",
+                        "message": "duplicate key value violates unique constraint \"chat_shares_pkey\"",
+                    })
                 body = json.loads(request.content)
                 self.shares[body["id"]] = dict(body)
                 self.insert_calls += 1
@@ -296,6 +317,37 @@ def test_create_idempotent(client, fake):
     check("both calls succeed", r1.status_code == 200 and r2.status_code == 200, (r1.text, r2.text))
     check("same share id both times", r1.json()["id"] == r2.json()["id"], (r1.json(), r2.json()))
     check("only one row was ever inserted", fake.insert_calls == 1, fake.insert_calls)
+
+
+def test_create_race_on_insert_returns_existing_not_500(client, fake):
+    print("\n# a race on INSERT (409/23505 naming chat_id+user_id, from the future partial unique "
+          "index) is resolved like the early idempotent read: re-read and return the other "
+          "request's share, never a 500 -- works today even though that index doesn't exist yet")
+    reset(fake)
+    winner_time = "2026-12-20T10:00:00+00:00"
+    fake.force_insert_conflict = {
+        "kind": "chat_pair",
+        "winner": {
+            "id": "concurrent-winner-id", "user_id": UID_A, "chat_id": CHAT_1, "title": "My doubt chat",
+            "snapshot": {"title": "My doubt chat", "messages": []},
+            "created_at": winner_time, "updated_at": winner_time, "revoked_at": None, "view_count": 0,
+            "visibility": "public",
+        },
+    }
+    r = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a"))
+    check("race on insert still returns 200, never a 500", r.status_code == 200, r.text)
+    check("returns the OTHER (concurrent) request's share, not a fresh one", r.json()["id"] == "concurrent-winner-id", r.json())
+    check("the losing insert was never counted as a successful row", fake.insert_calls == 0, fake.insert_calls)
+
+
+def test_create_id_pkey_conflict_still_id_taken(client, fake):
+    print("\n# a genuine id-pkey collision (409/23505 naming id, not chat_id) keeps today's "
+          "behavior: id_taken, so chat.html's existing retry-with-a-new-id flow is untouched")
+    reset(fake)
+    fake.force_insert_conflict = {"kind": "id_pkey"}
+    r = client.post("/shares", json={"chat_id": CHAT_1}, headers=auth("token-a"))
+    check("id-pkey conflict -> 409 id_taken", r.status_code == 409 and r.json().get("detail") == "id_taken", r.text)
+    check("nothing was inserted", fake.insert_calls == 0, fake.insert_calls)
 
 
 def test_message_count_cap(client, fake):
@@ -780,6 +832,8 @@ if __name__ == "__main__":
     test_ownership_enforced(tc, fake)
     test_invalid_chat_id(tc, fake)
     test_create_idempotent(tc, fake)
+    test_create_race_on_insert_returns_existing_not_500(tc, fake)
+    test_create_id_pkey_conflict_still_id_taken(tc, fake)
     test_message_count_cap(tc, fake)
     test_snapshot_byte_cap(tc, fake)
     test_active_share_limit(tc, fake)
