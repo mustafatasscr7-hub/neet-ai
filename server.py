@@ -375,7 +375,18 @@ class _BodyTooLarge(Exception):
     pass
 
 async def _send_413(send, max_bytes):
-    body = json.dumps({"detail": f"Request body too large (max {max_bytes // (1024 * 1024)} MB)."}).encode("utf-8")
+    max_mb = max_bytes // (1024 * 1024)
+    # max_file_mb is the raw-body cap translated back to the decoded-file size a student actually
+    # picked (base64 inflates by ~4/3), so chat.html can tell them "use a file under N MB" in terms
+    # that match the file picker, not this wire-level JSON body limit -- the two other /chat 413
+    # shapes (validate_doubt_length, validate_pdf_limits below) already nest their detail as an
+    # object with a "message" plus the numbers that produced it; this one used to be a bare string,
+    # the one shape chat.html's response.json().detail handling couldn't parse into a real message.
+    max_file_mb = (max_bytes * 3 // 4) // (1024 * 1024)
+    body = json.dumps({"detail": {
+        "message": f"Request body too large (max {max_mb} MB).",
+        "max_mb": max_mb, "max_file_mb": max_file_mb, "request_too_large": True
+    }}).encode("utf-8")
     await send({
         "type": "http.response.start",
         "status": 413,

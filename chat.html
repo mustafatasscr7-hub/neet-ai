@@ -3003,6 +3003,13 @@
     // user message). Reset in sendMessage's own finally, so it always clears even if an upload
     // throws or a slash command returns early.
     let sendInProgress = false;
+    // Same race, same fix shape, for Retry: performAnswerRetry's getResendAttachments() await
+    // (a real network re-fetch after a reload -- see its own comment) runs before streamAIResponse
+    // ever sets isStreaming, so a second Retry click landing in that window used to bypass the
+    // `if (isStreaming) return` guard entirely and append a second .inline-regen-spinner onto the
+    // same bubble. Set the instant retryMessage/retryUserMessage are entered, cleared in
+    // performAnswerRetry's own finally.
+    let retryInProgress = false;
     let streamController = null;
     let userScrolled = false;
     let conversations = [];
@@ -8415,11 +8422,16 @@ function plainTextFromMarkdown(text) {
     sfbBannerObserver.observe(document.body, { childList: true });
 
     async function retryMessage(btn) {
-      if (isStreaming) return;
+      if (isStreaming || retryInProgress) return;
       const row = btn.closest('.message-row');
       const aiIndex = parseInt(row.dataset.msgIndex, 10);
       if (isNaN(aiIndex) || aiIndex < 1) return;
-      await performAnswerRetry(row, aiIndex);
+      retryInProgress = true;
+      try {
+        await performAnswerRetry(row, aiIndex);
+      } finally {
+        retryInProgress = false;
+      }
     }
 
     // Retry on the student's OWN message, next to Edit -- regenerates the answer that follows it
@@ -8432,19 +8444,24 @@ function plainTextFromMarkdown(text) {
     // renderMessageRange already builds for a reload that ended on an unanswered user message, then
     // regenerate into that, which is equivalent to a fresh generate.
     async function retryUserMessage(btn) {
-      if (isStreaming) return;
+      if (isStreaming || retryInProgress) return;
       const row = btn.closest('.message-row');
       const userIndex = parseInt(row.dataset.msgIndex, 10);
       if (isNaN(userIndex)) return;
       const aiIndex = userIndex + 1;
-      let aiRow = chatWindow.querySelector(`.message-row.ai[data-msg-index="${aiIndex}"]`);
-      if (!aiRow) {
-        const bubble = addMessageRow('ai', '', undefined, aiIndex);
-        aiRow = bubble.closest('.message-row');
-        const oldActions = aiRow.querySelector('.message-actions');
-        if (oldActions) oldActions.replaceWith(buildRetryOnlyActionsDiv(''));
+      retryInProgress = true;
+      try {
+        let aiRow = chatWindow.querySelector(`.message-row.ai[data-msg-index="${aiIndex}"]`);
+        if (!aiRow) {
+          const bubble = addMessageRow('ai', '', undefined, aiIndex);
+          aiRow = bubble.closest('.message-row');
+          const oldActions = aiRow.querySelector('.message-actions');
+          if (oldActions) oldActions.replaceWith(buildRetryOnlyActionsDiv(''));
+        }
+        await performAnswerRetry(aiRow, aiIndex);
+      } finally {
+        retryInProgress = false;
       }
-      await performAnswerRetry(aiRow, aiIndex);
     }
 
     async function performAnswerRetry(row, aiIndex) {
@@ -11471,24 +11488,42 @@ function plainTextFromMarkdown(text) {
             showErrorBubble(t('chat', msgKey), aiIndex, retryTarget);
           } else if (response.status === 413) {
             let detail = {};
-            try { detail = (await response.json()).detail || {}; } catch (e) {}
-            // Two different things share this status code: a too-long doubt (max_chars) and an
-            // oversized PDF (max_mb) -- distinguished by which fields the backend's own detail
-            // object actually carries, since validate_doubt_length and validate_pdf_limits never
-            // both fire on the same request (a doubt-length rejection happens before the PDF
-            // check even runs).
+            try { detail = (await response.json()).detail; } catch (e) {}
+            // server.py's own _send_413 (the raw request-body cap, ahead of any route) sends
+            // detail as a plain string; every other 413 here (validate_doubt_length,
+            // validate_pdf_limits) nests it as an object instead -- normalized to an object here
+            // so the checks below never have to special-case which shape they got.
+            if (typeof detail === 'string') detail = { message: detail };
+            if (!detail || typeof detail !== 'object') detail = {};
+            // Four different things share this status code, distinguished by which fields the
+            // backend's own detail object actually carries (checked in this order since
+            // request_too_large and the PDF-plan-limit case both carry max_mb):
+            //   1. a too-long doubt (max_chars)
+            //   2. a corrupted/password-protected PDF fitz couldn't even open (unreadable) --
+            //      previously fell through to case 4 below and showed a garbled "exceeds your
+            //      plan's limit ( MB /  pages)" instead of the real reason
+            //   3. the raw request-body cap itself, hit before any plan check ever ran
+            //      (request_too_large) -- previously the same garbled message as above, since a
+            //      bare string detail has no .max_mb/.max_pages for case 4 to read
+            //   4. an oversized PDF for the student's own plan (max_mb/max_pages)
             let msg;
             if (detail.max_chars !== undefined) {
               msg = t('chat', 'doubtTooLong')
                 .replace('{length}', localizeNum(detail.length ?? ''))
                 .replace('{max}', localizeNum(detail.max_chars ?? ''));
-            } else {
+            } else if (detail.unreadable) {
+              msg = detail.message || t('chat', 'genericErrorRetry');
+            } else if (detail.request_too_large) {
+              msg = t('chat', 'fileTooLarge').replace('{size}', localizeNum(detail.max_file_mb ?? detail.max_mb ?? ''));
+            } else if (detail.max_pages !== undefined) {
               msg = t('chat', 'pdfLimitExceeded')
                 .replace('{size}', localizeNum(detail.max_mb ?? ''))
                 .replace('{pages}', localizeNum(detail.max_pages ?? ''));
               if (detail.next_tier) {
                 msg += ' ' + t('chat', 'pdfLimitUpgrade').replace('{tier}', detail.next_tier);
               }
+            } else {
+              msg = t('chat', 'genericErrorRetry');
             }
             showErrorBubble(msg, aiIndex, retryTarget);
           } else {
@@ -15699,6 +15734,14 @@ function plainTextFromMarkdown(text) {
         document.getElementById('sendIcon').style.display = 'block';
         document.getElementById('stopIcon').style.display = 'none';
         document.querySelectorAll('.typing-row').forEach(r => { clearInterval(r._thinkingInterval); r.remove(); });
+        // A retry's loader (.inline-regen-spinner, appended inside the existing bubble -- see
+        // streamAIResponse's retryTarget branch) used to be left on screen here: this handler only
+        // ever cleared a fresh send's .typing-row, relying on the abort eventually rejecting the
+        // fetch and streamAIResponse's own catch block (which calls removeTypingRow, covering both
+        // cases) to clean it up asynchronously. Clearing it here too makes Stop end the loader
+        // immediately and synchronously, not just once that rejection round-trips.
+        document.querySelectorAll('.inline-regen-spinner').forEach(s => s.remove());
+        document.querySelectorAll('.message-bubble.regenerating').forEach(b => b.classList.remove('regenerating'));
       } else {
         sendMessage();
       }
