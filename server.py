@@ -2113,6 +2113,24 @@ def service_headers(extra: Optional[dict] = None) -> dict:
 
 ADMIN_HEADERS = service_headers()
 
+# Same reasoning as service_headers() above, for the anon-equivalent SUPABASE_KEY: Supabase's
+# newer "sb_publishable_..." key format is not a JWT and is rejected if ever sent as
+# Authorization: Bearer, so every anon-role call that is NOT made on a specific user's behalf
+# (no user access token to send) goes through this helper instead of re-sending SUPABASE_KEY
+# itself as the bearer value. Dropping Authorization entirely here is not a behavior change for
+# the legacy anon JWT either -- Supabase's gateway already resolves the "anon" role from apikey
+# alone when no Authorization header is present (see /auth/send-otp just above, which has done
+# exactly this all along). A call made on behalf of a signed-in user still sends that user's own
+# "Authorization: Bearer <access token>" alongside apikey -- that is a different credential and
+# is untouched by this helper.
+def anon_headers(extra: Optional[dict] = None) -> dict:
+    headers = {"apikey": SUPABASE_KEY}
+    if extra:
+        headers.update(extra)
+    return headers
+
+ANON_HEADERS = anon_headers()
+
 # ---------- Daily AI usage budget (per-user, rolling 24h cooldown from when the limit is hit) ----------
 from datetime import datetime, timezone, timedelta, date
 
@@ -5698,7 +5716,7 @@ async def _diagram_exists_for(text: str) -> bool:
     clarification option won't be offered, same fail-safe direction as /diagram-match itself."""
     try:
         embedding = await get_embedding(text)
-        headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}", "Content-Type": "application/json"}
+        headers = anon_headers({"Content-Type": "application/json"})
         response = await async_client.post(
             f"{SUPABASE_URL}/rest/v1/rpc/match_diagrams",
             headers=headers,
@@ -11360,7 +11378,7 @@ async def get_neet_exam_dates(_: None = Depends(rate_limit(30, 60))):
     try:
         response = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/neet_exam_dates",
-            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+            headers=ANON_HEADERS,
             params={"select": "year,exam_date", "order": "year.asc"}
         )
         if response.status_code != 200:
@@ -11442,7 +11460,7 @@ async def _diagram_match_rows(text: str, answer: str):
     if candidate:
         chapters_resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/diagrams",
-            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+            headers=ANON_HEADERS,
             params={"select": "chapter", "reviewed": "eq.true"}
         )
         known_chapters = sorted(set(r["chapter"] for r in chapters_resp.json() if r.get("chapter"))) if chapters_resp.status_code == 200 else []
@@ -11453,7 +11471,7 @@ async def _diagram_match_rows(text: str, answer: str):
     async def _search(embedding):
         response = await async_client.post(
             f"{SUPABASE_URL}/rest/v1/rpc/match_diagrams",
-            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}", "Content-Type": "application/json"},
+            headers=anon_headers({"Content-Type": "application/json"}),
             json={"query_embedding": embedding, "match_threshold": DIAGRAM_MATCH_THRESHOLD, "match_count": 1, "filter_chapter": chapter}
         )
         # Out of scope for the off-topic gate (no gate threshold passed below -- this RPC is
@@ -11534,7 +11552,7 @@ async def list_diagrams(subject: str = "", class_num: int = 0, _: None = Depends
             params["class"] = f"eq.{class_num}"
         response = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/diagrams",
-            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+            headers=ANON_HEADERS,
             params=params
         )
         if response.status_code >= 400:
@@ -11609,7 +11627,7 @@ async def get_available_mock_tests(user_id: str = "", verified_user_id: str = De
         raise HTTPException(status_code=401, detail="Not authenticated")
     user_id = verified_user_id
     try:
-        headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
+        headers = ANON_HEADERS
         response = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/mock_tests",
             headers=headers,

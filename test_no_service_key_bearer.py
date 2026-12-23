@@ -1,19 +1,20 @@
-"""Regression test for the sb_secret key migration: Supabase's newer "sb_secret_..." key format
-is rejected outright if it is ever sent as "Authorization": f"Bearer ...", so the service key must
-only ever be sent in the "apikey" header (server.py's service_headers() helper, and each
-standalone script's own small header dict). Fails if a service key is ever put back into an
-Authorization: Bearer header in server.py or in any of the 16 standalone scripts that talk to
-Supabase with the service key.
+"""Regression test for the sb_secret/sb_publishable key migration: Supabase's newer
+"sb_secret_..."/"sb_publishable_..." key formats are rejected outright if ever sent as
+"Authorization": f"Bearer ...", so both the service key and the anon key must only ever be sent
+in the "apikey" header (server.py's service_headers()/anon_headers() helpers, and each standalone
+script's own small header dict). Fails if a service key OR SUPABASE_KEY is ever put back into an
+Authorization: Bearer header in server.py, or if a service key is put back into one in any of the
+16 standalone scripts that talk to Supabase with the service key.
 
 A USER's own access-token Authorization header (e.g. f"Bearer {token}", f"Bearer
 {session['access_token']}") is a completely different credential and must never be flagged --
 this only looks for a Supabase key-ish name sitting inside an Authorization: Bearer construction.
 
-In server.py, SUPABASE_KEY (the anon key) is legitimately sent as a Bearer value in a few places
-(alongside a user's own identity) and must NOT be flagged -- only a name containing "service_key"
-is checked there. In the 16 standalone scripts, there is no separate anon-key concept: whichever
-single key variable each one holds (often named plain SUPABASE_KEY) IS the service key, so both
-"service_key" and "supabase_key" are checked for those files.
+In server.py there is no longer any legitimate exception: every anon-role call now goes through
+anon_headers()/ANON_HEADERS (apikey only), so both "service_key" and "supabase_key" are checked
+there. In the 16 standalone scripts, there is no separate anon-key concept: whichever single key
+variable each one holds (often named plain SUPABASE_KEY) IS the service key, so both
+"service_key" and "supabase_key" are checked for those files too.
 
 Run with: python test_no_service_key_bearer.py
 """
@@ -32,7 +33,7 @@ SCRIPT_FILES = [
     "scan_ncert_flip_pairs.py", "seed_personalised_tests.py", "tag_chapters.py",
 ]
 
-SERVER_KEY_NAME_RE = re.compile(r"service_key", re.IGNORECASE)
+SERVER_KEY_NAME_RE = re.compile(r"service_key|supabase_key", re.IGNORECASE)
 SCRIPT_KEY_NAME_RE = re.compile(r"service_key|supabase_key", re.IGNORECASE)
 
 # One logical "Authorization": f"Bearer {NAME}" (or 'Bearer ' + NAME) construction always sits on
