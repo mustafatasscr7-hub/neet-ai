@@ -556,7 +556,9 @@ function ffConvertFractions(text) {
 // quoted spans are left completely untouched; a bare "'" is deliberately NOT treated as a quote
 // delimiter since an apostrophe in an ordinary contraction ("don't") is far too common to use
 // safely as a span boundary.
-var FF_ALWAYS_BINARY_RE = /[ \t]*(<=|>=|[=\u00d7\u00f7\u00b1\u2248\u2192\u21cc<>\u2264\u2265\u2260])[ \t]*/g;
+// \u2194 (the double-headed arrow, "<->") joins \u2192/\u21cc here so all three reaction/relation
+// arrows this module can produce are spaced consistently.
+var FF_ALWAYS_BINARY_RE = /[ \t]*(<=|>=|[=\u00d7\u00f7\u00b1\u2248\u2192\u2194\u21cc<>\u2264\u2265\u2260])[ \t]*/g;
 var FF_PLUS_GLUED_RE = /(?<=[A-Za-z0-9)])(\+)(?=[A-Za-z0-9(])/g;
 var FF_MINUS_GLUED_RE = /(?<=[0-9)])(-)(?=[0-9(])/g;
 var FF_PLUSMINUS_SPACED_RE = /(?<=[A-Za-z0-9)])[ \t]+([+\-])[ \t]+(?=[A-Za-z0-9(])/g;
@@ -749,6 +751,138 @@ function ffParsePreview(text) {
   return blocks;
 }
 
+// ---------------- Smart typing (trigger-based, cursor-local formatting) ----------------
+// admin-ncert-content.html's "Smart typing" toggle calls ffSmartTypingTransform once per trigger
+// keystroke (space, Enter, closing bracket, Tab) with a small bounded window of plain text ending
+// exactly where the trigger lands (never the whole section -- a fixed-size window is what keeps
+// this O(1) regardless of document length; see admin-ncert-content.html's own window-extraction
+// comment for how that window is kept token-boundary-safe). Every rule here only ever rewrites a
+// SUFFIX of that window -- the token/expression just completed -- returning {start, text} meaning
+// "ctx.slice(start) becomes text"; null means no rule matched, so nothing happens at all, same
+// "when unsure, do nothing" rule the rest of this module already follows.
+//
+// Reuses ffFormatText (molecular formulas/ions/isotopes, the existing "->"/"=>" arrows, scientific
+// notation, caret superscript, "N deg" -> degree) and ffTidyEquations (operator spacing, with its
+// own ion-charge/hyphenated-word/quoted-span safeguards already built in) as the generic fallback,
+// rather than re-implementing any of that detection. The handful of genuinely new patterns this
+// feature adds -- inline "a/b" fractions, 6 new symbol substitutions, "_3" subscript, "x"/"*"
+// between two literal numbers -- are kept as their own small functions instead of being folded
+// into ffFormatSegment itself, so the existing "Format formula" button, "Tidy equations" and paste
+// auto-format keep exactly their previously-tested behavior.
+
+// Unlike the fraction/multiply/underscore rules below, a symbol is often NOT the very last thing
+// typed before the trigger -- "x>=3 " finishes with "3", not "=", so the sequence sits a couple of
+// characters BEFORE the end of ctx by the time the trigger fires. Searching only the last
+// FF_SMART_SYMBOL_LOOKBACK characters (comfortably more than the longest pattern here) rather than
+// the whole (possibly 200-character) window keeps this from ever reaching back into unrelated
+// earlier text that happens to contain one of these rare sequences.
+var FF_SMART_SYMBOL_RE = /<->|<=>|>=|<=|\+-|!=|~=|->/g;
+var FF_SMART_SYMBOL_MAP = {
+  '<->': '\u2194', '<=>': '\u21cc', '>=': '\u2265', '<=': '\u2264',
+  '+-': '\u00b1', '!=': '\u2260', '~=': '\u2248', '->': '\u2192',
+};
+var FF_SMART_SYMBOL_LOOKBACK = 12;
+function ffSmartSymbol(ctx) {
+  var sliceStart = Math.max(0, ctx.length - FF_SMART_SYMBOL_LOOKBACK);
+  var near = ctx.slice(sliceStart);
+  var re = new RegExp(FF_SMART_SYMBOL_RE.source, 'g');
+  var last = null, m;
+  while ((m = re.exec(near))) last = m;
+  if (!last) return null;
+  var start = sliceStart + last.index;
+  var matchEnd = start + last[0].length;
+  return { start: start, text: FF_SMART_SYMBOL_MAP[last[0]] + ctx.slice(matchEnd) };
+}
+
+// "3 x 4" / "3 * 4" -> "3 \u00d7 4". Requires an explicit space on BOTH sides of the x/* so the
+// very common algebraic shorthand "3x" (three times the variable x, not "three times four") is
+// never touched, and requires a literal DIGIT (not a variable) on both sides too, since "a x b" has
+// no comparably unambiguous cue the way two literal numbers do.
+var FF_SMART_MULTIPLY_RE = /(\d(?:\.\d+)?)([ \t]+)[x*]([ \t]+)(\d(?:\.\d+)?)$/;
+function ffSmartMultiply(ctx) {
+  var m = FF_SMART_MULTIPLY_RE.exec(ctx);
+  if (!m) return null;
+  var opStart = m.index + m[1].length + m[2].length;
+  return { start: opStart, text: '\u00d7' + ctx.slice(opStart + 1) };
+}
+
+// "_3" / "_-2" -> subscript -- the underscore counterpart to the existing caret-to-superscript
+// rule (ffNormalizeCaret), which this deliberately mirrors character-for-character.
+var FF_SMART_UNDERSCORE_RE = /_(-?[0-9]+[+-]?|[+-])$/;
+function ffSmartUnderscoreSub(ctx) {
+  var m = FF_SMART_UNDERSCORE_RE.exec(ctx);
+  if (!m) return null;
+  return { start: m.index, text: ffMapChars(m[1], FF_SUB_DIGIT_MAP) };
+}
+
+// Inline single-line fractions: "3/4", "a/b", "(x+1)/(x-1)", "mv/r" -> "(3 / 4)" etc. Narrow
+// operand shapes on purpose: a short bare alnum run with no operators (an expression with one, like
+// "x+1", must be parenthesised first -- same as the task's own example) or a single non-nested
+// parenthesised group. Everything below this is an explicit guard against one real false positive
+// this shape can otherwise produce; "when unsure, do nothing" wins every one of them.
+var FF_SMART_FRACTION_OPERAND = '(?:\\([^()]{1,30}\\)|[A-Za-z0-9]{1,6})';
+var FF_SMART_FRACTION_RE = new RegExp('(' + FF_SMART_FRACTION_OPERAND + ')\\/(' + FF_SMART_FRACTION_OPERAND + ')$');
+// Unit-like and ordinary-English word pairs that look exactly like a bare fraction but never are
+// one -- the task's own requested "one place" to keep this list; extend here, nowhere else, if a
+// real false positive turns up in practice. Keyed both as typed and lowercased, since the prose
+// pairs are never meant to be case-sensitive (an "And/Or" at a sentence start must still match).
+var FF_SMART_FRACTION_DENYLIST = {};
+[
+  // unit-like pairs (physics/chem case matters in principle, but a lowercase fallback is kept too)
+  'm/s', 'km/h', 'km/hr', 'm/s2', 'cm/s', 'mm/s', 'rad/s', 'g/cm3', 'g/mL', 'kg/m3', 'mol/L',
+  'mol/dm3', 'g/mol', 'J/K', 'J/kg', 'N/m', 'N/kg', 'N/m2', 'C/kg', 'V/m', 'W/m2', 'cal/g',
+  'mg/L', 'mL/min', 'mg/mL', 'mg/kg', 'km/s', 'rev/min', 'm/min',
+  // ordinary English word pairs, never a fraction
+  'and/or', 'he/she', 'his/her', 'him/her', 'she/he', 'her/him', 'yes/no', 'on/off',
+  'true/false', 'pass/fail', 'either/or', 'his/hers',
+].forEach(function (s) { FF_SMART_FRACTION_DENYLIST[s] = true; FF_SMART_FRACTION_DENYLIST[s.toLowerCase()] = true; });
+// A figure/page/equation/etc reference immediately before the match -- "Fig. 3/4" means figures 3
+// and 4, not three-quarters.
+var FF_SMART_FRACTION_REF_WORD_RE = /(?:fig|figure|page|pg|p|eq|equation|table|ch|chapter|section|sec|no|q|question)\.?[ \t]*$/i;
+function ffSmartFractionLooksLikeYear(s) { return /^(?:19|20)\d{2}$/.test(s); }
+
+function ffSmartFraction(ctx) {
+  var m = FF_SMART_FRACTION_RE.exec(ctx);
+  if (!m) return null;
+  var start = m.index;
+  // Still inside an unbroken "protocol://..." run right up to this match -- a URL, not a fraction.
+  if (/:\/\/[^\s]*$/.test(ctx.slice(0, start))) return null;
+  // Another '/' sits immediately before this match -- a multi-part date/path, e.g. "3/4/2024"
+  // (typed continuously, the trigger only fires once, after the whole thing).
+  if (start > 0 && ctx[start - 1] === '/') return null;
+  if (FF_SMART_FRACTION_DENYLIST[m[0]] || FF_SMART_FRACTION_DENYLIST[m[0].toLowerCase()]) return null;
+  if (FF_SMART_FRACTION_REF_WORD_RE.test(ctx.slice(0, start))) return null;
+  // An academic-year-style range ("2023/2024"), not a fraction.
+  if (ffSmartFractionLooksLikeYear(m[1]) && ffSmartFractionLooksLikeYear(m[2])) return null;
+  return { start: start, text: '(' + m[1] + ' / ' + m[2] + ')' };
+}
+
+// Composes every rule above in sequence over a working copy of ctx -- not "try each until one
+// matches, stop", since a real keystroke often wants more than one of them at once: "x>=3 " should
+// both become the "\u2265" symbol AND pick up the spacing ffTidyEquations would add around it
+// ("x \u2265 3"), in one trigger, not two. ffFormatText (molecular formulas/ions/isotopes, the
+// existing "->"/"=>" arrows, scientific notation, caret superscript, "N deg") and ffTidyEquations
+// (operator spacing, its own ion-charge/hyphenated-word/quoted-span safeguards already built in)
+// run last, over whatever the narrower rules already produced, covering everything else this
+// task's spec asks for without any of it being reimplemented here. Returns null (nothing changed)
+// unless the whole pipeline together produced a different string than ctx.
+function ffSmartTypingTransform(ctx) {
+  if (!ctx) return null;
+  var working = ctx;
+  var frac = ffSmartFraction(working);
+  if (frac) working = working.slice(0, frac.start) + frac.text;
+  var sym = ffSmartSymbol(working);
+  if (sym) working = working.slice(0, sym.start) + sym.text;
+  var mul = ffSmartMultiply(working);
+  if (mul) working = working.slice(0, mul.start) + mul.text;
+  var under = ffSmartUnderscoreSub(working);
+  if (under) working = working.slice(0, under.start) + under.text;
+  working = ffFormatText(working).text;
+  working = ffTidyEquations(working).text;
+  if (working === ctx) return null;
+  return { start: 0, text: working };
+}
+
 var FormulaFormat = {
   formatText: ffFormatText,
   normalizePaste: ffNormalizePaste,
@@ -758,6 +892,7 @@ var FormulaFormat = {
   tidyEquations: ffTidyEquations,
   checkSectionIssues: ffCheckSectionIssues,
   parsePreview: ffParsePreview,
+  smartTypingTransform: ffSmartTypingTransform,
   ARROWS: FF_ARROWS,
   SYMBOLS: FF_SYMBOLS,
   SUB_DIGIT_MAP: FF_SUB_DIGIT_MAP,

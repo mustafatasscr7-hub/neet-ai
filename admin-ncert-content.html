@@ -179,6 +179,11 @@
   .fk-bar { display: flex; justify-content: flex-end; margin-bottom: 4px; }
   .fk-toggle { background: transparent; border: 1px solid #2a2a2a; color: #4f8ef7; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; font-family: 'Inter', sans-serif; }
   .fk-toggle:hover { border-color: #4f8ef7; background: #4f8ef715; }
+  /* The one Smart typing toggle (default ON) -- sits in the same bar as the Formula keyboard
+     button so it is always visible, not tucked inside the collapsible panel. */
+  .smart-typing-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; color: #666; border: 1px solid #2a2a2a; border-radius: 6px; padding: 4px 10px; cursor: pointer; user-select: none; }
+  .smart-typing-toggle input[type="checkbox"] { accent-color: #4f8ef7; cursor: pointer; margin: 0; }
+  .smart-typing-toggle.on { color: #4f8ef7; border-color: #4f8ef750; background: #4f8ef715; }
   .fk-panel { display: none; border: 1px solid #1e1e1e; border-radius: 6px; background: #0d0d0d; padding: 8px 10px; margin: 4px 0 8px; }
   .fk-panel.fk-open { display: block; }
   .fk-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 3px 0; }
@@ -557,6 +562,17 @@
     try { localStorage.setItem(FK_AUTOFORMAT_PASTE_KEY, enabled ? '1' : '0'); } catch (e) { /* no persistence */ }
   }
 
+  // Smart typing: default ON (unlike auto-format-on-paste above, which defaults off) -- a missing
+  // localStorage key means "never explicitly turned off", not "off". See fkSmartTypingOnInput /
+  // fkSmartTypingApplyAt further down for what it actually does.
+  const SMART_TYPING_KEY = 'ncert_smart_typing_enabled';
+  function smartTypingEnabled() {
+    try { var v = localStorage.getItem(SMART_TYPING_KEY); return v === null ? true : v === '1'; } catch (e) { return true; }
+  }
+  function setSmartTypingEnabled(enabled) {
+    try { localStorage.setItem(SMART_TYPING_KEY, enabled ? '1' : '0'); } catch (e) { /* no persistence */ }
+  }
+
   function fkDefaultOpen() {
     try { return localStorage.getItem(FK_OPEN_KEY) === '1'; } catch (e) { return false; }
   }
@@ -627,21 +643,80 @@
   // Inserts text at the caret, replacing any selection, via execCommand first -- so the field's
   // native undo (Ctrl+Z) sees one ordinary edit -- falling back to setRangeText + a manual input
   // event where execCommand('insertText') isn't supported.
+  //
+  // _fkSuppressSmartTyping is set for the exact duration of the insert below: execCommand/
+  // setRangeText's own 'input' event is dispatched synchronously inside this call, which would
+  // otherwise re-enter fkSmartTypingOnInput (every OTHER button here -- Format formula, Insert
+  // fraction, paste, Undo, Tidy, etc. -- goes through this same function) and have Smart typing try
+  // to re-process text another feature just finished writing. Smart typing's own insert (see
+  // fkSmartTypingApplyAt) goes through this same path too, so it is likewise a no-op against its
+  // own result -- there is nothing left for it to find the second time regardless.
+  let _fkSuppressSmartTyping = false;
   function fkInsertAtCaret(el, text) {
     el.focus();
     let ok = false;
+    _fkSuppressSmartTyping = true;
     try { ok = !!(document.execCommand && document.execCommand('insertText', false, text)); } catch (e) { ok = false; }
     if (!ok) {
       const start = el.selectionStart, end = el.selectionEnd;
       el.setRangeText(text, start, end, 'end');
       el.dispatchEvent(new Event('input', { bubbles: true }));
     }
+    _fkSuppressSmartTyping = false;
   }
 
   function fkInsert(targetId, text) {
     const el = document.getElementById(targetId);
     if (!el) return;
     fkInsertAtCaret(el, text);
+  }
+
+  // ---------------- Smart typing ----------------
+  // Runs FormulaFormat.smartTypingTransform (see formula-format.js for the actual rules) against a
+  // small, bounded window of text ending exactly at the trigger position -- never the whole
+  // section, so this stays O(1) regardless of how many thousands of characters the section holds.
+  // The fixed-size cutoff is only ever NUDGED forward, and only when it would otherwise land mid
+  // token: if the character right before the cutoff is already whitespace (true for the ordinary
+  // case, where the window is shorter than the remaining section text -- it still starts right at
+  // position 0, which needs no nudging either), the window is used exactly as cut. Only when the
+  // cutoff truly lands inside a run of non-whitespace (cutting, say, "CO2" in half, which could
+  // otherwise make the remaining "O2" misread as something else) does it advance to the next
+  // whitespace/newline -- a run with no whitespace at all before the cursor (one very long unbroken
+  // token) is used as cut, which only ever means a slightly wider scan, never an incorrect one.
+  const SMART_TYPING_WINDOW = 200;
+  function fkSmartTypingApplyAt(el, cursorPos) {
+    if (!smartTypingEnabled()) return;
+    if (el.selectionStart !== el.selectionEnd) return; // never mid-selection
+    const rawStart = Math.max(0, cursorPos - SMART_TYPING_WINDOW);
+    let windowStart = rawStart;
+    if (rawStart > 0 && !/[ \t\n]/.test(el.value[rawStart - 1])) {
+      const raw = el.value.slice(rawStart, cursorPos);
+      const wsIdx = raw.search(/[ \t\n]/);
+      windowStart = wsIdx === -1 ? rawStart : rawStart + wsIdx + 1;
+    }
+    const ctx = el.value.slice(windowStart, cursorPos);
+    const result = FormulaFormat.smartTypingTransform(ctx);
+    if (!result) return;
+    const absStart = windowStart + result.start;
+    el.focus();
+    el.setSelectionRange(absStart, cursorPos);
+    fkInsertAtCaret(el, result.text); // one native-undo step -- Ctrl+Z restores exactly what was typed
+  }
+
+  // Space, Enter (inserts "\n" in a textarea) and a closing bracket are the three trigger
+  // characters reachable through a normal 'input' event; Tab is handled separately in fkKeydown
+  // below, since Tab does not insert a character by default. _fkSuppressSmartTyping skips this
+  // entirely for an 'input' event that was itself caused by fkInsertAtCaret (every other button
+  // here, plus Smart typing's own insert) -- see fkInsertAtCaret's own comment for why.
+  function fkSmartTypingOnInput(targetId, e) {
+    if (_fkSuppressSmartTyping) return;
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    const pos = el.selectionStart;
+    if (pos !== el.selectionEnd || pos === 0) return;
+    const lastChar = el.value[pos - 1];
+    if (lastChar !== ' ' && lastChar !== '\n' && lastChar !== ')') return;
+    fkSmartTypingApplyAt(el, pos - 1); // exclude the trigger character itself from the window
   }
 
   const FK_FIGURE_LINE_LABEL = '(A) ';
@@ -903,7 +978,11 @@
   function fkKeydown(targetId, e) {
     if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       const el = document.getElementById(targetId);
-      if (el && fkFractionTabStep(targetId, el)) e.preventDefault();
+      if (el && fkFractionTabStep(targetId, el)) { e.preventDefault(); return; }
+      // Tab is one of Smart typing's trigger keys too, when it isn't busy navigating a pending
+      // fraction template -- applied before Tab's own default action (moving focus away), which is
+      // never prevented here, so the admin can still Tab to the next field as usual right after.
+      if (el) fkSmartTypingApplyAt(el, el.selectionStart);
       return;
     }
     if (!(e.ctrlKey || e.metaKey)) return;
@@ -999,10 +1078,17 @@
     const fractionBtn = withFigureLine
       ? `<button type="button" class="fk-toggle" title="Insert a fraction template; selected text becomes the numerator. Tab moves to the next slot, Tab again moves past the bracket (${fkModKey()}+/)" onmousedown="event.preventDefault()" onclick="fkInsertFraction('${targetId}')">a/b</button>`
       : '';
+    // The one visible Smart typing toggle, shown next to the Formula keyboard button on every body
+    // text box (not on headings) -- default ON, remembered across sessions (smartTypingEnabled()).
+    const smartTypingOn = smartTypingEnabled();
+    const smartTypingToggle = withFigureLine
+      ? `<label class="smart-typing-toggle${smartTypingOn ? ' on' : ''}" title="Formats fractions, arrows, symbols and formulas as you type -- on space, Enter, a closing bracket or Tab. Undo (${fkModKey()}+Z) reverses one conversion at a time.">` +
+        `<input type="checkbox"${smartTypingOn ? ' checked' : ''} onchange="setSmartTypingEnabled(this.checked); this.closest('label').classList.toggle('on', this.checked)"/> Smart typing</label>`
+      : '';
     const prefixBtns = withPrefixToggles
       ? HEADING_PREFIXES.map(def => `<button type="button" class="fk-toggle" title="Toggle the &quot;${def.prefix}&quot; heading prefix" onmousedown="event.preventDefault()" onclick="fkToggleHeadingPrefix('${targetId}', '${def.key}')">${def.label}</button>`).join('')
       : '';
-    return `<div class="fk-bar"><button type="button" class="fk-toggle" id="fk-btn-${targetId}" aria-expanded="${open}" onmousedown="event.preventDefault()" onclick="fkTogglePanel('${targetId}')">Formula keyboard</button>${figureBtn}${fractionBtn}${prefixBtns}</div>`;
+    return `<div class="fk-bar"><button type="button" class="fk-toggle" id="fk-btn-${targetId}" aria-expanded="${open}" onmousedown="event.preventDefault()" onclick="fkTogglePanel('${targetId}')">Formula keyboard</button>${smartTypingToggle}${figureBtn}${fractionBtn}${prefixBtns}</div>`;
   }
 
   function renderFormulaKeyboardPanel(targetId, mode) {
@@ -1370,9 +1456,9 @@
       ? `<button type="button" class="action-btn" onclick="saveSectionCard('${containerId}', ${i})">Save</button>`
       : '';
     const headingOninput = ` oninput="onFieldEdited('${containerId}', ${i})"`;
-    const textOninput = `onFieldEdited('${containerId}', ${i})`;
     const headingId = `${containerId}-heading-${i}`;
     const textId = `${containerId}-text-${i}`;
+    const textOninput = `fkSmartTypingOnInput('${textId}', event); onFieldEdited('${containerId}', ${i})`;
     return `
       ${renderFormulaKeyboardButton(headingId, false, true)}
       <input type="text" id="${headingId}" value="${escapeAttr(s.heading)}"${headingOninput}/>
@@ -1620,7 +1706,7 @@
           <input type="text" id="${headingId}" placeholder="Heading, e.g. 6.1.4 New Topic"/>
           ${renderFormulaKeyboardPanel(headingId, 'symbols')}
           ${renderFormulaKeyboardButton(textId, true)}
-          <textarea id="${textId}" placeholder="Section text" oninput="updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)" onblur="fkClearFractionNav('${textId}')"></textarea>
+          <textarea id="${textId}" placeholder="Section text" oninput="fkSmartTypingOnInput('${textId}', event); updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)" onblur="fkClearFractionNav('${textId}')"></textarea>
           ${renderFormulaKeyboardPanel(textId, 'full')}
           ${renderPreviewToggle(textId)}
           ${renderPreviewPanel(textId, '')}

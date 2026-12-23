@@ -397,5 +397,150 @@ console.log('Stored text format is unchanged for already-correct, realistic samp
   }
 }
 
+console.log('Smart typing -- inline fractions, converted on a trigger-sized context');
+{
+  function st(ctx) { return FormulaFormat.smartTypingTransform(ctx); }
+  function stText(ctx) { const r = st(ctx); return r ? r.text : null; }
+  // Applies the result the same way admin-ncert-content.html's fkSmartTypingApplyAt does:
+  // ctx.slice(0, result.start) is kept, ctx.slice(result.start) becomes result.text.
+  function applied(ctx) {
+    const r = st(ctx);
+    return r ? ctx.slice(0, r.start) + r.text : ctx;
+  }
+
+  test('"3/4" -> "(3 / 4)"', () => assert.strictEqual(applied('3/4'), '(3 / 4)'));
+  test('"a/b" -> "(a / b)"', () => assert.strictEqual(applied('a/b'), '(a / b)'));
+  // The composed pipeline's own equation-spacing pass (reused from ffTidyEquations) also runs
+  // inside each operand: "x+1" has a digit immediately after '+' on one side and a letter on the
+  // other, which is enough for the (symmetric) '+' rule to space it to "x + 1"; "x-1" has no digit
+  // on BOTH sides of '-' (only the right side does), so the stricter minus rule leaves it exactly
+  // as typed -- the same deliberate asymmetry ffTidyEquations documents for ion charges/compound
+  // words, not a fraction-specific behavior.
+  test('"(x+1)/(x-1)" -> "((x + 1) / (x-1))"', () => assert.strictEqual(applied('(x+1)/(x-1)'), '((x + 1) / (x-1))'));
+  test('"mv/r" -> "(mv / r)"', () => assert.strictEqual(applied('mv/r'), '(mv / r)'));
+  test('a fraction embedded mid-sentence only replaces itself', () =>
+    assert.strictEqual(applied('the ratio 3/4'), 'the ratio (3 / 4)'));
+
+  console.log('  -- must NOT convert --');
+  test('unit pair m/s', () => assert.strictEqual(st('m/s'), null));
+  test('unit pair km/h', () => assert.strictEqual(st('km/h'), null));
+  test('unit pair mol/L', () => assert.strictEqual(st('mol/L'), null));
+  test('unit pair g/cm3', () => assert.strictEqual(st('g/cm3'), null));
+  test('unit pair J/K', () => assert.strictEqual(st('J/K'), null));
+  test('unit pair N/m', () => assert.strictEqual(st('N/m'), null));
+  test('"and/or"', () => assert.strictEqual(st('and/or'), null));
+  test('"he/she" at a sentence start (capitalised)', () => assert.strictEqual(st('He/She'), null));
+  test('a bare URL path is never read as a fraction', () => assert.strictEqual(st('visit https://example.com/path'), null));
+  test('a continuously-typed date "3/4/2024" is never converted', () => assert.strictEqual(st('3/4/2024'), null));
+  test('an academic year range "2023/2024" is never converted', () => assert.strictEqual(st('2023/2024'), null));
+  test('a figure reference "Fig. 3/4" is never converted', () => assert.strictEqual(st('See Fig. 3/4'), null));
+  test('a page reference "page 3/4" is never converted', () => assert.strictEqual(st('see page 3/4'), null));
+  test('two bare pure integers with nothing else around them are still left to convertFractions\' own stricter rule, not this one, when on separate lines', () => {
+    // Smart typing only ever sees one line of context (the trigger window never crosses a
+    // newline), so this is really just confirming the inline matcher needs an actual "/" at all.
+    assert.strictEqual(st('12\n7'), null);
+  });
+}
+
+console.log('Smart typing -- new symbol substitutions');
+{
+  function applied(ctx) { const r = FormulaFormat.smartTypingTransform(ctx); return r ? ctx.slice(0, r.start) + r.text : ctx; }
+
+  test('"->" -> "\u2192"', () => assert.strictEqual(applied('A->B'), 'A \u2192 B'));
+  test('"<->" -> "\u2194"', () => assert.strictEqual(applied('A<->B'), 'A \u2194 B'));
+  test('"<=>" -> "\u21cc"', () => assert.strictEqual(applied('A<=>B'), 'A \u21cc B'));
+  test('">=" -> "\u2265"', () => assert.strictEqual(applied('x>=3'), 'x \u2265 3'));
+  test('"<=" -> "\u2264"', () => assert.strictEqual(applied('x<=3'), 'x \u2264 3'));
+  test('"+-" -> "\u00b1" (and then spaced, like every other comparison sign)', () => assert.strictEqual(applied('5+-2'), '5 \u00b1 2'));
+  test('"!=" -> "\u2260"', () => assert.strictEqual(applied('x!=3'), 'x \u2260 3'));
+  test('"~=" -> "\u2248"', () => assert.strictEqual(applied('x~=3'), 'x \u2248 3'));
+  test('the symbol still converts even with more text typed after it before the trigger', () =>
+    assert.strictEqual(applied('rate x>=threshold'), 'rate x \u2265 threshold'));
+}
+
+console.log('Smart typing -- "x"/"*" between two literal numbers only');
+{
+  function applied(ctx) { const r = FormulaFormat.smartTypingTransform(ctx); return r ? ctx.slice(0, r.start) + r.text : ctx; }
+
+  test('"3 x 4" -> "3 \u00d7 4"', () => assert.strictEqual(applied('3 x 4'), '3 \u00d7 4'));
+  test('"3 * 4" -> "3 \u00d7 4"', () => assert.strictEqual(applied('3 * 4'), '3 \u00d7 4'));
+  test('"3x4" (no spaces) is left alone -- collides with algebraic "3x"', () =>
+    assert.strictEqual(FormulaFormat.smartTypingTransform('3x4'), null));
+  test('"3x" alone (algebraic shorthand) is never touched', () =>
+    assert.strictEqual(FormulaFormat.smartTypingTransform('3x'), null));
+  test('"a x b" (variables, not literal numbers) is left alone', () =>
+    assert.strictEqual(FormulaFormat.smartTypingTransform('a x b'), null));
+}
+
+console.log('Smart typing -- underscore subscript (the "_" counterpart to "^")');
+{
+  function applied(ctx) { const r = FormulaFormat.smartTypingTransform(ctx); return r ? ctx.slice(0, r.start) + r.text : ctx; }
+
+  test('"x_2" -> "x\u2082"', () => assert.strictEqual(applied('x_2'), 'x\u2082'));
+  test('"x_-2" -> "x\u208b\u2082"', () => assert.strictEqual(applied('x_-2'), 'x\u208b\u2082'));
+  test('a bare trailing underscore with no digit/sign after it does nothing', () =>
+    assert.strictEqual(FormulaFormat.smartTypingTransform('x_'), null));
+}
+
+console.log('Smart typing -- reused existing detection (molecular formulas, caret, sci notation, degree)');
+{
+  function applied(ctx) { const r = FormulaFormat.smartTypingTransform(ctx); return r ? ctx.slice(0, r.start) + r.text : ctx; }
+
+  test('"x^2" -> "x\u00b2" (existing caret rule, reused)', () => assert.strictEqual(applied('x^2'), 'x\u00b2'));
+  test('"10^-3" -> "10\u207b\u00b3" (existing caret rule, reused)', () => assert.strictEqual(applied('10^-3'), '10\u207b\u00b3'));
+  test('"H2O" -> "H\u2082O" (existing molecule detection, reused)', () => assert.strictEqual(applied('H2O'), 'H\u2082O'));
+  test('"CO2" -> "CO\u2082" (existing molecule detection, reused)', () => assert.strictEqual(applied('CO2'), 'CO\u2082'));
+  test('"6.022 x 10^23" scientific notation (existing rule, reused)', () =>
+    assert.strictEqual(applied('6.022 x 10^23'), '6.022 \u00d7 10\u00b2\u00b3'));
+  test('"20 deg" -> "20\u00b0" (existing degree rule, reused)', () => assert.strictEqual(applied('20 deg'), '20\u00b0'));
+  test('"degrees" is never affected (same existing word-boundary rule)', () =>
+    assert.strictEqual(FormulaFormat.smartTypingTransform('20 degrees'), null));
+}
+
+console.log('Smart typing -- operator spacing only inside a clear formula (reused ffTidyEquations)');
+{
+  function applied(ctx) { const r = FormulaFormat.smartTypingTransform(ctx); return r ? ctx.slice(0, r.start) + r.text : ctx; }
+
+  test('"a=b" -> "a = b"', () => assert.strictEqual(applied('a=b'), 'a = b'));
+  test('already-correct spacing does nothing', () => assert.strictEqual(FormulaFormat.smartTypingTransform('a = b'), null));
+  test('an ion charge converts to Unicode (reused molecule/ion detection) but is never split apart with a stray space', () =>
+    assert.strictEqual(applied('Ca2+'), 'Ca\u00b2\u207a'));
+  test('"Ca2+" embedded in a longer sentence is converted without a space before the charge', () =>
+    assert.strictEqual(applied('Ca2+ and Mg2+ are divalent'), 'Ca\u00b2\u207a and Mg\u00b2\u207a are divalent'));
+  test('a hyphenated word is never split apart', () =>
+    assert.strictEqual(FormulaFormat.smartTypingTransform('well-known'), null));
+  test('plain prose is never touched', () => assert.strictEqual(FormulaFormat.smartTypingTransform('plain prose here'), null));
+  test('empty context is a safe no-op', () => assert.strictEqual(FormulaFormat.smartTypingTransform(''), null));
+}
+
+console.log('Smart typing -- idempotent (converted text is never re-converted or re-flagged)');
+{
+  const converted = ['(3 / 4)', 'A \u2192 B', 'x \u2265 3', '3 \u00d7 4', 'x\u2082', 'H\u2082O', 'a = b', '20\u00b0'];
+  for (const s of converted) {
+    test(`running smartTypingTransform again on already-converted text is a no-op: ${JSON.stringify(s)}`, () =>
+      assert.strictEqual(FormulaFormat.smartTypingTransform(s), null));
+  }
+}
+
+console.log('Smart typing -- stored output format unchanged for existing, already-canonical sample sections');
+{
+  // Unlike convertFractions/tidyEquations (which never touch chemical formulas at all, so plain
+  // ASCII "H2O" is a fine "already canonical" sample for THOSE), smartTypingTransform also composes
+  // ffFormatText -- so a genuinely already-converted, previously-saved sample here needs the real
+  // stored Unicode form ("H\u2082O", "Ca\u00b2\u207a") the admin would already be looking at, not
+  // the ASCII a fresh keystroke would start from.
+  const samples = [
+    'Water (H\u2082O) is formed when (2 / 1) parts hydrogen combine with 1 part oxygen.',
+    'The gas constant R = 8.314 J/(mol K); at STP, PV = nRT holds for an ideal gas.',
+    'Mass | Volume | Density\n5 g | 2 mL | 2.5 g/mL\n10 g | 4 mL | 2.5 g/mL',
+    'The ratio of (NADH / NAD+) rises during glycolysis under anaerobic conditions.',
+    'Ca\u00b2\u207a and Mg\u00b2\u207a are both divalent cations found in a NEET-relevant, well-known pathway.',
+  ];
+  for (const s of samples) {
+    test(`smartTypingTransform leaves already-canonical text unchanged: ${JSON.stringify(s.slice(0, 30))}...`, () =>
+      assert.strictEqual(FormulaFormat.smartTypingTransform(s), null));
+  }
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

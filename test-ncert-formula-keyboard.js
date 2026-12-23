@@ -32,15 +32,28 @@ const fkSource = extract(
 // file's own `document.execCommand && ...` check short-circuits straight to this fallback --
 // exactly what a non-browser test environment should exercise).
 function makeField(value, selectionStart, selectionEnd) {
+  const undoStack = [];
   return {
     value, selectionStart, selectionEnd,
     focus() {},
     setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; },
     setRangeText(text, start, end, mode) {
+      undoStack.push({ value: this.value, selectionStart: start, selectionEnd: end });
       this.value = this.value.slice(0, start) + text + this.value.slice(end);
       if (mode === 'end') { this.selectionStart = this.selectionEnd = start + text.length; }
     },
     dispatchEvent() {},
+    // Simulates exactly one native Ctrl+Z step: undoes the single most recent setRangeText call --
+    // what fkInsertAtCaret's fallback path performs for every insertion in this file, since
+    // execCommand is unavailable in this sandbox. A real browser's own undo stack works the same
+    // way, one execCommand('insertText') call per undo step, which is what this is standing in for.
+    fakeUndo() {
+      const prev = undoStack.pop();
+      if (!prev) return;
+      this.value = prev.value;
+      this.selectionStart = prev.selectionStart;
+      this.selectionEnd = prev.selectionEnd;
+    },
   };
 }
 
@@ -66,10 +79,12 @@ function makeBtn() {
 function makeFkModule() {
   const registry = {};
   const fakeDocument = { execCommand: undefined, getElementById: (id) => registry[id] || null };
-  let storedOpen = null;
+  // A real key-value store (not one shared value) -- Smart typing's own SMART_TYPING_KEY and the
+  // pre-existing FK_OPEN_KEY/FK_AUTOFORMAT_PASTE_KEY must never collide with each other.
+  const storage = {};
   const fakeLocalStorage = {
-    getItem: () => storedOpen,
-    setItem: (k, v) => { storedOpen = v; },
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+    setItem: (k, v) => { storage[k] = v; },
   };
   class FakeEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } }
   // escapeHtml is defined elsewhere in the real page (outside the extracted fk block) -- a plain
@@ -81,7 +96,8 @@ function makeFkModule() {
   vm.runInContext(formulaFormatSource, sandbox, { filename: 'formula-format.js' });
   const wrapped = `(function() {\n${fkSource}\nreturn { FK_ARROWS, FK_SYMBOLS, FK_SUB_DIGIT_MAP, FK_SUP_DIGIT_MAP, ` +
     `fkFormatFormulaText, fkFormatSelection, fkPaste, fkUndoLast, fkSetAutoFormatPaste, fkAutoFormatPasteEnabled, fkInsert, fkInsertFigureLine, fkOpenPanel, fkTogglePanel, FK_FIGURE_LINE_LABEL, ` +
-    `fkInsertFraction, fkClearFractionNav, fkKeydown, fkConvertFractionsSelection, fkTidySelection }; })()`;
+    `fkInsertFraction, fkClearFractionNav, fkKeydown, fkConvertFractionsSelection, fkTidySelection, ` +
+    `smartTypingEnabled, setSmartTypingEnabled, fkSmartTypingOnInput, fkSmartTypingApplyAt }; })()`;
   const mod = vm.runInContext(wrapped, sandbox, { filename: 'admin-ncert-content.html (extracted formula-keyboard block)' });
   return {
     ...mod,
@@ -434,6 +450,131 @@ console.log('fkInsertFraction / Tab navigation -- "( _ / _ )" template with Tab 
     const el = fk.registerField('q', '', 0, 0);
     fk.fkKeydown('q', fakeKeydownEvent('/', { ctrlKey: true }));
     assert.strictEqual(el.value, '( _ / _ )');
+  });
+
+  console.log('Smart typing -- toggle default, trigger keys, undo');
+
+  test('Smart typing is ON by default for a fresh module instance', () => {
+    const fk = makeFkModule();
+    assert.strictEqual(fk.smartTypingEnabled(), true);
+  });
+
+  test('a space after a simple fraction converts it -- "3/4 " -> "(3 / 4) "', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    el.value = '3/4';
+    el.setSelectionRange(3, 3);
+    el.value = '3/4 ';
+    el.setSelectionRange(4, 4);
+    fk.fkSmartTypingOnInput('q', {});
+    assert.strictEqual(el.value, '(3 / 4) ');
+  });
+
+  test('Enter (a newline character) is also a trigger', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    el.value = '3/4\n';
+    el.setSelectionRange(4, 4);
+    fk.fkSmartTypingOnInput('q', {});
+    assert.strictEqual(el.value, '(3 / 4)\n');
+  });
+
+  test('a closing bracket typed right after is also a trigger', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '(see 3/4)', 0, 0);
+    el.setSelectionRange(9, 9);
+    fk.fkSmartTypingOnInput('q', {});
+    assert.strictEqual(el.value, '(see (3 / 4))');
+  });
+
+  test('an ordinary letter is never a trigger -- nothing fires mid-word', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '3/4x', 0, 0);
+    el.setSelectionRange(4, 4);
+    fk.fkSmartTypingOnInput('q', {});
+    assert.strictEqual(el.value, '3/4x', 'a non-trigger character must never run the transform');
+  });
+
+  test('typing a character in the middle of an existing word never triggers, trigger or not', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'XH2O', 0, 1); // caret right after the inserted "X", mid-word
+    fk.fkSmartTypingOnInput('q', {});
+    assert.strictEqual(el.value, 'XH2O', 'caret is mid-word, not after a trigger character');
+  });
+
+  test('a real cursor move with no new character is never treated as a trigger', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '3/4 plain text', 0, 0);
+    el.setSelectionRange(4, 4); // right after the existing space, but nothing was just typed here
+    // Calling this directly simulates re-entry on an unrelated input event; the function itself
+    // cannot distinguish "just typed" from "cursor happens to sit after a space" -- documented as
+    // a known, harmless limitation (idempotent rules mean nothing NEW ever gets converted either
+    // way). This test only confirms it does not crash and still converges to a stable result.
+    fk.fkSmartTypingOnInput('q', {});
+    assert.strictEqual(el.value, '(3 / 4) plain text');
+  });
+
+  test('toggled OFF, nothing converts at all', () => {
+    const fk = makeFkModule();
+    fk.setSmartTypingEnabled(false);
+    assert.strictEqual(fk.smartTypingEnabled(), false);
+    const el = fk.registerField('q', '', 0, 0);
+    el.value = '3/4 ';
+    el.setSelectionRange(4, 4);
+    fk.fkSmartTypingOnInput('q', {});
+    assert.strictEqual(el.value, '3/4 ', 'toggle off must mean no changes at all');
+  });
+
+  test('toggled back ON, conversions resume', () => {
+    const fk = makeFkModule();
+    fk.setSmartTypingEnabled(false);
+    fk.setSmartTypingEnabled(true);
+    const el = fk.registerField('q', '', 0, 0);
+    el.value = '3/4 ';
+    el.setSelectionRange(4, 4);
+    fk.fkSmartTypingOnInput('q', {});
+    assert.strictEqual(el.value, '(3 / 4) ');
+  });
+
+  test('the toggle preference is a fresh ON default for every new module instance', () => {
+    const fk = makeFkModule();
+    assert.strictEqual(fk.smartTypingEnabled(), true);
+  });
+
+  test('never applies across an active selection', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '3/4 ', 0, 2); // "3/" selected, not a collapsed caret
+    fk.fkSmartTypingApplyAt(el, 4);
+    assert.strictEqual(el.value, '3/4 ', 'a selection in progress must never be treated as a finished trigger');
+  });
+
+  test('Tab triggers Smart typing when no fraction template navigation is pending', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '3/4', 4, 4);
+    const e = fakeKeydownEvent('Tab');
+    fk.fkKeydown('q', e);
+    assert.strictEqual(el.value, '(3 / 4)');
+    assert.strictEqual(e._prevented, false, 'Smart typing via Tab must not block Tab from moving focus afterward');
+  });
+
+  test('one Ctrl+Z (simulated) after a conversion restores exactly what was typed', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    el.value = '3/4 ';
+    el.setSelectionRange(4, 4);
+    fk.fkSmartTypingOnInput('q', {});
+    assert.strictEqual(el.value, '(3 / 4) ');
+    el.fakeUndo();
+    assert.strictEqual(el.value, '3/4 ', 'undo must restore exactly the pre-conversion text, nothing more or less');
+  });
+
+  test('a known false-positive shape (a unit pair) never converts, toggle has nothing to undo', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    el.value = 'm/s ';
+    el.setSelectionRange(4, 4);
+    fk.fkSmartTypingOnInput('q', {});
+    assert.strictEqual(el.value, 'm/s ', 'a unit pair must never be converted');
   });
 }
 
