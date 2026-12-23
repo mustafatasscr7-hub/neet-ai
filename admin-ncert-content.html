@@ -209,6 +209,32 @@
   .save-all-bar-bottom { border-top: 1px solid #1a1a1a; }
   .save-all-bar .edit-section-status { margin: 0; flex: 1 1 auto; min-width: 160px; }
   #retrievalStatus { font-size: 12px; color: #4f8ef7; margin-top: 2px; }
+
+  /* Live, read-only preview of a section's current text -- see renderPreviewPanel()/
+     renderPreviewBlocksHtml() in script. Never edits the box it mirrors. */
+  .ncert-preview-panel { display: none; border: 1px solid #1e1e1e; border-radius: 6px; background: #0d0d0d; padding: 10px 12px; margin: 4px 0 8px; font-size: 13px; line-height: 1.6; color: #ececec; max-height: 260px; overflow-y: auto; }
+  .ncert-preview-panel.preview-open { display: block; }
+  .ncert-preview-line { margin-bottom: 4px; white-space: pre-wrap; word-break: break-word; }
+  .ncert-preview-line:last-child { margin-bottom: 0; }
+  .ncert-preview-frac { display: inline-flex; flex-direction: column; align-items: center; vertical-align: middle; margin: 0 3px; font-size: 12px; line-height: 1.15; }
+  .ncert-preview-frac-num { padding: 0 3px 1px; border-bottom: 1px solid #ececec; }
+  .ncert-preview-frac-den { padding: 1px 3px 0; }
+  .ncert-preview-table { border-collapse: collapse; margin: 4px 0; font-size: 12px; }
+  .ncert-preview-table td { border: 1px solid #2a2a2a; padding: 4px 8px; }
+
+  /* Tidy-all-sections + Chapter-check tools, shared by the loaded-chapter detail, the manual
+     "New chapter" editor and the upload preview -- see renderSectionToolsBar() in script. */
+  .section-tools-bar { padding: 8px 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; border-bottom: 1px solid #1a1a1a; }
+  .section-tools-status { font-size: 11px; color: #888; }
+  .section-tools-status a { color: #4f8ef7; }
+  .chapter-check-panel { padding: 0 12px; font-size: 12px; }
+  .chapter-check-panel:empty { padding: 0; }
+  .chapter-check-empty { color: #666; padding: 8px 0; }
+  .chapter-check-count { color: #f5c518; padding: 8px 0 2px; }
+  .chapter-check-list { list-style: none; margin: 0; padding: 0 0 8px; }
+  .chapter-check-list li { padding: 4px 0; border-bottom: 1px solid #1a1a1a; color: #aaa; }
+  .chapter-check-list li:last-child { border-bottom: none; }
+  .chapter-check-list a { color: #4f8ef7; text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -761,21 +787,129 @@
   // what's on screen already matches what gets stored. Auto-formatting chemistry notation on top
   // of that is opt-in only (see the "Auto-format formulas on paste" checkbox, off by default) --
   // the cleanup itself is not, since it never changes meaning, only incidental OS/browser noise.
+  // Fraction-stack conversion (FormulaFormat.convertFractions, a PDF copy-paste artifact fixer --
+  // see its own header for the conservative detection rules) always runs too, same as the plain
+  // cleanup, since it is a separate and much more certain transformation than the opt-in smart
+  // formula auto-format; unlike the cleanup it DOES change meaning-bearing text, so any real
+  // conversion shows the existing Undo toast, restoring the box to exactly its pre-paste value.
   function fkPaste(targetId, e) {
     const el = document.getElementById(targetId);
     if (!el || !e.clipboardData) return;
     const raw = e.clipboardData.getData('text/plain');
     if (raw == null) return;
     e.preventDefault();
+    const beforeValue = el.value, beforeSelStart = el.selectionStart, beforeSelEnd = el.selectionEnd;
     let text = FormulaFormat.normalizePaste(raw);
+    const fracResult = FormulaFormat.convertFractions(text);
+    text = fracResult.text;
     if (fkAutoFormatPasteEnabled()) text = FormulaFormat.formatText(text).text;
     fkInsertAtCaret(el, text);
+    if (fracResult.count) {
+      fkShowHint(targetId, `Converted ${fracResult.count} fraction${fracResult.count === 1 ? '' : 's'} from the pasted text.`,
+        { value: beforeValue, selectionStart: beforeSelStart, selectionEnd: beforeSelEnd });
+    }
+  }
+
+  // Fraction shortcut: inserts the "( _ / _ )" template (selected text, if any, fills the
+  // numerator instead of the first placeholder) and sets up Tab-navigation so Tab moves from the
+  // numerator slot to the denominator slot, and Tab again moves past the closing bracket -- see
+  // fkFractionTabStep, which does the actual navigation on each Tab press. No absolute offsets are
+  // tracked (typing into a slot changes every position after it); instead each Tab search looks
+  // forward from the caret, within the current line only, for the next "_" (or ")" for the final
+  // step) -- robust to whatever the admin already typed into the slot.
+  const _fkFractionNav = {};
+  function fkInsertFraction(targetId) {
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    const start = el.selectionStart, end = el.selectionEnd;
+    const hasSelection = end > start;
+    const numPart = hasSelection ? el.value.slice(start, end) : '_';
+    const insertText = `( ${numPart} / _ )`;
+    el.focus();
+    el.setSelectionRange(start, end);
+    fkInsertAtCaret(el, insertText);
+    if (hasSelection) {
+      const denStart = start + 5 + numPart.length, denEnd = denStart + 1;
+      el.setSelectionRange(denStart, denEnd);
+      _fkFractionNav[targetId] = 'den';
+    } else {
+      const numStart = start + 2, numEnd = numStart + 1;
+      el.setSelectionRange(numStart, numEnd);
+      _fkFractionNav[targetId] = 'num';
+    }
+  }
+
+  function fkClearFractionNav(targetId) {
+    delete _fkFractionNav[targetId];
+  }
+
+  // One Tab step of the fraction nav sequence above. Searches forward from the caret, stopping at
+  // the next newline so a stray "_"/")" elsewhere in a much later paragraph can never be jumped
+  // to. Finds nothing -> clears the nav state and lets Tab behave normally (moves focus away), the
+  // same as if fkInsertFraction had never been called.
+  function fkFractionTabStep(targetId, el) {
+    const stage = _fkFractionNav[targetId];
+    if (!stage) return false;
+    const from = el.selectionEnd;
+    const lineEnd = el.value.indexOf('\n', from);
+    const searchEnd = lineEnd === -1 ? el.value.length : lineEnd;
+    const needle = stage === 'num' ? '_' : ')';
+    const idx = el.value.indexOf(needle, from);
+    if (idx === -1 || idx > searchEnd) { delete _fkFractionNav[targetId]; return false; }
+    if (stage === 'num') {
+      el.setSelectionRange(idx, idx + 1);
+      _fkFractionNav[targetId] = 'den';
+    } else {
+      el.setSelectionRange(idx + 1, idx + 1);
+      delete _fkFractionNav[targetId];
+    }
+    return true;
+  }
+
+  // The on-demand fraction converter and equation tidier both run on the current selection, or
+  // the whole box if nothing is selected -- same convention as fkFormatSelection.
+  function fkConvertFractionsSelection(targetId) {
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    let start = el.selectionStart, end = el.selectionEnd;
+    if (start === end) { start = 0; end = el.value.length; }
+    const beforeValue = el.value, beforeSelStart = el.selectionStart, beforeSelEnd = el.selectionEnd;
+    const result = FormulaFormat.convertFractions(el.value.slice(start, end));
+    if (!result.count) { fkShowHint(targetId, 'No fraction-shaped text found.'); return; }
+    el.focus();
+    el.setSelectionRange(start, end);
+    fkInsertAtCaret(el, result.text);
+    el.setSelectionRange(start, start + result.text.length);
+    fkShowHint(targetId, `Converted ${result.count} fraction${result.count === 1 ? '' : 's'}.`,
+      { value: beforeValue, selectionStart: beforeSelStart, selectionEnd: beforeSelEnd });
+  }
+
+  function fkTidySelection(targetId) {
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    let start = el.selectionStart, end = el.selectionEnd;
+    if (start === end) { start = 0; end = el.value.length; }
+    const beforeValue = el.value, beforeSelStart = el.selectionStart, beforeSelEnd = el.selectionEnd;
+    const result = FormulaFormat.tidyEquations(el.value.slice(start, end));
+    if (!result.count) { fkShowHint(targetId, 'Nothing to tidy.'); return; }
+    el.focus();
+    el.setSelectionRange(start, end);
+    fkInsertAtCaret(el, result.text);
+    el.setSelectionRange(start, start + result.text.length);
+    fkShowHint(targetId, `Tidied ${result.count} change${result.count === 1 ? '' : 's'}.`,
+      { value: beforeValue, selectionStart: beforeSelStart, selectionEnd: beforeSelEnd });
   }
 
   function fkKeydown(targetId, e) {
+    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const el = document.getElementById(targetId);
+      if (el && fkFractionTabStep(targetId, el)) e.preventDefault();
+      return;
+    }
     if (!(e.ctrlKey || e.metaKey)) return;
     if (e.key === ',') { e.preventDefault(); fkToggleSub(targetId); }
     else if (e.key === '.') { e.preventDefault(); fkToggleSup(targetId); }
+    else if (e.key === '/') { e.preventDefault(); fkInsertFraction(targetId); }
     else if (e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); fkFormatSelection(targetId); }
   }
 
@@ -824,6 +958,8 @@
     const checked = fkAutoFormatPasteEnabled() ? ' checked' : '';
     return `<div class="fk-row"><span class="fk-row-label">Format</span><div class="fk-row-chips">` +
       `<button type="button" class="fk-chip fk-chip-action" title="Convert the selection, or the whole box if nothing is selected, e.g. H2O or Ca2+ (${fkModKey()}+Shift+F)" onmousedown="event.preventDefault()" onclick="fkFormatSelection('${targetId}')">Format formula</button>` +
+      `<button type="button" class="fk-chip fk-chip-action" title="Convert stacked-fraction-looking lines in the selection, or the whole box if nothing is selected, into (a / b)" onmousedown="event.preventDefault()" onclick="fkConvertFractionsSelection('${targetId}')">Convert fractions</button>` +
+      `<button type="button" class="fk-chip fk-chip-action" title="Normalize spacing around =, +, -, x10^n notation and number+unit pairs in the selection, or the whole box if nothing is selected" onmousedown="event.preventDefault()" onclick="fkTidySelection('${targetId}')">Tidy equations</button>` +
       `</div></div>` +
       `<label class="fk-autofmt-check" style="display:flex;align-items:center;gap:5px;font-size:11px;color:#888;margin:2px 0 0;">` +
       `<input type="checkbox" id="fk-autofmt-${targetId}"${checked} onchange="fkSetAutoFormatPaste(this.checked)"/> Auto-format formulas on paste` +
@@ -860,10 +996,13 @@
     const figureBtn = withFigureLine
       ? `<button type="button" class="fk-toggle" title="Insert a new (A) style figure line here and open the Formula keyboard" onmousedown="event.preventDefault()" onclick="fkInsertFigureLine('${targetId}')">Figure line</button>`
       : '';
+    const fractionBtn = withFigureLine
+      ? `<button type="button" class="fk-toggle" title="Insert a fraction template; selected text becomes the numerator. Tab moves to the next slot, Tab again moves past the bracket (${fkModKey()}+/)" onmousedown="event.preventDefault()" onclick="fkInsertFraction('${targetId}')">a/b</button>`
+      : '';
     const prefixBtns = withPrefixToggles
       ? HEADING_PREFIXES.map(def => `<button type="button" class="fk-toggle" title="Toggle the &quot;${def.prefix}&quot; heading prefix" onmousedown="event.preventDefault()" onclick="fkToggleHeadingPrefix('${targetId}', '${def.key}')">${def.label}</button>`).join('')
       : '';
-    return `<div class="fk-bar"><button type="button" class="fk-toggle" id="fk-btn-${targetId}" aria-expanded="${open}" onmousedown="event.preventDefault()" onclick="fkTogglePanel('${targetId}')">Formula keyboard</button>${figureBtn}${prefixBtns}</div>`;
+    return `<div class="fk-bar"><button type="button" class="fk-toggle" id="fk-btn-${targetId}" aria-expanded="${open}" onmousedown="event.preventDefault()" onclick="fkTogglePanel('${targetId}')">Formula keyboard</button>${figureBtn}${fractionBtn}${prefixBtns}</div>`;
   }
 
   function renderFormulaKeyboardPanel(targetId, mode) {
@@ -874,6 +1013,78 @@
         fkButtonsRow(targetId, 'Symbols', FK_SYMBOLS) + fkButtonsRow(targetId, 'Common formulas', FK_COMMON_FORMULAS) +
         fkFormatRow(targetId) + fkReactionBuilder(targetId);
     return `<div class="fk-panel${open ? ' fk-open' : ''}" id="fk-panel-${targetId}">${rows}<div class="fk-hint" id="fk-hint-${targetId}"></div></div>`;
+  }
+
+  // ---------------- Live text preview ----------------
+  // Read-only, debounced rendering of a section's current text, shown just below its box: a
+  // "(a / b)" span renders as a stacked fraction, a run of " | "-separated lines renders as a
+  // small grid, everything else is plain escaped text (a Unicode sub/superscript character
+  // already displays correctly on its own, no special handling needed). Parsing itself
+  // (FormulaFormat.parsePreview) is pure and DOM-free; this layer only builds the escaped markup
+  // and the debounce. The textarea's own value is never read back from or written by any of this
+  // -- it is a pure display derived from the box, nothing more. Collapsed by default; remembers
+  // open/closed per browser (one shared preference, same pattern as the Formula keyboard's own
+  // FK_OPEN_KEY) and does no work at all while collapsed, so hundreds of closed sections cost
+  // nothing -- only the one currently-open card's preview is ever in the DOM to begin with.
+  const PREVIEW_OPEN_KEY = 'ncert_preview_open';
+  const PREVIEW_DEBOUNCE_MS = 300;
+  const _previewTimers = {};
+
+  function previewDefaultOpen() {
+    try { return localStorage.getItem(PREVIEW_OPEN_KEY) === '1'; } catch (e) { return false; }
+  }
+  function previewSetDefaultOpen(open) {
+    try { localStorage.setItem(PREVIEW_OPEN_KEY, open ? '1' : '0'); } catch (e) { /* no persistence */ }
+  }
+
+  function renderPreviewBlocksHtml(text) {
+    const blocks = FormulaFormat.parsePreview(text || '');
+    return blocks.map(block => {
+      if (block.type === 'table') {
+        const rowsHtml = block.rows.map(cells => `<tr>${cells.map(c => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`).join('');
+        return `<table class="ncert-preview-table">${rowsHtml}</table>`;
+      }
+      const runsHtml = block.runs.map(run => run.type === 'fraction'
+        ? `<span class="ncert-preview-frac"><span class="ncert-preview-frac-num">${escapeHtml(run.num)}</span><span class="ncert-preview-frac-den">${escapeHtml(run.den)}</span></span>`
+        : escapeHtml(run.value)
+      ).join('');
+      return `<div class="ncert-preview-line">${runsHtml || '&nbsp;'}</div>`;
+    }).join('');
+  }
+
+  function updatePreviewNow(textId) {
+    const panel = document.getElementById(`preview-panel-${textId}`);
+    const ta = document.getElementById(textId);
+    if (!panel || !ta) return;
+    panel.innerHTML = renderPreviewBlocksHtml(ta.value);
+  }
+
+  function schedulePreviewUpdate(textId) {
+    const panel = document.getElementById(`preview-panel-${textId}`);
+    if (!panel || !panel.classList.contains('preview-open')) return;
+    clearTimeout(_previewTimers[textId]);
+    _previewTimers[textId] = setTimeout(() => updatePreviewNow(textId), PREVIEW_DEBOUNCE_MS);
+  }
+
+  function previewTogglePanel(textId) {
+    const panel = document.getElementById(`preview-panel-${textId}`);
+    const btn = document.getElementById(`preview-btn-${textId}`);
+    if (!panel) return;
+    const open = !panel.classList.contains('preview-open');
+    panel.classList.toggle('preview-open', open);
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    previewSetDefaultOpen(open);
+    if (open) updatePreviewNow(textId);
+  }
+
+  function renderPreviewToggle(textId) {
+    const open = previewDefaultOpen();
+    return `<button type="button" class="fk-toggle" id="preview-btn-${textId}" aria-expanded="${open}" onmousedown="event.preventDefault()" onclick="previewTogglePanel('${textId}')">Preview</button>`;
+  }
+
+  function renderPreviewPanel(textId, text) {
+    const open = previewDefaultOpen();
+    return `<div class="ncert-preview-panel${open ? ' preview-open' : ''}" id="preview-panel-${textId}">${open ? renderPreviewBlocksHtml(text) : ''}</div>`;
   }
 
   // ---------------- Editable section rows (preview + loaded chapter) ----------------
@@ -951,6 +1162,155 @@
       </div>`;
   }
 
+  // ---------------- Tidy all sections + Chapter check ----------------
+  // Both are deliberately one-off, button-triggered scans of the whole section list, never run
+  // per keystroke (see scheduleSectionCheck below for the one exception, and even that only ever
+  // re-scans the single section just edited). FF_ISSUE_LABELS turns ffCheckSectionIssues' internal
+  // `type` into the short label shown in the panel; the issue's own `message` is the fallback for
+  // a type this list doesn't know about yet.
+  const FF_ISSUE_LABELS = {
+    unbalanced_brackets: 'Unbalanced brackets',
+    lone_slash: 'A "/" outside a fraction',
+    double_space: 'Double space',
+    lone_char_line: 'A single character alone on its own line',
+    empty_fraction_slot: 'Fraction with an empty slot',
+    raw_marker: 'Leftover ^ or _ marker',
+    mojibake: 'Possible mojibake',
+  };
+
+  function renderCheckPanelHtml(containerId) {
+    const state = window._editState[containerId];
+    if (!state || !state.checkOpen) return '';
+    if (!state.checkIssues) return '<div class="chapter-check-empty">Checking...</div>';
+    const rows = [];
+    state.checkIssues.forEach((issues, i) => {
+      const s = state.sections[i];
+      (issues || []).forEach(issue => rows.push({ i, heading: s ? s.heading : `Section ${i + 1}`, issue }));
+    });
+    if (!rows.length) return '<div class="chapter-check-empty">No issues found.</div>';
+    return `<div class="chapter-check-count">${rows.length} possible issue${rows.length === 1 ? '' : 's'}</div>` +
+      '<ul class="chapter-check-list">' + rows.map(r =>
+        `<li><a href="#" onmousedown="event.preventDefault()" onclick="goToCheckIssue('${containerId}', ${r.i}, ${r.issue.offset}, ${r.issue.length}); return false;">` +
+        `${escapeHtml(r.heading || '(untitled)')}</a> -- ${escapeHtml(FF_ISSUE_LABELS[r.issue.type] || r.issue.message)}</li>`
+      ).join('') + '</ul>';
+  }
+
+  // Updates the panel's content in place (no full-list re-render, so an open editor card never
+  // collapses or loses cursor focus because the admin kept typing while the panel was open).
+  function renderCheckPanel(containerId) {
+    const panel = document.getElementById(`check-panel-${containerId}`);
+    if (panel) panel.innerHTML = renderCheckPanelHtml(containerId);
+  }
+
+  function renderSectionToolsBar(containerId) {
+    const state = window._editState[containerId];
+    const open = !!(state && state.checkOpen);
+    return `<div class="section-tools-bar">
+        <button type="button" class="action-btn" onclick="tidyAllSections('${containerId}')">Tidy all sections</button>
+        <button type="button" class="action-btn" id="check-btn-${containerId}" aria-expanded="${open ? 'true' : 'false'}" onclick="toggleChapterCheck('${containerId}')">Chapter check</button>
+        <span class="section-tools-status" id="tools-status-${containerId}"></span>
+      </div>
+      <div class="chapter-check-panel" id="check-panel-${containerId}">${renderCheckPanelHtml(containerId)}</div>`;
+  }
+
+  // Computed once per chapter load/toggle-open (not per keystroke) -- O(total chapter size) once,
+  // which is fine for an explicit button click even on a chapter with hundreds of sections.
+  function runFullChapterCheck(containerId) {
+    const state = window._editState[containerId];
+    if (!state) return;
+    state.checkIssues = state.sections.map(s => FormulaFormat.checkSectionIssues(s.text));
+    renderCheckPanel(containerId);
+  }
+
+  function toggleChapterCheck(containerId) {
+    const state = window._editState[containerId];
+    if (!state) return;
+    state.checkOpen = !state.checkOpen;
+    const btn = document.getElementById(`check-btn-${containerId}`);
+    if (btn) btn.setAttribute('aria-expanded', state.checkOpen ? 'true' : 'false');
+    if (state.checkOpen && !state.checkIssues) runFullChapterCheck(containerId);
+    else renderCheckPanel(containerId);
+  }
+
+  // The one per-keystroke hook into the checker: debounced, and only re-scans the single section
+  // index just edited -- never the whole chapter -- and only when the panel has actually been
+  // opened at least once (checkIssues is populated). A chapter with hundreds of sections pays for
+  // this only on the one section currently open.
+  function scheduleSectionCheck(containerId, i) {
+    const state = window._editState[containerId];
+    if (!state || !state.checkOpen || !state.checkIssues) return;
+    clearTimeout(state._checkTimer);
+    state._checkTimer = setTimeout(() => {
+      const s = state.sections[i];
+      if (!s) return;
+      state.checkIssues[i] = FormulaFormat.checkSectionIssues(s.text);
+      renderCheckPanel(containerId);
+    }, 400);
+  }
+
+  function goToCheckIssue(containerId, i, offset, length) {
+    const state = window._editState[containerId];
+    if (!state) return;
+    state.openIndex = i;
+    state.insertAt = null;
+    renderEditableSectionsList(containerId);
+    const ta = document.getElementById(`${containerId}-text-${i}`);
+    if (ta) {
+      ta.focus();
+      ta.setSelectionRange(offset, offset + length);
+      if (ta.scrollIntoView) ta.scrollIntoView({ block: 'center' });
+    }
+  }
+
+  // Single-level undo for the whole bulk operation, same "one Undo link, restores everything"
+  // contract as fkShowHint's per-field undo -- a fresh tidyAllSections/undoBulkTidy call replaces
+  // whichever snapshot was there before, same as _fkLastUndo.
+  let _fkBulkUndo = null;
+  function tidyAllSections(containerId) {
+    const state = window._editState[containerId];
+    if (!state) return;
+    const before = state.sections.map(s => ({ heading: s.heading, text: s.text }));
+    let totalCount = 0, sectionsTouched = 0;
+    state.sections.forEach((s, i) => {
+      const result = FormulaFormat.tidyEquations(s.text);
+      if (result.count) {
+        s.text = result.text;
+        totalCount += result.count;
+        sectionsTouched++;
+        commitSectionTextChange(containerId, i);
+      }
+    });
+    const statusEl = document.getElementById(`tools-status-${containerId}`);
+    if (!totalCount) { if (statusEl) statusEl.textContent = 'Nothing to tidy.'; return; }
+    _fkBulkUndo = { containerId, sections: before };
+    if (state.checkOpen) runFullChapterCheck(containerId);
+    renderEditableSectionsList(containerId);
+    const freshStatusEl = document.getElementById(`tools-status-${containerId}`);
+    if (freshStatusEl) {
+      freshStatusEl.innerHTML = `Tidied ${totalCount} change${totalCount === 1 ? '' : 's'} across ${sectionsTouched} section${sectionsTouched === 1 ? '' : 's'}. ` +
+        `<a href="#" onmousedown="event.preventDefault()" onclick="undoBulkTidy(); return false;" style="color:#4f8ef7;text-decoration:underline;">Undo</a>`;
+    }
+  }
+
+  function undoBulkTidy() {
+    if (!_fkBulkUndo) return;
+    const { containerId, sections } = _fkBulkUndo;
+    _fkBulkUndo = null;
+    const state = window._editState[containerId];
+    if (!state) return;
+    sections.forEach((orig, i) => {
+      const s = state.sections[i];
+      if (!s) return;
+      s.heading = orig.heading;
+      s.text = orig.text;
+      commitSectionTextChange(containerId, i);
+    });
+    if (state.checkOpen) runFullChapterCheck(containerId);
+    renderEditableSectionsList(containerId);
+    const statusEl = document.getElementById(`tools-status-${containerId}`);
+    if (statusEl) statusEl.textContent = 'Undone.';
+  }
+
   function renderEditableSectionsList(containerId) {
     const state = window._editState[containerId];
     const container = document.getElementById(containerId);
@@ -965,13 +1325,15 @@
       ? `<div class="insert-row"><button type="button" class="action-btn" onclick="showInsertForm('${containerId}', ${atIndex})">Add section</button></div>`
       : '';
 
+    const toolsBar = renderSectionToolsBar(containerId);
+
     if (!sections.length) {
-      container.innerHTML = topBar +
+      container.innerHTML = topBar + toolsBar +
         '<div class="edit-section-row"><div class="edit-section-row-head"><span class="heading">No sections found.</span></div></div>' +
         renderInsertForm(containerId, 0, state.insertAt === 0) + addSectionRow(0) + bottomBar;
       return;
     }
-    let html = topBar;
+    let html = topBar + toolsBar;
     for (let i = 0; i < sections.length; i++) {
       if (state.insertAt === i) html += renderInsertForm(containerId, i, true);
       const s = sections[i];
@@ -1016,8 +1378,10 @@
       <input type="text" id="${headingId}" value="${escapeAttr(s.heading)}"${headingOninput}/>
       ${renderFormulaKeyboardPanel(headingId, 'symbols')}
       ${renderFormulaKeyboardButton(textId, true)}
-      <textarea id="${textId}" oninput="${textOninput}" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)">${escapeHtml(s.text)}</textarea>
+      <textarea id="${textId}" oninput="${textOninput}" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)" onblur="fkClearFractionNav('${textId}')">${escapeHtml(s.text)}</textarea>
       ${renderFormulaKeyboardPanel(textId, 'full')}
+      ${renderPreviewToggle(textId)}
+      ${renderPreviewPanel(textId, s.text)}
       <div class="edit-wc-live" id="${containerId}-wc-${i}">${wordCount(s.text)} words</div>
       <div class="edit-section-actions">
         ${saveBtn}
@@ -1039,22 +1403,17 @@
   // cursor position while the admin is still typing, and would also collapse any OTHER open
   // card). This is what makes Save all/Apply/Create always see the latest typed content for
   // every section, including one just added -- nothing sits in a DOM field only.
-  function onFieldEdited(containerId, i) {
+  // Mode-specific side effects once a section's heading/text have already been set on state
+  // (either live from the DOM, by onFieldEdited, or programmatically, by a bulk action like
+  // tidyAllSections) -- dirty-tracking plus whichever of chapter/manual/preview's own sync points
+  // applies. Shared so a bulk action's side effects can never silently drift from a single-field
+  // edit's.
+  function commitSectionTextChange(containerId, i) {
     const state = window._editState[containerId];
     if (!state) return;
     const s = state.sections[i];
-    const headingEl = document.getElementById(`${containerId}-heading-${i}`);
-    const textEl = document.getElementById(`${containerId}-text-${i}`);
-    s.heading = headingEl.value;
-    s.text = textEl.value;
+    if (!s) return;
     s._dirty = (s.heading !== s._origHeading) || (s.text !== s._origText);
-    updateLiveWc(containerId, i);
-    const dot = document.getElementById(`${containerId}-dot-${i}`);
-    if (dot) dot.style.display = s._dirty ? 'inline-block' : 'none';
-    HEADING_PREFIXES.forEach(def => {
-      const tagEl = document.getElementById(`${containerId}-tag-${i}-${def.key}`);
-      if (tagEl) tagEl.style.display = def.re.test(s.heading || '') ? 'inline-block' : 'none';
-    });
     // The manual editor's Save all button has no dirty count to refresh (it always writes the
     // whole chapter) -- only chapter mode's batch-edit bar needs this.
     if (state.mode.type === 'chapter') updateSaveAllButtons(containerId);
@@ -1067,6 +1426,26 @@
       saveDraft();
       refreshPreviewBanner();
     }
+  }
+
+  function onFieldEdited(containerId, i) {
+    const state = window._editState[containerId];
+    if (!state) return;
+    const s = state.sections[i];
+    const headingEl = document.getElementById(`${containerId}-heading-${i}`);
+    const textEl = document.getElementById(`${containerId}-text-${i}`);
+    s.heading = headingEl.value;
+    s.text = textEl.value;
+    commitSectionTextChange(containerId, i);
+    updateLiveWc(containerId, i);
+    schedulePreviewUpdate(`${containerId}-text-${i}`);
+    scheduleSectionCheck(containerId, i);
+    const dot = document.getElementById(`${containerId}-dot-${i}`);
+    if (dot) dot.style.display = s._dirty ? 'inline-block' : 'none';
+    HEADING_PREFIXES.forEach(def => {
+      const tagEl = document.getElementById(`${containerId}-tag-${i}-${def.key}`);
+      if (tagEl) tagEl.style.display = def.re.test(s.heading || '') ? 'inline-block' : 'none';
+    });
   }
 
   // Explicit per-card "Save" for the manual-chapter and upload-preview editors: every field
@@ -1241,8 +1620,10 @@
           <input type="text" id="${headingId}" placeholder="Heading, e.g. 6.1.4 New Topic"/>
           ${renderFormulaKeyboardPanel(headingId, 'symbols')}
           ${renderFormulaKeyboardButton(textId, true)}
-          <textarea id="${textId}" placeholder="Section text" oninput="updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)"></textarea>
+          <textarea id="${textId}" placeholder="Section text" oninput="updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)" onblur="fkClearFractionNav('${textId}')"></textarea>
           ${renderFormulaKeyboardPanel(textId, 'full')}
+          ${renderPreviewToggle(textId)}
+          ${renderPreviewPanel(textId, '')}
           <div class="edit-wc-live" id="${containerId}-insert-wc">0 words</div>
           <div class="edit-section-actions">
             <button type="button" class="action-btn" onclick="runInsertAction('${containerId}', ${atIndex})">Add section</button>
@@ -1286,6 +1667,7 @@
     const ta = document.getElementById(`${containerId}-insert-text`);
     const wc = document.getElementById(`${containerId}-insert-wc`);
     if (ta && wc) wc.textContent = `${wordCount(ta.value)} words`;
+    schedulePreviewUpdate(`${containerId}-insert-text`);
   }
 
   // ---------------- Preview-mode section edits: fully client-side ----------------

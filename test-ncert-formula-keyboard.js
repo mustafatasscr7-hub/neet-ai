@@ -80,7 +80,8 @@ function makeFkModule() {
   const formulaFormatSource = fs.readFileSync(path.join(__dirname, 'formula-format.js'), 'utf8');
   vm.runInContext(formulaFormatSource, sandbox, { filename: 'formula-format.js' });
   const wrapped = `(function() {\n${fkSource}\nreturn { FK_ARROWS, FK_SYMBOLS, FK_SUB_DIGIT_MAP, FK_SUP_DIGIT_MAP, ` +
-    `fkFormatFormulaText, fkFormatSelection, fkPaste, fkUndoLast, fkSetAutoFormatPaste, fkAutoFormatPasteEnabled, fkInsert, fkInsertFigureLine, fkOpenPanel, fkTogglePanel, FK_FIGURE_LINE_LABEL }; })()`;
+    `fkFormatFormulaText, fkFormatSelection, fkPaste, fkUndoLast, fkSetAutoFormatPaste, fkAutoFormatPasteEnabled, fkInsert, fkInsertFigureLine, fkOpenPanel, fkTogglePanel, FK_FIGURE_LINE_LABEL, ` +
+    `fkInsertFraction, fkClearFractionNav, fkKeydown, fkConvertFractionsSelection, fkTidySelection }; })()`;
   const mod = vm.runInContext(wrapped, sandbox, { filename: 'admin-ncert-content.html (extracted formula-keyboard block)' });
   return {
     ...mod,
@@ -287,6 +288,152 @@ console.log('fkPaste -- cleanup always, smart formatting only when opted in');
   test('the toggle preference is a fresh default (off) for every new module instance', () => {
     const fk = makeFkModule();
     assert.strictEqual(fk.fkAutoFormatPasteEnabled(), false);
+  });
+
+  test('a pasted stacked fraction converts automatically and offers Undo', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    const hint = fk.registerHint('q');
+    fk.fkPaste('q', fakePasteEvent('3\n---\n4'));
+    assert.strictEqual(el.value, '(3 / 4)');
+    assert(/Converted 1 fraction/.test(hint.innerHTML), `expected a conversion toast, got: ${hint.innerHTML}`);
+    fk.fkUndoLast();
+    assert.strictEqual(el.value, '', 'Undo should restore exactly the pre-paste value (empty, since the field was empty before pasting)');
+  });
+
+  test('a paste with no fraction-shaped text shows no toast at all', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    const hint = fk.registerHint('q');
+    fk.fkPaste('q', fakePasteEvent('plain prose, nothing chemical'));
+    assert.strictEqual(el.value, 'plain prose, nothing chemical');
+    assert.strictEqual(hint.innerHTML, '');
+  });
+}
+
+console.log('fkConvertFractionsSelection / fkTidySelection -- selection-or-whole-box, toast and Undo');
+{
+  test('fkConvertFractionsSelection converts the whole box when nothing is selected', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '3\n---\n4', 0, 0);
+    const hint = fk.registerHint('q');
+    fk.fkConvertFractionsSelection('q');
+    assert.strictEqual(el.value, '(3 / 4)');
+    assert(/Converted 1 fraction/.test(hint.innerHTML));
+  });
+
+  test('fkConvertFractionsSelection shows "No fraction-shaped text found." when nothing matches', () => {
+    const fk = makeFkModule();
+    fk.registerField('q', 'plain prose', 0, 0);
+    const hint = fk.registerHint('q');
+    fk.fkConvertFractionsSelection('q');
+    assert.strictEqual(hint.textContent, 'No fraction-shaped text found.');
+  });
+
+  test('fkTidySelection fixes spacing and shows a change count with Undo', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'a=b', 0, 0);
+    const hint = fk.registerHint('q');
+    fk.fkTidySelection('q');
+    assert.strictEqual(el.value, 'a = b');
+    assert(/Tidied 1 change\./.test(hint.innerHTML));
+    fk.fkUndoLast();
+    assert.strictEqual(el.value, 'a=b');
+  });
+
+  test('fkTidySelection shows "Nothing to tidy." when already clean', () => {
+    const fk = makeFkModule();
+    fk.registerField('q', 'a = b', 0, 0);
+    const hint = fk.registerHint('q');
+    fk.fkTidySelection('q');
+    assert.strictEqual(hint.textContent, 'Nothing to tidy.');
+  });
+}
+
+console.log('fkInsertFraction / Tab navigation -- "( _ / _ )" template with Tab stops');
+{
+  function fakeKeydownEvent(key, opts) {
+    let prevented = false;
+    return Object.assign({ key, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false,
+      preventDefault: () => { prevented = true; }, get _prevented() { return prevented; } }, opts || {});
+  }
+
+  test('with no selection, inserts the template and selects the numerator placeholder', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'see ', 4, 4);
+    fk.fkInsertFraction('q');
+    assert.strictEqual(el.value, 'see ( _ / _ )');
+    assert.strictEqual(el.value.slice(el.selectionStart, el.selectionEnd), '_', 'the first placeholder should be selected');
+    assert.strictEqual(el.selectionStart, 6, 'placeholder is right after "( "');
+  });
+
+  test('with a selection, the selected text becomes the numerator and the denominator slot is selected directly', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'RT here', 0, 2); // "RT" selected
+    fk.fkInsertFraction('q');
+    assert.strictEqual(el.value, '( RT / _ ) here');
+    assert.strictEqual(el.value.slice(el.selectionStart, el.selectionEnd), '_', 'the denominator placeholder should be selected');
+  });
+
+  test('Tab moves from the numerator slot to the denominator slot', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    fk.fkInsertFraction('q');
+    // Type over the numerator placeholder, as the admin would.
+    el.value = el.value.slice(0, el.selectionStart) + '2' + el.value.slice(el.selectionEnd);
+    el.setSelectionRange(el.selectionStart + 1, el.selectionStart + 1);
+    assert.strictEqual(el.value, '( 2 / _ )');
+    fk.fkKeydown('q', fakeKeydownEvent('Tab'));
+    assert.strictEqual(el.value.slice(el.selectionStart, el.selectionEnd), '_', 'Tab should land on the denominator placeholder');
+  });
+
+  test('Tab again (after filling the denominator) moves past the closing bracket', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'x = ', 4, 4);
+    fk.fkInsertFraction('q');
+    fk.fkKeydown('q', fakeKeydownEvent('Tab')); // num -> den
+    el.value = el.value.slice(0, el.selectionStart) + '3' + el.value.slice(el.selectionEnd);
+    el.setSelectionRange(el.selectionStart + 1, el.selectionStart + 1);
+    assert.strictEqual(el.value, 'x = ( _ / 3 )');
+    fk.fkKeydown('q', fakeKeydownEvent('Tab')); // den -> past the bracket
+    assert.strictEqual(el.selectionStart, el.value.length);
+    assert.strictEqual(el.selectionEnd, el.value.length);
+  });
+
+  test('a selection-filled numerator only needs one Tab to reach past the bracket', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'RT', 0, 2);
+    fk.fkInsertFraction('q'); // numerator pre-filled with "RT", denominator slot selected
+    el.value = el.value.slice(0, el.selectionStart) + 'V' + el.value.slice(el.selectionEnd);
+    el.setSelectionRange(el.selectionStart + 1, el.selectionStart + 1);
+    assert.strictEqual(el.value, '( RT / V )');
+    fk.fkKeydown('q', fakeKeydownEvent('Tab'));
+    assert.strictEqual(el.selectionStart, el.value.length);
+  });
+
+  test('Tab with no pending fraction navigation does nothing special (default Tab behavior)', () => {
+    const fk = makeFkModule();
+    fk.registerField('q', 'plain text', 3, 3);
+    const e = fakeKeydownEvent('Tab');
+    fk.fkKeydown('q', e);
+    assert.strictEqual(e._prevented, false, 'Tab should not be intercepted when no fraction template is pending');
+  });
+
+  test('fkClearFractionNav cancels a pending Tab sequence', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    fk.fkInsertFraction('q');
+    fk.fkClearFractionNav('q');
+    const e = fakeKeydownEvent('Tab');
+    fk.fkKeydown('q', e);
+    assert.strictEqual(e._prevented, false, 'Tab should behave normally once the nav state is cleared');
+  });
+
+  test('Ctrl+/ inserts the fraction template like the button does', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    fk.fkKeydown('q', fakeKeydownEvent('/', { ctrlKey: true }));
+    assert.strictEqual(el.value, '( _ / _ )');
   });
 }
 

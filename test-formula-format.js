@@ -216,5 +216,186 @@ console.log('Editing aids -- symbol/arrow tables required characters');
   });
 }
 
+console.log('Fraction detection -- stacked PDF-paste artifacts');
+{
+  function conv(s) { return FormulaFormat.convertFractions(s); }
+
+  test('bar line of dashes', () => assert.deepStrictEqual(conv('3\n---\n4'), { text: '(3 / 4)', count: 1 }));
+  test('bar line of underscores', () => assert.deepStrictEqual(conv('a\n___\nb'), { text: '(a / b)', count: 1 }));
+  test('bar line of box-drawing horizontal glyphs', () => assert.deepStrictEqual(conv('RT\n\u2500\u2500\u2500\u2500\nV'), { text: '(RT / V)', count: 1 }));
+  test('bar line with a multi-word numerator that has a math cue', () =>
+    assert.deepStrictEqual(conv('a + b\n---\nc'), { text: '(a + b / c)', count: 1 }));
+  test('"x over y" artifact converts', () => assert.deepStrictEqual(conv('x over y'), { text: '(x / y)', count: 1 }));
+  test('"over" artifact keeps a trailing sentence period outside the fraction', () =>
+    assert.deepStrictEqual(conv('2 over 3.'), { text: '(2 / 3).', count: 1 }));
+  test('"over" artifact preserves a decimal denominator', () => assert.deepStrictEqual(conv('x over 3.5'), { text: '(x / 3.5)', count: 1 }));
+  test('bare two-line stack converts when not both pure integers', () => assert.deepStrictEqual(conv('2x\n3'), { text: '(2x / 3)', count: 1 }));
+  test('a fraction mid-paragraph keeps the surrounding lines intact', () =>
+    assert.deepStrictEqual(conv('Before.\n3\n---\n4\nAfter.'), { text: 'Before.\n(3 / 4)\nAfter.', count: 1 }));
+  test('a sentence ending in a period never becomes a bare fraction operand', () =>
+    assert.deepStrictEqual(conv('Before.\n3'), { text: 'Before.\n3', count: 0 }));
+  test('several stacks in one chapter all convert', () =>
+    assert.deepStrictEqual(conv('3\n---\n4\nsome text\nx over y\nmore text\n2a\n5'),
+      { text: '(3 / 4)\nsome text\n(x / y)\nmore text\n(2a / 5)', count: 3 }));
+  test('running the result through again is a no-op (idempotent)', () => {
+    const once = conv('3\n---\n4\nx over y\n2a\n5').text;
+    assert.deepStrictEqual(conv(once), { text: once, count: 0 });
+  });
+
+  console.log('  -- negative cases that must NOT convert --');
+  test('two bare pure integers stay untouched (could be a page/list/question number)', () =>
+    assert.deepStrictEqual(conv('12\n7'), { text: '12\n7', count: 0 }));
+  test('a markdown-style divider between two prose lines stays untouched', () =>
+    assert.deepStrictEqual(conv('some conclusion\n---\nNext topic'), { text: 'some conclusion\n---\nNext topic', count: 0 }));
+  test('the word "over" inside an ordinary sentence is never touched', () =>
+    assert.deepStrictEqual(conv('The ball rolled over the fence completely'), { text: 'The ball rolled over the fence completely', count: 0 }));
+  test('"over" split across two lines (not the whole line) is never touched', () =>
+    assert.deepStrictEqual(conv('The ball rolled\nover the fence'), { text: 'The ball rolled\nover the fence', count: 0 }));
+  test('a prose sentence ending a paragraph before an unrelated short line stays untouched', () =>
+    assert.deepStrictEqual(conv('See above.\nNext topic'), { text: 'See above.\nNext topic', count: 0 }));
+  test('a real sentence that merely contains a digit, next to a divider, stays untouched', () =>
+    assert.deepStrictEqual(conv('Water (H2O) ratio 3\n---\n4 and a=b here'),
+      { text: 'Water (H2O) ratio 3\n---\n4 and a=b here', count: 0 }));
+  test('empty text is a safe no-op', () => assert.deepStrictEqual(conv(''), { text: '', count: 0 }));
+}
+
+console.log('Tidy equations -- operator spacing, sci notation, units, bracket edges');
+{
+  function tidy(s) { return FormulaFormat.tidyEquations(s); }
+
+  test('equals sign gets single spaces', () => assert.deepStrictEqual(tidy('a=b'), { text: 'a = b', count: 1 }));
+  test('already-correct spacing is a no-op', () => assert.deepStrictEqual(tidy('a = b'), { text: 'a = b', count: 0 }));
+  test('a chain of comparisons is normalized in one pass', () => assert.deepStrictEqual(tidy('a<b<c'), { text: 'a < b < c', count: 2 }));
+  test('"<=" is treated as one two-character operator, not split into "<" and "="', () =>
+    assert.deepStrictEqual(tidy('a<=b'), { text: 'a <= b', count: 1 }));
+  test('binary plus/minus between digits get single spaces, chained', () => assert.deepStrictEqual(tidy('3+4-5'), { text: '3 + 4 - 5', count: 2 }));
+  test('binary plus between letters is spaced (no English word uses a bare "+")', () => assert.deepStrictEqual(tidy('a+b'), { text: 'a + b', count: 1 }));
+  test('a reaction equation glued with no spaces is spaced', () => assert.deepStrictEqual(tidy('H2O+CO2'), { text: 'H2O + CO2', count: 1 }));
+  test('a leading/unary minus right after "=" is never spaced apart', () => assert.deepStrictEqual(tidy('x=-3'), { text: 'x = -3', count: 1 }));
+  test('an already-correct unary minus is left alone', () => assert.deepStrictEqual(tidy('x = -3'), { text: 'x = -3', count: 0 }));
+  test('a minus at the very start of the text is never touched', () => assert.deepStrictEqual(tidy('-5 degrees'), { text: '-5 degrees', count: 0 }));
+  test('an ion charge suffix like "Ca2+" is never split apart', () =>
+    assert.deepStrictEqual(tidy('Ca2+ and Mg2+ are divalent cations'), { text: 'Ca2+ and Mg2+ are divalent cations', count: 0 }));
+  test('a hyphenated English compound word is never split apart', () =>
+    assert.deepStrictEqual(tidy('this is NEET-relevant and well-known'), { text: 'this is NEET-relevant and well-known', count: 0 }));
+  test('a minus between a digit and a letter (e.g. an exponent-adjacent form) still needs a digit on both sides to convert', () =>
+    assert.deepStrictEqual(tidy('5-x'), { text: '5-x', count: 0 }));
+  test('a minus already spaced on both sides is still normalized regardless of digits (no compound-word risk once spaced)', () =>
+    assert.deepStrictEqual(tidy('a  -  b'), { text: 'a - b', count: 1 }));
+  test('scientific notation becomes the Unicode form', () =>
+    assert.deepStrictEqual(tidy('6.022 x 10^23 mol'), { text: '6.022 \u00d7 10\u00b2\u00b3 mol', count: 1 }));
+  test('a 2+ letter unit with no space gets one inserted', () => assert.deepStrictEqual(tidy('25kg'), { text: '25 kg', count: 1 }));
+  test('a 2+ letter unit with extra spaces collapses to one', () => assert.deepStrictEqual(tidy('25   kg'), { text: '25 kg', count: 1 }));
+  test('a single-letter unit like "m" is deliberately left alone (collision risk)', () => assert.deepStrictEqual(tidy('25m'), { text: '25m', count: 0 }));
+  test('stray spaces just inside brackets are removed', () => assert.deepStrictEqual(tidy('( 3 / 4 )'), { text: '(3 / 4)', count: 2 }));
+  test('a correctly-formatted fraction is never touched', () => assert.deepStrictEqual(tidy('(a / b)'), { text: '(a / b)', count: 0 }));
+  test('text inside double quotes is left completely untouched', () =>
+    assert.deepStrictEqual(tidy('He wrote "a=b" exactly like that'), { text: 'He wrote "a=b" exactly like that', count: 0 }));
+  test('an apostrophe in a contraction is never mistaken for a quote boundary', () =>
+    assert.deepStrictEqual(tidy("don't change a=b here"), { text: "don't change a = b here", count: 1 }));
+  test('empty text is a safe no-op', () => assert.deepStrictEqual(tidy(''), { text: '', count: 0 }));
+
+  test('running the tidy function twice changes nothing more (idempotent)', () => {
+    const samples = [
+      'a=b  +  c, 25kg, ( x )',
+      'pH=-log[H+] and  25   mg of NaOH',
+      '6.022x10^-3 mol of  gas  at 25cm',
+      'a<b<=c and a+b-c-d',
+      'He said "keep a=b" but b=c outside',
+    ];
+    for (const s of samples) {
+      const once = tidy(s);
+      const twice = tidy(once.text);
+      assert.strictEqual(twice.text, once.text, `text changed again for: ${JSON.stringify(s)}`);
+      assert.strictEqual(twice.count, 0, `count was not 0 on the second pass for: ${JSON.stringify(s)}`);
+    }
+  });
+}
+
+console.log('Chapter check -- suspicious-spot flags (hints only, nothing is changed)');
+{
+  function types(s) { return FormulaFormat.checkSectionIssues(s).map(x => x.type); }
+
+  test('a clean sentence has no flags', () => assert.deepStrictEqual(types('This is a clean sentence with (a / b) in it.'), []));
+  test('an unmatched opening bracket is flagged', () => assert(types('see (CaCO3 here').includes('unbalanced_brackets')));
+  test('an unmatched closing bracket is flagged', () => assert(types('see CaCO3) here').includes('unbalanced_brackets')));
+  test('balanced brackets with no fraction are not flagged', () => assert.deepStrictEqual(types('CaCO3(s) is a solid'), []));
+  test('a "/" outside any fraction is flagged', () => assert(types('ratio is 5/6 roughly').includes('lone_slash')));
+  test('the "/" inside a real fraction is not flagged', () => assert.deepStrictEqual(types('(5 / 6) roughly'), []));
+  test('a double space is flagged', () => assert(types('two  spaces here').includes('double_space')));
+  test('a lone digit on its own line is flagged', () => assert(types('line one\n7\nline three').includes('lone_char_line')));
+  test('a lone letter on its own line is flagged', () => assert(types('line one\nx\nline three').includes('lone_char_line')));
+  test('an ordinary short word on its own line is not flagged (not a single character)', () =>
+    assert.deepStrictEqual(types('line one\nNo\nline three'), []));
+  test('a fraction with an empty numerator is flagged', () => assert(types('see ( / 4) here').includes('empty_fraction_slot')));
+  test('a fraction with an empty denominator is flagged', () => assert(types('see (3 / ) here').includes('empty_fraction_slot')));
+  test('a leftover caret marker is flagged', () => assert(types('mass^2 unconverted').includes('raw_marker')));
+  test('a leftover underscore marker (an unfilled fraction template) is flagged', () => assert(types('( _ / 4)').includes('raw_marker')));
+  test('the Unicode replacement character is flagged as mojibake', () => assert(types('bad \uFFFD char').includes('mojibake')));
+  test('a classic UTF-8-as-Latin-1 mojibake sequence is flagged', () => assert(types('caf\u00c3\u00a9 mojibake').includes('mojibake')));
+  test('every issue carries an offset usable directly as a textarea selection index', () => {
+    const issues = FormulaFormat.checkSectionIssues('ab  cd');
+    assert.strictEqual(issues[0].offset, 2);
+    assert.strictEqual('ab  cd'.slice(issues[0].offset, issues[0].offset + issues[0].length), '  ');
+  });
+  test('empty text has no issues', () => assert.deepStrictEqual(FormulaFormat.checkSectionIssues(''), []));
+}
+
+console.log('Live preview parsing -- structured blocks, never HTML, never mutates the input');
+{
+  test('plain text with no fraction or table is a single text run', () => {
+    const blocks = FormulaFormat.parsePreview('plain sentence');
+    assert.deepStrictEqual(blocks, [{ type: 'line', runs: [{ type: 'text', value: 'plain sentence' }] }]);
+  });
+  test('a fraction splits the line into text/fraction/text runs', () => {
+    const blocks = FormulaFormat.parsePreview('Intro (a / b) tail');
+    assert.deepStrictEqual(blocks, [{
+      type: 'line',
+      runs: [{ type: 'text', value: 'Intro ' }, { type: 'fraction', num: 'a', den: 'b' }, { type: 'text', value: ' tail' }],
+    }]);
+  });
+  test('the preview is lenient about spacing around the slash (display only, never changes storage)', () => {
+    const blocks = FormulaFormat.parsePreview('(a/b)');
+    assert.deepStrictEqual(blocks[0].runs, [{ type: 'fraction', num: 'a', den: 'b' }]);
+  });
+  test('consecutive " | " lines become one table block of trimmed cells', () => {
+    const blocks = FormulaFormat.parsePreview('Col1 | Col2\nRow1 | Row2');
+    assert.deepStrictEqual(blocks, [{ type: 'table', rows: [['Col1', 'Col2'], ['Row1', 'Row2']] }]);
+  });
+  test('a table block ends as soon as a non-table line appears', () => {
+    const blocks = FormulaFormat.parsePreview('A | B\nplain line');
+    assert.deepStrictEqual(blocks, [{ type: 'table', rows: [['A', 'B']] }, { type: 'line', runs: [{ type: 'text', value: 'plain line' }] }]);
+  });
+  test('an empty line still produces a block (never silently dropped)', () => {
+    const blocks = FormulaFormat.parsePreview('line one\n\nline three');
+    assert.strictEqual(blocks.length, 3);
+    assert.deepStrictEqual(blocks[1], { type: 'line', runs: [{ type: 'text', value: '' }] });
+  });
+  test('parsing never mutates its input string', () => {
+    const input = '(a / b) stays the same';
+    FormulaFormat.parsePreview(input);
+    assert.strictEqual(input, '(a / b) stays the same');
+  });
+}
+
+console.log('Stored text format is unchanged for already-correct, realistic sample sections');
+{
+  // Existing saved chapters must be unaffected: every new function here must be a true no-op
+  // (0 count, byte-identical text) on text that is already in the canonical stored shape.
+  const samples = [
+    'Water (H2O) is formed when (2 / 1) parts hydrogen combine with 1 part oxygen.',
+    'The gas constant R = 8.314 J/(mol K); at STP, PV = nRT holds for an ideal gas.',
+    'Mass | Volume | Density\n5 g | 2 mL | 2.5 g/mL\n10 g | 4 mL | 2.5 g/mL',
+    'The ratio of (NADH / NAD+) rises during glycolysis under anaerobic conditions.',
+    'Ca2+ and Mg2+ are both divalent cations found in a NEET-relevant, well-known pathway.',
+  ];
+  for (const s of samples) {
+    test(`convertFractions leaves already-canonical text unchanged: ${JSON.stringify(s.slice(0, 30))}...`, () =>
+      assert.deepStrictEqual(FormulaFormat.convertFractions(s), { text: s, count: 0 }));
+    test(`tidyEquations leaves already-canonical text unchanged: ${JSON.stringify(s.slice(0, 30))}...`, () =>
+      assert.deepStrictEqual(FormulaFormat.tidyEquations(s), { text: s, count: 0 }));
+  }
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

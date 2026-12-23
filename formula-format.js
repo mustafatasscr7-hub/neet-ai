@@ -448,11 +448,316 @@ function ffNormalizePaste(s) {
   return s.replace(/^\s+|\s+$/g, '');
 }
 
+// ---------------- Fraction detection (stacked PDF-paste artifacts) ----------------
+// Converts a numerator/(optional bar)/denominator stack -- the shape a PDF copy-paste turns a
+// real stacked fraction into -- to the plain-text "(a / b)" this editor already stores fractions
+// as. Deliberately conservative, same philosophy as the rest of this file: a bare two-line stack
+// with no bar line (the least certain shape) only converts when at least one line is NOT a pure
+// integer, since two bare integers alone on consecutive lines are at least as likely to be a
+// page/list/question number as a fraction -- "when unsure, leave the text alone" per spec. Every
+// rule only ever MERGES whole lines it is confident about into one "(a / b)" line; it never
+// rewrites a letter or digit within them, so running this twice is a no-op (the merged line no
+// longer matches any of the three input shapes).
+var FF_BAR_LINE_RE = /^[ \t]*[-_\u2500\u2014\u2013\u2015\u2044\u2215]{2,}[ \t]*$/;
+var FF_OVER_WORD_RE = /^[ \t]*([A-Za-z0-9^.+\-\u00d7\u00f7]{1,16}?)[ \t]+over[ \t]+([A-Za-z0-9^.+\-\u00d7\u00f7]{1,16}?)([ \t]*\.)?[ \t]*$/i;
+// No '.' in this charset, deliberately -- a sentence-ending word like "Before." would otherwise
+// also match (it is letters + a trailing period, same shape as a short token), silently pulling
+// an ordinary prose line into a false fraction. Pattern A/B (which need a bar line or the literal
+// word "over" as corroborating evidence) allow a trailing/decimal period; this bare, no-corroborating-evidence
+// pattern does not.
+var FF_BARE_TOKEN_RE = /^[A-Za-z0-9+\-\u00d7\u00f7^]{1,10}$/;
+var FF_PURE_INT_RE = /^[0-9]+$/;
+
+// A candidate numerator/denominator line: short, not itself a bar, and not a prose sentence
+// fragment (no sentence-ending punctuation unless it's a trailing decimal point). A multi-word
+// line additionally needs a digit/operator cue AND must be at most 3 words -- "some conclusion" /
+// "Next topic" either side of a markdown-style "---" divider must never be read as a fraction,
+// and neither may a genuine full SENTENCE that merely happens to contain a digit somewhere, e.g.
+// "Water (H2O) ratio 3" (4 words, a real sentence fragment, not a numerator) immediately above a
+// "---" divider; "a + b" (3 words, a real numerator shape) is still accepted.
+function ffLooksLikeFractionOperand(line) {
+  var t = line.trim();
+  if (!t || t.length > 40) return false;
+  if (FF_BAR_LINE_RE.test(t)) return false;
+  if (/[.,:;!?](?:\s|$)/.test(t) && !/\d\.\d*$/.test(t)) return false;
+  var words = t.split(/\s+/);
+  var isSingleToken = words.length === 1;
+  var hasMathCue = /[0-9+\-\u00d7\u00f7^=]/.test(t);
+  if (!isSingleToken && (words.length > 3 || !hasMathCue)) return false;
+  return true;
+}
+
+function ffConvertFractions(text) {
+  if (!text) return { text: text, count: 0 };
+  var lines = text.split('\n');
+  var out = [], count = 0, i = 0;
+  while (i < lines.length) {
+    // Pattern A: numerator / bar / denominator -- the clearest shape, a literal bar line between
+    // two plausible operands.
+    if (i + 2 < lines.length && FF_BAR_LINE_RE.test(lines[i + 1]) &&
+        ffLooksLikeFractionOperand(lines[i]) && ffLooksLikeFractionOperand(lines[i + 2])) {
+      out.push('(' + lines[i].trim() + ' / ' + lines[i + 2].trim() + ')');
+      count++; i += 3; continue;
+    }
+    // Pattern B: a literal "a over b" text artifact -- only when it is the WHOLE line, so an
+    // ordinary sentence using the word "over" (which can appear anywhere in real prose) is never
+    // touched; a trailing sentence period is preserved after the converted fraction.
+    var overM = FF_OVER_WORD_RE.exec(lines[i]);
+    if (overM) {
+      out.push('(' + overM[1] + ' / ' + overM[2] + ')' + (overM[3] ? '.' : ''));
+      count++; i += 1; continue;
+    }
+    // Pattern C: a bare two-line stack with no bar at all -- the least certain shape. Requires
+    // both lines to be a single compact token (no internal spaces) AND not both pure integers,
+    // since "3" over "4" with nothing else around it is exactly as likely to be two page/list/
+    // question numbers as a fraction.
+    if (i + 1 < lines.length) {
+      var a = lines[i].trim(), b = lines[i + 1].trim();
+      if (FF_BARE_TOKEN_RE.test(a) && FF_BARE_TOKEN_RE.test(b) && !(FF_PURE_INT_RE.test(a) && FF_PURE_INT_RE.test(b))) {
+        out.push('(' + a + ' / ' + b + ')');
+        count++; i += 2; continue;
+      }
+    }
+    out.push(lines[i]);
+    i++;
+  }
+  return { text: out.join('\n'), count: count };
+}
+
+// ---------------- Tidy equations ----------------
+// Spacing-only normalization around operators/comparisons, scientific notation, number+unit
+// pairs and stray bracket-edge spaces -- never touches a letter or digit itself, so it is
+// idempotent by construction (a second pass finds nothing left to normalize). "=" and the other
+// always-binary signs are safe to space unconditionally (nobody writes "a=b" meaning something
+// different from "a = b" in this content); "<=" / ">=" are matched as one two-character unit
+// (tried before the single-character alternatives) so they are never split into two separate,
+// independently-spaced operators, which would otherwise leave a stray double space between them
+// and never converge to a stable form.
+//
+// "+"/"-" need much more care than every other operator here, for two different reasons at once:
+// a leading/unary sign (the "-3" in "x = -3") must never gain a space, AND a zero-space "+"/"-"
+// glued directly between two letters is NOT reliably arithmetic -- "Ca2+" is an ion charge (the
+// '+' must stay glued to "Ca2"), and "NEET-relevant" is an ordinary hyphenated compound word (the
+// '-' must stay glued to both halves). Three separate, narrow rules handle this instead of one
+// general one:
+//  1. A zero-space "+" is only treated as binary addition when alphanumeric on both sides, with
+//     NO whitespace gap at all on the right -- "Ca2+ and" has a space right after the '+', so it
+//     is excluded by construction (no English word collision exists for a bare '+', unlike '-').
+//  2. A zero-space "-" additionally requires a DIGIT or closing bracket on BOTH sides (not just
+//     any letter) -- this is what keeps "NEET-relevant"/"well-known" untouched while still
+//     catching "3-2", "H2O2-H2O" etc. The accepted trade-off: a pure-letter subtraction with no
+//     digit anywhere adjacent (a bare "x-y") is left exactly as typed, consistent with "when
+//     unsure, leave the text alone" -- the risk of corrupting a real English compound word is
+//     far worse than an occasional missed algebra spacing fix.
+//  3. Once a "+"/"-" already has at least one space on EACH side (however many), normalizing it
+//     down to exactly one space is unambiguous regardless of digits -- nobody deliberately writes
+//     a compound word with spaces around the hyphen.
+// $...$/$$...$$ spans (ffSplitMathSpans, shared with ffFormatText) and "..."/\u201c...\u201d
+// quoted spans are left completely untouched; a bare "'" is deliberately NOT treated as a quote
+// delimiter since an apostrophe in an ordinary contraction ("don't") is far too common to use
+// safely as a span boundary.
+var FF_ALWAYS_BINARY_RE = /[ \t]*(<=|>=|[=\u00d7\u00f7\u00b1\u2248\u2192\u21cc<>\u2264\u2265\u2260])[ \t]*/g;
+var FF_PLUS_GLUED_RE = /(?<=[A-Za-z0-9)])(\+)(?=[A-Za-z0-9(])/g;
+var FF_MINUS_GLUED_RE = /(?<=[0-9)])(-)(?=[0-9(])/g;
+var FF_PLUSMINUS_SPACED_RE = /(?<=[A-Za-z0-9)])[ \t]+([+\-])[ \t]+(?=[A-Za-z0-9(])/g;
+var FF_BRACKET_OPEN_SPACE_RE = /\([ \t]+/g;
+var FF_BRACKET_CLOSE_SPACE_RE = /[ \t]+\)/g;
+var FF_QUOTE_SPAN_RE = /"[^"\n]*"|\u201c[^\u201d\n]*\u201d/g;
+
+// Deliberately excludes single-letter SI units (m, s, g, N, J, A, K, V, T, F, C, L, W...) --
+// those collide too easily with element symbols/variable names (e.g. a bare "5N" could in theory
+// be a malformed chemical label) for a blind digit-adjacency heuristic to apply safely. Only
+// 2+-letter abbreviations, which no NEET chemical formula or variable name collides with, are
+// auto-spaced. Sorted longest-first so "mmol" is tried before "mol" matches a prefix of it.
+var FF_UNITS = ['kHz', 'MHz', 'GHz', 'mmol', 'kcal', 'torr', 'atm', 'cal', 'kJ', 'keV', 'MeV', 'rpm', 'ppm', 'mol', 'kg', 'mg', 'cm', 'mm', 'km', 'nm', 'pm', 'ms', 'min', 'hr'];
+var FF_UNIT_ALT = FF_UNITS.slice().sort(function (a, b) { return b.length - a.length; }).join('|');
+var FF_UNIT_NOSPACE_RE = new RegExp('(\\d(?:\\.\\d+)?)(' + FF_UNIT_ALT + ')\\b', 'g');
+var FF_UNIT_MULTISPACE_RE = new RegExp('(\\d(?:\\.\\d+)?)[ \\t]{2,}(' + FF_UNIT_ALT + ')\\b', 'g');
+
+function ffSplitQuotedSpans(text) {
+  var re = new RegExp(FF_QUOTE_SPAN_RE.source, 'g');
+  var parts = [], last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parts.push({ quoted: false, text: text.slice(last, m.index) });
+    parts.push({ quoted: true, text: m[0] });
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) parts.push({ quoted: false, text: text.slice(last) });
+  return parts;
+}
+
+function ffTidySegment(text, acc) {
+  text = ffNormalizeSciNotation(text, acc);
+
+  text = text.replace(FF_ALWAYS_BINARY_RE, function (full, op) {
+    var repl = ' ' + op + ' ';
+    if (full === repl) return full;
+    acc.count++;
+    return repl;
+  });
+  var plusMinusRepl = function (full, op) {
+    var repl = ' ' + op + ' ';
+    if (full === repl) return full;
+    acc.count++;
+    return repl;
+  };
+  text = text.replace(FF_PLUS_GLUED_RE, plusMinusRepl);
+  text = text.replace(FF_MINUS_GLUED_RE, plusMinusRepl);
+  text = text.replace(FF_PLUSMINUS_SPACED_RE, plusMinusRepl);
+
+  text = text.replace(FF_UNIT_MULTISPACE_RE, function (full, num, unit) { acc.count++; return num + ' ' + unit; });
+  text = text.replace(FF_UNIT_NOSPACE_RE, function (full, num, unit) { acc.count++; return num + ' ' + unit; });
+
+  text = text.replace(FF_BRACKET_OPEN_SPACE_RE, function (full) { if (full === '(') return full; acc.count++; return '('; });
+  text = text.replace(FF_BRACKET_CLOSE_SPACE_RE, function (full) { if (full === ')') return full; acc.count++; return ')'; });
+  return text;
+}
+
+function ffTidyEquations(text) {
+  if (!text) return { text: text, count: 0 };
+  var acc = { count: 0 };
+  var mathParts = ffSplitMathSpans(text);
+  var out = mathParts.map(function (part) {
+    if (part.math) return part.text;
+    var quoteParts = ffSplitQuotedSpans(part.text);
+    return quoteParts.map(function (qp) { return qp.quoted ? qp.text : ffTidySegment(qp.text, acc); }).join('');
+  }).join('');
+  out = out.replace(/^[ \t]+|[ \t]+$/g, ''); // trims stray horizontal whitespace at the very edges only -- never a newline, so paragraph breaks are untouched
+  return { text: out, count: acc.count };
+}
+
+// ---------------- Chapter check (hints only, nothing is changed automatically) ----------------
+// Scans one section's text for suspicious spots a fast typist is likely to have left behind.
+// Every issue carries a character offset into the exact text passed in, directly usable as a
+// textarea selectionStart/End -- no line/column bookkeeping needed since JS strings already index
+// the same way a textarea's value does.
+var FF_MOJIBAKE_RE = /\uFFFD|\u00c3[\u0080-\u00BF]|\u00e2\u20ac[\u0080-\u009D]/g;
+var FF_LONE_CHAR_LINE_RE = /^[A-Za-z0-9]$/;
+
+function ffCheckSectionIssues(text) {
+  var issues = [];
+  if (!text) return issues;
+
+  // Unbalanced brackets: a '(' is pushed, a ')' pops the most recent one; a ')' with nothing to
+  // pop is flagged immediately, and anything left on the stack once scanning ends (an opening
+  // bracket with no matching close) is flagged at the end.
+  var stack = [];
+  for (var i = 0; i < text.length; i++) {
+    if (text[i] === '(') stack.push(i);
+    else if (text[i] === ')') {
+      if (stack.length) stack.pop();
+      else issues.push({ type: 'unbalanced_brackets', message: 'Unmatched closing bracket ")"', offset: i, length: 1 });
+    }
+  }
+  stack.forEach(function (idx) {
+    issues.push({ type: 'unbalanced_brackets', message: 'Unmatched opening bracket "("', offset: idx, length: 1 });
+  });
+
+  // A fraction-shaped span (a non-nested "(.../...)" group) is the only legitimate home for a
+  // "/" in this editor's stored format -- any other "/" is flagged as a lone slash.
+  var fractionSpans = [];
+  var fracRe = /\([^()\n]*\/[^()\n]*\)/g, fm;
+  while ((fm = fracRe.exec(text))) fractionSpans.push([fm.index, fm.index + fm[0].length]);
+  var slashRe = /\//g, sm;
+  while ((sm = slashRe.exec(text))) {
+    var inFrac = fractionSpans.some(function (span) { return sm.index >= span[0] && sm.index < span[1]; });
+    if (!inFrac) issues.push({ type: 'lone_slash', message: 'A "/" here is not inside a fraction', offset: sm.index, length: 1 });
+  }
+
+  // Empty fraction slot: a fraction-shaped group where either side is blank once trimmed.
+  var emptyFracRe = /\(([^()\n]*)\/([^()\n]*)\)/g, efm;
+  while ((efm = emptyFracRe.exec(text))) {
+    if (!efm[1].trim() || !efm[2].trim()) {
+      issues.push({ type: 'empty_fraction_slot', message: 'This fraction has an empty slot', offset: efm.index, length: efm[0].length });
+    }
+  }
+
+  var doubleSpaceRe = / {2,}/g, dm;
+  while ((dm = doubleSpaceRe.exec(text))) {
+    issues.push({ type: 'double_space', message: 'Double space', offset: dm.index, length: dm[0].length });
+  }
+
+  // A literal ASCII '^' or '_' surviving in the final text is always a leftover marker -- every
+  // legitimate use (caret exponents, the fraction-insert template's placeholders) is meant to be
+  // typed over or converted away before saving, never stored as-is.
+  var markerRe = /[\^_]/g, mkm;
+  while ((mkm = markerRe.exec(text))) {
+    issues.push({ type: 'raw_marker', message: 'Leftover "' + mkm[0] + '" marker', offset: mkm.index, length: 1 });
+  }
+
+  var mojibakeRe = new RegExp(FF_MOJIBAKE_RE.source, 'g'), mjm;
+  while ((mjm = mojibakeRe.exec(text))) {
+    issues.push({ type: 'mojibake', message: 'Possible mojibake or replacement character', offset: mjm.index, length: mjm[0].length });
+  }
+
+  var lines = text.split('\n'), offset = 0;
+  for (var li = 0; li < lines.length; li++) {
+    var line = lines[li];
+    if (FF_LONE_CHAR_LINE_RE.test(line.trim())) {
+      issues.push({ type: 'lone_char_line', message: 'A single character stands alone on its own line', offset: offset, length: line.length });
+    }
+    offset += line.length + 1;
+  }
+
+  issues.sort(function (a, b) { return a.offset - b.offset; });
+  return issues;
+}
+
+// ---------------- Live preview parsing ----------------
+// Pure, DOM-free parse of one section's text into display blocks: a run of consecutive lines
+// containing " | " becomes a 'table' block (rows of trimmed cells); every other line becomes a
+// 'line' block broken into plain-text runs and 'fraction' runs for each "(a / b)"-shaped span.
+// Returns structured data only, never HTML -- the caller (admin-ncert-content.html, which already
+// owns escapeHtml) builds the escaped markup, keeping this module's existing "plain text only,
+// never HTML" contract intact. Detection here is deliberately more lenient than
+// ffCheckSectionIssues/ffConvertFractions (optional spaces around the slash, since this is
+// read-only display and can never alter the stored text) -- it is fine to show a fraction visual
+// slightly before the admin has finished typing the canonical "(a / b)" spacing.
+function ffPreviewLineRuns(line) {
+  var runs = [];
+  var re = /\([ \t]*([^()\n/]+?)[ \t]*\/[ \t]*([^()\n/]+?)[ \t]*\)/g;
+  var last = 0, m;
+  while ((m = re.exec(line))) {
+    if (m.index > last) runs.push({ type: 'text', value: line.slice(last, m.index) });
+    runs.push({ type: 'fraction', num: m[1], den: m[2] });
+    last = m.index + m[0].length;
+  }
+  if (last < line.length || runs.length === 0) runs.push({ type: 'text', value: line.slice(last) });
+  return runs;
+}
+
+function ffIsTableLine(line) {
+  return line.indexOf(' | ') !== -1;
+}
+
+function ffParsePreview(text) {
+  var lines = (text || '').split('\n');
+  var blocks = [], i = 0;
+  while (i < lines.length) {
+    if (ffIsTableLine(lines[i])) {
+      var rows = [];
+      while (i < lines.length && ffIsTableLine(lines[i])) {
+        rows.push(lines[i].split(' | ').map(function (c) { return c.trim(); }));
+        i++;
+      }
+      blocks.push({ type: 'table', rows: rows });
+      continue;
+    }
+    blocks.push({ type: 'line', runs: ffPreviewLineRuns(lines[i]) });
+    i++;
+  }
+  return blocks;
+}
+
 var FormulaFormat = {
   formatText: ffFormatText,
   normalizePaste: ffNormalizePaste,
   toggleSub: ffToggleSub,
   toggleSup: ffToggleSup,
+  convertFractions: ffConvertFractions,
+  tidyEquations: ffTidyEquations,
+  checkSectionIssues: ffCheckSectionIssues,
+  parsePreview: ffParsePreview,
   ARROWS: FF_ARROWS,
   SYMBOLS: FF_SYMBOLS,
   SUB_DIGIT_MAP: FF_SUB_DIGIT_MAP,
