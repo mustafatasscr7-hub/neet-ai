@@ -234,6 +234,16 @@ def main():
             check("shows the plan-limit message with the real numbers", err and "3" in err and "5" in err, err)
             check("retry icon is kept", retry_btn)
 
+            print("\n# 413: Pro/Max PDF over the new 5MB cap -> message shows the real 5MB number, not the old 10/20MB ones")
+            err, retry_btn = run_single_413_case(
+                page, port,
+                {"message": "x", "max_mb": 5, "max_pages": 20, "size_mb": 6.0, "pages": 2, "tier": "pro", "next_tier": "Max"},
+                None, "pro_5mb_limit",
+            )
+            check("shows the plan-limit message with pro's real 5MB cap", err and "5" in err, err)
+            check("never shows pro's old, now-retired 10MB size cap", err and "10" not in err, err)
+            check("retry icon is kept", retry_btn)
+
             print("\n# 413: bare-string detail (defense in depth) -> falls back gracefully, no hang, no throw")
             err = run_bare_string_413_case(page, port)
             check("loader is gone and some error message is shown (never a silent hang)", bool(err), err)

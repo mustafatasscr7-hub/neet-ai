@@ -320,9 +320,10 @@ app.add_middleware(
 # one exists:
 #   /chat-image-upload        -> MAX_CHAT_IMAGE_BYTES (8 MB decoded)   -> 11 MB raw body
 #   /chat-pdf-upload           -> MAX_CHAT_PDF_BYTES (20 MB decoded)   -> 28 MB raw body
-#   /chat, /solve, /title, /pyq -> largest PDF_LIMITS tier (20 MB decoded) -> 28 MB raw body;
-#      images sent inline on these aren't separately byte-capped pre-decode today, so they share
-#      this ceiling too
+#   /chat, /solve, /title, /pyq -> matches MAX_CHAT_PDF_BYTES (20 MB decoded) -> 28 MB raw body
+#      (independent of PDF_LIMITS' per-tier caps, which are lower and checked separately by
+#      validate_pdf_limits once the body has already been parsed); images sent inline on these
+#      aren't separately byte-capped pre-decode today, so they share this ceiling too
 #   /admin/scan-pdf (and its /ocr-job, /job, /estimate siblings, matched by prefix below) and
 #      /admin/mock-test-scan -> admin/contractor chapter-PDF scans, routinely tens of MB of
 #      scanned pages with no existing byte cap of their own -- set generously (60 MB raw body)
@@ -2330,10 +2331,19 @@ async def get_user_plan(user_id: str) -> str:
 # PDF-attachment size/page limits per tier.
 PDF_LIMITS = {
     "free": {"max_mb": 3, "max_pages": 5},
-    "pro": {"max_mb": 10, "max_pages": 20},
-    "max": {"max_mb": 20, "max_pages": 25},
+    "pro": {"max_mb": 5, "max_pages": 20},
+    "max": {"max_mb": 5, "max_pages": 25},
 }
 PDF_NEXT_TIER = {"free": "Pro", "pro": "Max", "max": None}
+
+# A file an OS file manager displays as "N MB" can be a little over N * 1024 * 1024 bytes --
+# Windows/macOS round the figure they show, so a file labelled and displayed everywhere as
+# "5MB" can really be up to about 5.25 MiB. Without this, validate_pdf_limits below rejected
+# a file at exactly its plan's advertised limit purely on that display rounding -- what a Pro
+# account hit on a PDF literally named "NEET-AI-demo-5MB". Applied to the comparison only, never
+# to the max_mb a message shows a student, so the advertised limit stays a clean "5 MB". Only
+# pro/max carry this (free's 3MB cap is unchanged by this task, byte-exact as before).
+PDF_SIZE_TOLERANCE_MB = {"pro": 0.25, "max": 0.25}
 
 def _pdf_tier_for_plan(plan: str) -> str:
     if plan == "free":
@@ -2403,7 +2413,8 @@ async def validate_pdf_limits(pdf_b64: "str | None", user_id: str):
     except ValueError:
         raise HTTPException(status_code=413, detail={"message": PDF_UNREADABLE_MESSAGE, "unreadable": True})
     size_mb = len(pdf_bytes) / (1024 * 1024)
-    exceeds = size_mb > limits["max_mb"] or (page_count is not None and page_count > limits["max_pages"])
+    max_mb_with_tolerance = limits["max_mb"] + PDF_SIZE_TOLERANCE_MB.get(tier, 0)
+    exceeds = size_mb > max_mb_with_tolerance or (page_count is not None and page_count > limits["max_pages"])
     if exceeds:
         next_tier = PDF_NEXT_TIER[tier]
         message = f"This PDF exceeds your plan's limit ({limits['max_mb']}MB / {limits['max_pages']} pages)."
@@ -16836,9 +16847,10 @@ async def chat_image_upload(body: ChatImageUploadRequest, _: None = Depends(rate
 # message object -- unlike an image, a PDF-based message had NO way to survive a page reload for
 # Retry/Edit (getResendAttachments's own session cache is the only thing that ever worked, and
 # only within the same browser session). Mirrors /chat-image-upload exactly: same private bucket
-# (under a pdfs/ subfolder), same trust model, same rate limiter shape. Matches the largest
-# PDF_LIMITS tier (max: 20MB) -- this used to be 15MB, so a Max student's 15-20MB PDF was
-# answered by /chat but silently never persisted for reload.
+# (under a pdfs/ subfolder), same trust model, same rate limiter shape. Deliberately independent
+# of PDF_LIMITS' per-tier caps (now 5MB on every paid tier) and kept generous -- this used to be
+# 15MB, so a Max student's 15-20MB PDF was answered by /chat but silently never persisted for
+# reload; left high so persistence is never the bottleneck if a tier's cap is raised again later.
 MAX_CHAT_PDF_BYTES = 20 * 1024 * 1024
 @app.post("/chat-pdf-upload")
 async def chat_pdf_upload(body: ChatPdfUploadRequest, _: None = Depends(rate_limit(10, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
