@@ -2331,8 +2331,8 @@ async def get_user_plan(user_id: str) -> str:
 # PDF-attachment size/page limits per tier.
 PDF_LIMITS = {
     "free": {"max_mb": 3, "max_pages": 5},
-    "pro": {"max_mb": 5, "max_pages": 20},
-    "max": {"max_mb": 5, "max_pages": 25},
+    "pro": {"max_mb": 5, "max_pages": 30},
+    "max": {"max_mb": 5, "max_pages": 30},
 }
 PDF_NEXT_TIER = {"free": "Pro", "pro": "Max", "max": None}
 
@@ -2414,17 +2414,29 @@ async def validate_pdf_limits(pdf_b64: "str | None", user_id: str):
         raise HTTPException(status_code=413, detail={"message": PDF_UNREADABLE_MESSAGE, "unreadable": True})
     size_mb = len(pdf_bytes) / (1024 * 1024)
     max_mb_with_tolerance = limits["max_mb"] + PDF_SIZE_TOLERANCE_MB.get(tier, 0)
-    exceeds = size_mb > max_mb_with_tolerance or (page_count is not None and page_count > limits["max_pages"])
-    if exceeds:
+    exceeds_size = size_mb > max_mb_with_tolerance
+    exceeds_pages = page_count is not None and page_count > limits["max_pages"]
+    if exceeds_size or exceeds_pages:
         next_tier = PDF_NEXT_TIER[tier]
-        message = f"This PDF exceeds your plan's limit ({limits['max_mb']}MB / {limits['max_pages']} pages)."
+        # Name only the limit(s) that actually failed, in this plan's own real numbers -- a PDF
+        # that's fine on size but over on pages (or vice versa) used to get a message quoting
+        # BOTH numbers regardless of which one was the actual problem, which read as if the file
+        # were too big AND had too many pages even when only one was true.
+        if exceeds_size and exceeds_pages:
+            reason = f"{limits['max_mb']}MB / {limits['max_pages']} pages"
+        elif exceeds_size:
+            reason = f"{limits['max_mb']}MB"
+        else:
+            reason = f"{limits['max_pages']} pages"
+        message = f"This PDF exceeds your plan's limit ({reason})."
         if next_tier:
             message += f" Upgrade to {next_tier} for a higher limit."
         raise HTTPException(status_code=413, detail={
             "message": message,
             "max_mb": limits["max_mb"], "max_pages": limits["max_pages"],
             "size_mb": round(size_mb, 2), "pages": page_count,
-            "tier": tier, "next_tier": next_tier
+            "tier": tier, "next_tier": next_tier,
+            "exceeds_size": exceeds_size, "exceeds_pages": exceeds_pages
         })
 
 # ---------- Device-limit enforcement (Pro = 1 device, Max = 2, Free = unenforced) ----------

@@ -225,23 +225,36 @@ def main():
             check("never shows the garbled PDF-limit template (blank MB/pages)", err and "exceeds your plan" not in err, err)
             check("retry icon is kept", retry_btn)
 
-            print("\n# 413: PDF exceeds the student's plan limit (regression check -- pre-existing shape must keep working)")
+            print("\n# 413: PDF exceeds BOTH the size and page caps -> message names both numbers")
             err, retry_btn = run_single_413_case(
                 page, port,
-                {"message": "x", "max_mb": 3, "max_pages": 5, "size_mb": 5.0, "pages": 1, "tier": "free", "next_tier": "Pro"},
-                None, "plan_limit",
+                {"message": "x", "max_mb": 3, "max_pages": 5, "size_mb": 5.0, "pages": 7, "tier": "free", "next_tier": "Pro",
+                 "exceeds_size": True, "exceeds_pages": True},
+                None, "plan_limit_both",
             )
-            check("shows the plan-limit message with the real numbers", err and "3" in err and "5" in err, err)
+            check("shows the plan-limit message with both real numbers", err and "3" in err and "5" in err, err)
             check("retry icon is kept", retry_btn)
 
-            print("\n# 413: Pro/Max PDF over the new 5MB cap -> message shows the real 5MB number, not the old 10/20MB ones")
+            print("\n# 413: PDF over the size cap only -> message names only the size, not the page cap")
             err, retry_btn = run_single_413_case(
                 page, port,
-                {"message": "x", "max_mb": 5, "max_pages": 20, "size_mb": 6.0, "pages": 2, "tier": "pro", "next_tier": "Max"},
-                None, "pro_5mb_limit",
+                {"message": "x", "max_mb": 5, "max_pages": 30, "size_mb": 6.0, "pages": 2, "tier": "pro", "next_tier": "Max",
+                 "exceeds_size": True, "exceeds_pages": False},
+                None, "pro_size_only_limit",
             )
-            check("shows the plan-limit message with pro's real 5MB cap", err and "5" in err, err)
-            check("never shows pro's old, now-retired 10MB size cap", err and "10" not in err, err)
+            check("shows pro's real 5MB cap", err and "5" in err, err)
+            check("never names the page cap when only size failed", err and "30" not in err, err)
+            check("retry icon is kept", retry_btn)
+
+            print("\n# 413: PDF over the new 30-page cap only -> message names only the page cap, not the size")
+            err, retry_btn = run_single_413_case(
+                page, port,
+                {"message": "x", "max_mb": 5, "max_pages": 30, "size_mb": 4.5, "pages": 31, "tier": "max", "next_tier": None,
+                 "exceeds_size": False, "exceeds_pages": True},
+                None, "max_pages_only_limit",
+            )
+            check("shows max's real 30-page cap", err and "30" in err, err)
+            check("never names the size cap when only pages failed", err and "5MB" not in err, err)
             check("retry icon is kept", retry_btn)
 
             print("\n# 413: bare-string detail (defense in depth) -> falls back gracefully, no hang, no throw")

@@ -11516,9 +11516,19 @@ function plainTextFromMarkdown(text) {
             } else if (detail.request_too_large) {
               msg = t('chat', 'fileTooLarge').replace('{size}', localizeNum(detail.max_file_mb ?? detail.max_mb ?? ''));
             } else if (detail.max_pages !== undefined) {
-              msg = t('chat', 'pdfLimitExceeded')
-                .replace('{size}', localizeNum(detail.max_mb ?? ''))
-                .replace('{pages}', localizeNum(detail.max_pages ?? ''));
+              // Name only the limit(s) the server says actually failed (exceeds_size/
+              // exceeds_pages), in this plan's own real numbers -- a PDF fine on size but over
+              // on pages (or vice versa) used to always quote both numbers, reading as if both
+              // were a problem even when only one was.
+              if (detail.exceeds_size && detail.exceeds_pages) {
+                msg = t('chat', 'pdfLimitExceeded')
+                  .replace('{size}', localizeNum(detail.max_mb ?? ''))
+                  .replace('{pages}', localizeNum(detail.max_pages ?? ''));
+              } else if (detail.exceeds_pages) {
+                msg = t('chat', 'pdfLimitExceededPages').replace('{pages}', localizeNum(detail.max_pages ?? ''));
+              } else {
+                msg = t('chat', 'pdfLimitExceededSize').replace('{size}', localizeNum(detail.max_mb ?? ''));
+              }
               if (detail.next_tier) {
                 msg += ' ' + t('chat', 'pdfLimitUpgrade').replace('{tier}', detail.next_tier);
               }
