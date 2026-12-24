@@ -1832,6 +1832,20 @@
     body.light-mode .chat-pdf-chip.chat-pdf-chip-clickable:hover { border-color: #4f8ef7 !important; background: rgba(79,142,247,0.06) !important; }
     body.light-mode .chat-pdf-chip-spinner { border-color: #ccc; border-top-color: #4f8ef7; }
 
+    /* A rejected attachment's notice -- sits directly above the composer (see
+       showFileLimitNotice), never inside a chat message. Deliberately NOT var(--chat-font-family,
+       ...): this is UI chrome, not an answer, so it must stay the normal UI font even when the
+       student has picked the serif reading font for answers in Settings. A muted, translucent red
+       rather than the bright #ef4444 .error-text uses for a real failed answer -- this is reporting
+       a file that was simply never sent, not something that went wrong. */
+    .file-limit-notice { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; margin-bottom: 8px; border-radius: 10px; background: rgba(239,68,68,0.10); border: 1px solid rgba(239,68,68,0.28); font-family: 'Inter', sans-serif; font-size: 12.5px; line-height: 1.4; }
+    .file-limit-notice-text { flex: 1 1 auto; min-width: 0; color: #e29b9b; }
+    .file-limit-notice-close { flex-shrink: 0; background: transparent; border: none; color: #e29b9b; cursor: pointer; padding: 2px; display: flex; align-items: center; opacity: 0.8; }
+    .file-limit-notice-close:hover { opacity: 1; }
+    body.light-mode .file-limit-notice { background: rgba(197,48,48,0.08) !important; border-color: rgba(197,48,48,0.25) !important; }
+    body.light-mode .file-limit-notice-text { color: #a33434 !important; }
+    body.light-mode .file-limit-notice-close { color: #a33434 !important; }
+
     /* Full-area drag overlay over .main (covers both the welcome screen and the open-chat
        composer, never the sidebar) -- shown only while a file is being dragged over, see the
        dragenter/dragleave handlers near addPdfFile. pointer-events:none so it never itself
@@ -3494,12 +3508,6 @@ let selectedImages = [];
     // settles -- drives the composer card's spinner/error look in renderAttachmentPreview. Never
     // blocks sending either way (see uploadChatPdfForPersistence's own comment); purely cosmetic.
     let selectedPDFStatus = null;
-    // Non-null (a human-readable message) when this PDF must NOT be sent at all -- over the
-    // student's own plan limit (checked against pdfLimits, real numbers, never hardcoded), or
-    // pdf.js itself couldn't read it (corrupted/password-protected). Unlike selectedPDFStatus
-    // above, this DOES block Send (see sendMessage's own early guard) -- the card still shows it
-    // via the same error look, with Remove as the only way forward.
-    let selectedPDFRejectedReason = null;
     // Kicked off the moment a PDF is attached (see the pdfInput change handler below), same
     // timing as each image's own entry.uploadPromise -- resolves to a Storage URL or null.
     let selectedPDFUploadPromise = null;
@@ -3710,6 +3718,54 @@ let selectedImages = [];
       chip.appendChild(rm);
       container.appendChild(chip);
       setTimeout(function() { if (chip.isConnected) chip.remove(); }, 5000);
+    }
+
+    // Shared wording for a file rejected on the student's own plan limit -- used both by
+    // addPdfFile's attach-time check (always exactly one reason, since it checks size before even
+    // reading the file for pages) and by streamAIResponse's own file-limit 413 fallback (the
+    // server's validate_pdf_limits can fail both at once), so a rejected PDF reads identically no
+    // matter which side actually caught it. Deliberately short and names only the limit that
+    // failed -- no upgrade nudge, unlike the old pdfLimitExceeded* strings this replaces.
+    function pdfLimitNoticeLine(exceedsSize, exceedsPages, maxMb, maxPages) {
+      if (exceedsSize && exceedsPages) {
+        return t('chat', 'fileLimitNoticeBoth').replace('{size}', localizeNum(maxMb)).replace('{pages}', localizeNum(maxPages));
+      }
+      if (exceedsPages) return t('chat', 'fileLimitNoticePages').replace('{pages}', localizeNum(maxPages));
+      return t('chat', 'fileLimitNoticeSize').replace('{size}', localizeNum(maxMb));
+    }
+
+    // The small transient banner shown directly above the composer for a file rejected on size/
+    // page-count -- NEVER a chat message (no assistant bubble, no retry icon): the rejected file
+    // never touches the conversation at all, same as Claude's own chat treats an oversized upload.
+    // lines: one short string per rejected file (see pdfLimitNoticeLine above) -- a mixed pick
+    // that rejects more than one file at once lists every reason in this same banner instead of
+    // popping up a separate one per file. Same onWelcome idiom as flashPdfError/flashImageError so
+    // it renders in whichever composer is actually on screen; inserted as a sibling right before
+    // that composer's own attachment-preview row, so it always sits above it either way.
+    let fileLimitNoticeTimer = null;
+    function showFileLimitNotice(lines) {
+      clearTimeout(fileLimitNoticeTimer);
+      const onWelcome = !!document.getElementById('welcome');
+      const container = document.getElementById(onWelcome ? 'welcome-attachment-preview-inner' : 'attachment-preview-inner');
+      if (!container || !container.parentNode) return;
+      const existing = document.getElementById('fileLimitNotice');
+      if (existing) existing.remove();
+      const notice = document.createElement('div');
+      notice.id = 'fileLimitNotice';
+      notice.className = 'file-limit-notice';
+      const text = document.createElement('span');
+      text.className = 'file-limit-notice-text';
+      text.textContent = lines.join(' ');
+      notice.appendChild(text);
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'file-limit-notice-close';
+      close.setAttribute('aria-label', t('chat', 'sfbClose'));
+      close.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+      close.onclick = function() { notice.remove(); clearTimeout(fileLimitNoticeTimer); };
+      notice.appendChild(close);
+      container.parentNode.insertBefore(notice, container);
+      fileLimitNoticeTimer = setTimeout(function() { if (notice.isConnected) notice.remove(); }, 6000);
     }
 
     // Must match server.py's own IMAGE_ONLY_PLACEHOLDER_TEXT constant exactly -- sendMessage's
@@ -4121,20 +4177,33 @@ let selectedImages = [];
       }
     }
 
+    function readFileAsDataUrl(file) {
+      return new Promise(function(resolve, reject) {
+        const reader = new FileReader();
+        reader.onload = function(event) { resolve(event.target.result); };
+        reader.onerror = function() { reject(reader.error); };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // Bumped on every attach/remove -- guards the two awaits inside addPdfFile below against a
+    // second pick (or a Remove) landing while the first is still mid-flight (reading the file,
+    // parsing it for the page count): whichever attach's own generation no longer matches when it
+    // reaches the end must not overwrite whatever the composer now actually holds.
+    let pdfAttachGeneration = 0;
+
     // Shared by the pdfInput 'change' handler below, pasting a PDF into the composer and
     // dropping one onto the chat area -- same validation, same composer card, same upload
     // kickoff no matter how the file arrived.
     //
-    // Real numbers, from pdfLimits (server.py's own PDF_LIMITS, fetched by refreshUsageBanner --
-    // never hardcoded here). null (not yet known) never blocks -- the server's own validate_pdf_
-    // limits still enforces this authoritatively either way, same as before this check existed.
-    function pdfOverLimitMessage(sizeBytes, pages) {
-      if (!pdfLimits) return null;
-      if (sizeBytes > pdfLimits.max_mb * 1024 * 1024) return t('chat', 'pdfOverSizeLimit').replace('{size}', localizeNum(pdfLimits.max_mb));
-      if (typeof pages === 'number' && pages > pdfLimits.max_pages) return t('chat', 'pdfOverPageLimit').replace('{pages}', localizeNum(pdfLimits.max_pages));
-      return null;
-    }
-    function addPdfFile(file) {
+    // A file over the student's own plan limit (size, or for a PDF, page count -- real numbers
+    // from pdfLimits, server.py's own PDF_LIMITS, fetched by refreshUsageBanner and never
+    // hardcoded here) never joins the composer at all: this must look exactly like Claude's own
+    // chat, not the old behavior of attaching it anyway with an error card that blocked Send (see
+    // showFileLimitNotice's own comment). pdfLimits null (not yet fetched) never blocks here --
+    // the server's own validate_pdf_limits stays the real authority either way, same rule the old
+    // check already followed.
+    async function addPdfFile(file) {
       // accept=".pdf" on the input already steers the OS picker, but nothing stopped a renamed
       // non-PDF file or an oversized one from getting this far -- both now fail fast, client-side,
       // the same way /chat-pdf-upload itself would reject them, instead of only surfacing on send.
@@ -4146,61 +4215,52 @@ let selectedImages = [];
         flashPdfError(file.name, t('chat', 'pdfTooLarge'));
         return;
       }
-      const reader = new FileReader();
-      reader.onload = function(event) {
-        selectedPDF = event.target.result;
-        selectedPDFName = file.name;
-        selectedPDFSize = file.size;
-        selectedPDFStatus = 'uploading';
-        selectedPDFPages = null;
-        selectedPDFMetaPending = true;
-        selectedPDFThumbLocalUrl = null;
-        // The size half of the plan-limit check is known synchronously, before any upload or
-        // page-count extraction -- the page-count half (below, once extraction resolves) is the
-        // only one that can't be. A rejected PDF still gets attached (so its card -- and the
-        // reason -- stays visible with Remove), just never sent: see sendMessage's own guard.
-        selectedPDFRejectedReason = pdfOverLimitMessage(file.size, null);
-        renderAttachmentPreview();
-        // Captures the exact data URL this upload is for -- if the student removes/replaces the
-        // attachment before this settles, selectedPDF has already moved on and this stale result
-        // must not overwrite its (unrelated) status.
-        const forPDF = selectedPDF;
-        selectedPDFUploadPromise = uploadChatPdfForPersistence(selectedPDF).then(function(ref) {
-          if (selectedPDF === forPDF) { selectedPDFStatus = ref ? 'ok' : 'error'; renderAttachmentPreview(); }
-          return ref;
-        });
-        // Started here, right after the upload above -- never queued behind it -- so the CPU
-        // work of rendering a page never holds up that network request from firing. The
-        // composer card is updated the moment extraction itself settles (fast, client-only);
-        // the slower thumbnail upload below runs after, gated on selectedPDFUploadPromise since
-        // it needs that PDF's own reference to place the thumbnail next to.
-        const extractionPromise = extractPdfPreview(selectedPDF).then(function(preview) {
-          if (selectedPDF === forPDF) {
-            selectedPDFPages = preview ? preview.pages : null;
-            selectedPDFMetaPending = false;
-            selectedPDFThumbLocalUrl = preview ? preview.thumbDataUrl : null;
-            // preview is null when pdf.js itself couldn't open the file at all -- corrupted,
-            // password-protected, or otherwise unreadable. Never silently sent as before: the
-            // server would only fail confusingly later, deep inside the Gemini call. The
-            // size-based rejection above always wins if both apply (it already blocked Send).
-            if (!selectedPDFRejectedReason) {
-              selectedPDFRejectedReason = preview ? pdfOverLimitMessage(file.size, preview.pages) : t('chat', 'pdfUnreadable');
-            }
-            renderAttachmentPreview();
-          }
-          return preview;
-        });
-        selectedPDFMetaPromise = extractionPromise.then(async function(preview) {
-          if (!preview) return { pages: null, thumbRef: null };
-          let thumbRef = null;
-          if (preview.thumbBlob) {
-            const pdfRef = await selectedPDFUploadPromise;
-            if (pdfRef) thumbRef = await uploadChatPdfThumbForPersistence(pdfRef, preview.thumbBlob);
-          }
-          return { pages: preview.pages, thumbRef: thumbRef };
-        });
-      };
-      reader.readAsDataURL(file);
+      // The size half of the plan-limit check needs nothing but file.size -- known synchronously,
+      // before the file is even read.
+      if (pdfLimits && file.size > pdfLimits.max_mb * 1024 * 1024) {
+        showFileLimitNotice([pdfLimitNoticeLine(true, false, pdfLimits.max_mb, pdfLimits.max_pages)]);
+        return;
+      }
+      const myGeneration = ++pdfAttachGeneration;
+      const dataUrl = await readFileAsDataUrl(file);
+      // The page-count half needs the file actually opened -- reuses pdf.js (extractPdfPreview,
+      // the same parse/thumbnail this card needs anyway once attached) rather than a second,
+      // separate parser, just run ahead of the attach decision instead of after it. A file that
+      // can't even be opened (preview === null) is let through here on purpose -- a genuinely
+      // unreadable/corrupted PDF is not a limits problem, so the server decides that one instead
+      // of the client guessing; see validate_pdf_limits' own "unreadable" 413, already handled
+      // further down in streamAIResponse.
+      const preview = await extractPdfPreview(dataUrl);
+      if (myGeneration !== pdfAttachGeneration) return; // superseded by a newer attach/removal
+      if (pdfLimits && preview && typeof preview.pages === 'number' && preview.pages > pdfLimits.max_pages) {
+        showFileLimitNotice([pdfLimitNoticeLine(false, true, pdfLimits.max_mb, pdfLimits.max_pages)]);
+        return;
+      }
+      selectedPDF = dataUrl;
+      selectedPDFName = file.name;
+      selectedPDFSize = file.size;
+      selectedPDFStatus = 'uploading';
+      selectedPDFPages = preview ? preview.pages : null;
+      selectedPDFMetaPending = false;
+      selectedPDFThumbLocalUrl = preview ? preview.thumbDataUrl : null;
+      renderAttachmentPreview();
+      // Captures the exact data URL this upload is for -- if the student removes/replaces the
+      // attachment before this settles, selectedPDF has already moved on and this stale result
+      // must not overwrite its (unrelated) status.
+      const forPDF = selectedPDF;
+      selectedPDFUploadPromise = uploadChatPdfForPersistence(selectedPDF).then(function(ref) {
+        if (selectedPDF === forPDF) { selectedPDFStatus = ref ? 'ok' : 'error'; renderAttachmentPreview(); }
+        return ref;
+      });
+      selectedPDFMetaPromise = (async function() {
+        if (!preview) return { pages: null, thumbRef: null };
+        let thumbRef = null;
+        if (preview.thumbBlob) {
+          const pdfRef = await selectedPDFUploadPromise;
+          if (pdfRef) thumbRef = await uploadChatPdfThumbForPersistence(pdfRef, preview.thumbBlob);
+        }
+        return { pages: preview.pages, thumbRef: thumbRef };
+      })();
     }
 
     document.getElementById('pdfInput').addEventListener('change', function(e) {
@@ -4364,13 +4424,9 @@ let selectedImages = [];
       });
 
       if (selectedPDF) {
-        // selectedPDFRejectedReason always wins over selectedPDFStatus -- a rejected PDF (over
-        // the plan limit, or unreadable) shows that reason, in the same error look, regardless of
-        // whether its (irrelevant at that point) Storage upload separately succeeded or failed.
         container.appendChild(buildPdfCardEl({
           name: selectedPDFName, size: selectedPDFSize,
-          status: selectedPDFRejectedReason ? 'error' : selectedPDFStatus,
-          errorMessage: selectedPDFRejectedReason || undefined,
+          status: selectedPDFStatus,
           pages: selectedPDFPages, pagesPending: selectedPDFMetaPending, thumbRef: selectedPDFThumbLocalUrl,
           onRemove: removePdfAttachment,
           // The local file itself, not yet uploaded -- opens straight from its data: URL so the
@@ -4378,12 +4434,6 @@ let selectedImages = [];
           onClick: function() { openPdfPanelLocal(selectedPDF, selectedPDFName, selectedPDFThumbLocalUrl); }
         }));
       }
-      // A rejected PDF must never be sendable -- see sendMessage's own early guard for the actual
-      // functional block; this is just its visible counterpart, kept in sync on every render
-      // rather than only at attach time (Remove needs to re-enable it again immediately). Guarded
-      // on !isStreaming/!sendInProgress so this never fights that unrelated, already-existing
-      // disabled state (set/cleared around the send itself, elsewhere in this file).
-      if (!isStreaming && !sendInProgress) sendBtn.disabled = !!selectedPDFRejectedReason;
 
       if (!isPro() && selectedImages.length >= maxImages()) {
         const notice = document.createElement('span');
@@ -4400,11 +4450,11 @@ let selectedImages = [];
     }
 
     function removePdfAttachment() {
+      pdfAttachGeneration++; // cancels any attach for this slot still mid-flight (see addPdfFile)
       selectedPDF = null;
       selectedPDFName = null;
       selectedPDFSize = null;
       selectedPDFStatus = null;
-      selectedPDFRejectedReason = null;
       selectedPDFUploadPromise = null;
       selectedPDFPages = null;
       selectedPDFMetaPending = false;
@@ -4415,12 +4465,12 @@ let selectedImages = [];
     }
 
     function clearAttachments() {
+      pdfAttachGeneration++; // same as removePdfAttachment's own
       selectedImages = [];
       selectedPDF = null;
       selectedPDFName = null;
       selectedPDFSize = null;
       selectedPDFStatus = null;
-      selectedPDFRejectedReason = null;
       selectedPDFUploadPromise = null;
       selectedPDFPages = null;
       selectedPDFMetaPending = false;
@@ -7783,6 +7833,24 @@ let selectedImages = [];
       if (oldActions) oldActions.replaceWith(newActions); else row.querySelector('.message-content').appendChild(newActions);
     }
 
+    // Undoes a fresh send's optimistic addMessageRow+currentConversation.push for a message the
+    // server rejected outright (a file-limit 413) -- the row is rendered and the message pushed
+    // before the /chat call even starts (see sendMessage's own comment on why), so a rejection
+    // this early must undo both, not just show an error reply underneath, or the rejected attempt
+    // would sit in the chat forever looking like a message that actually sent. restoreText, when
+    // given, goes back into the compose box exactly as typed (see sendMessage's own
+    // pendingRevertText) -- never passed by the other callers of streamAIResponse (retry/edit/
+    // synthetic messages), which have no compose-box text of their own to restore.
+    function revertOptimisticUserMessage(userIndex, restoreText) {
+      if (currentConversation.length === userIndex + 1) currentConversation.pop();
+      const row = chatWindow.querySelector(`.message-row[data-msg-index="${userIndex}"]`);
+      if (row) row.remove();
+      if (typeof restoreText === 'string') {
+        input.value = restoreText;
+        input.dispatchEvent(new Event('input'));
+      }
+    }
+
     // Share mode's own minimal actions row -- just the muted time + a copy icon, reusing
     // .message-actions/.action-btn/.message-time verbatim so the same hover-to-reveal CSS
     // (.message-row:hover, .message-content:hover) applies with no extra rules needed. Never
@@ -10914,9 +10982,6 @@ function plainTextFromMarkdown(text) {
       // per that feature's spec.
       if (!text && activeQuotes.length > 0 && activeQuotes.some(function(q) { return q.mode !== 'pyq_doubt' && q.mode !== 'pyq_question'; })) text = 'Please explain this.';
       if (!text && selectedImages.length === 0 && !selectedPDF) { flashEmptySendCue(); return; }
-      // Over the plan's limit, or unreadable -- never actually sent (see addPdfFile's own
-      // comment); the card's visible disabled state above is cosmetic, this is the real guard.
-      if (selectedPDFRejectedReason) { flashEmptySendCue(); return; }
 
       sendInProgress = true;
       sendBtn.disabled = true;
@@ -11086,7 +11151,11 @@ function plainTextFromMarkdown(text) {
       let questionForModel = text || IMAGE_ONLY_PLACEHOLDER_TEXT;
       const streamOptions = {
         images: imagesPayload,
-        pdf: pdfData ? pdfData.split(',')[1] : null
+        pdf: pdfData ? pdfData.split(',')[1] : null,
+        // Only ever read on a file-limit 413 (see streamAIResponse's own revertOptimisticUserMessage
+        // call) -- the literal text this send started with, so a rejected PDF restores it to the
+        // input box instead of losing it along with the optimistically-added message.
+        pendingRevertText: text
       };
       if (activeQuotes.length) {
         questionForModel = buildQuestionWithQuotes(activeQuotes, text);
@@ -11495,47 +11564,46 @@ function plainTextFromMarkdown(text) {
             // so the checks below never have to special-case which shape they got.
             if (typeof detail === 'string') detail = { message: detail };
             if (!detail || typeof detail !== 'object') detail = {};
-            // Four different things share this status code, distinguished by which fields the
-            // backend's own detail object actually carries (checked in this order since
-            // request_too_large and the PDF-plan-limit case both carry max_mb):
-            //   1. a too-long doubt (max_chars)
-            //   2. a corrupted/password-protected PDF fitz couldn't even open (unreadable) --
-            //      previously fell through to case 4 below and showed a garbled "exceeds your
-            //      plan's limit ( MB /  pages)" instead of the real reason
-            //   3. the raw request-body cap itself, hit before any plan check ever ran
-            //      (request_too_large) -- previously the same garbled message as above, since a
-            //      bare string detail has no .max_mb/.max_pages for case 4 to read
-            //   4. an oversized PDF for the student's own plan (max_mb/max_pages)
-            let msg;
-            if (detail.max_chars !== undefined) {
-              msg = t('chat', 'doubtTooLong')
-                .replace('{length}', localizeNum(detail.length ?? ''))
-                .replace('{max}', localizeNum(detail.max_chars ?? ''));
-            } else if (detail.unreadable) {
-              msg = detail.message || t('chat', 'genericErrorRetry');
-            } else if (detail.request_too_large) {
-              msg = t('chat', 'fileTooLarge').replace('{size}', localizeNum(detail.max_file_mb ?? detail.max_mb ?? ''));
-            } else if (detail.max_pages !== undefined) {
-              // Name only the limit(s) the server says actually failed (exceeds_size/
-              // exceeds_pages), in this plan's own real numbers -- a PDF fine on size but over
-              // on pages (or vice versa) used to always quote both numbers, reading as if both
-              // were a problem even when only one was.
-              if (detail.exceeds_size && detail.exceeds_pages) {
-                msg = t('chat', 'pdfLimitExceeded')
-                  .replace('{size}', localizeNum(detail.max_mb ?? ''))
-                  .replace('{pages}', localizeNum(detail.max_pages ?? ''));
-              } else if (detail.exceeds_pages) {
-                msg = t('chat', 'pdfLimitExceededPages').replace('{pages}', localizeNum(detail.max_pages ?? ''));
-              } else {
-                msg = t('chat', 'pdfLimitExceededSize').replace('{size}', localizeNum(detail.max_mb ?? ''));
-              }
-              if (detail.next_tier) {
-                msg += ' ' + t('chat', 'pdfLimitUpgrade').replace('{tier}', detail.next_tier);
-              }
+            if (detail.max_pages !== undefined) {
+              // An oversized/over-page PDF for the student's own plan. addPdfFile's own
+              // attach-time check already rejects this before it ever joins the composer in the
+              // common case (see its own comment) -- getting all the way here means that check
+              // couldn't run (e.g. the page count couldn't be read client-side, deliberately let
+              // through -- see extractPdfPreview's own comment) and the server is the one actually
+              // catching it. Handled exactly like that earlier, never-sent rejection, not like a
+              // real failed message: the user row sendMessage optimistically added before this
+              // request even went out is undone and the typed text restored (never for a retry,
+              // which has no such row of its own to undo), and the SAME notice shown instead --
+              // never showErrorBubble here, so no assistant reply and no retry icon ever appear
+              // for a file that, as far as the chat is concerned, was never actually sent.
+              if (!retryTarget) revertOptimisticUserMessage(aiIndex - 1, options.pendingRevertText);
+              showFileLimitNotice([pdfLimitNoticeLine(!!detail.exceeds_size, !!detail.exceeds_pages, detail.max_mb, detail.max_pages)]);
             } else {
-              msg = t('chat', 'genericErrorRetry');
+              // The remaining things that can still share this status code, distinguished by
+              // which fields the backend's own detail object actually carries (checked in this
+              // order since request_too_large and the PDF-plan-limit case above both carry
+              // max_mb):
+              //   1. a too-long doubt (max_chars)
+              //   2. a corrupted/password-protected PDF fitz couldn't even open (unreadable) --
+              //      previously fell through to the plan-limit case and showed a garbled
+              //      "exceeds your plan's limit ( MB /  pages)" instead of the real reason
+              //   3. the raw request-body cap itself, hit before any plan check ever ran
+              //      (request_too_large) -- previously the same garbled message as above, since a
+              //      bare string detail has no .max_mb/.max_pages to read
+              let msg;
+              if (detail.max_chars !== undefined) {
+                msg = t('chat', 'doubtTooLong')
+                  .replace('{length}', localizeNum(detail.length ?? ''))
+                  .replace('{max}', localizeNum(detail.max_chars ?? ''));
+              } else if (detail.unreadable) {
+                msg = detail.message || t('chat', 'genericErrorRetry');
+              } else if (detail.request_too_large) {
+                msg = t('chat', 'fileTooLarge').replace('{size}', localizeNum(detail.max_file_mb ?? detail.max_mb ?? ''));
+              } else {
+                msg = t('chat', 'genericErrorRetry');
+              }
+              showErrorBubble(msg, aiIndex, retryTarget);
             }
-            showErrorBubble(msg, aiIndex, retryTarget);
           } else {
             showErrorBubble(t('chat', 'genericErrorRetry'), aiIndex, retryTarget);
           }

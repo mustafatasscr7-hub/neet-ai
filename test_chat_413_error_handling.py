@@ -16,6 +16,14 @@ causes found and fixed:
    and appended a second .inline-regen-spinner onto the same bubble. Fixed with a synchronous
    retryInProgress flag set the instant retryMessage/retryUserMessage are entered.
 
+Updated for the later "file limit errors behave like Claude's own chat" change (see
+test_chat_file_limit_notice.py for the attach-time half): the PDF-plan-limit 413 shape
+(detail.max_pages present) is no longer one of showErrorBubble's cases at all -- a rejected PDF
+must never look like a failed message. It now undoes the optimistic user row sendMessage already
+added, restores the typed text, and shows the small #fileLimitNotice banner instead -- see
+run_plan_limit_413_case below, which replaces the old run_single_413_case assertions for this
+shape. The other three 413 shapes (doubt-too-long, unreadable, request_too_large) are unchanged.
+
 This test drives the real chat.html entirely offline: a background static file server (no
 FastAPI/Supabase/model calls) plus an in-page fetch mock that returns controlled /chat responses.
 Makes no real network or model call, needs no .env.
@@ -97,6 +105,32 @@ def run_single_413_case(page, port, detail_obj, expected_substring, case_label):
     err_text = page.evaluate(f"{get_last_error_text()}?.textContent || null")
     retry_btn = page.evaluate("!!document.querySelector('.action-btn[title=\"Retry\"]')")
     return err_text, retry_btn
+
+
+def run_plan_limit_413_case(page, port, detail_obj, case_label):
+    """The PDF-plan-limit 413 shape (detail.max_pages present) -- never showErrorBubble, never a
+    retry icon: the optimistic user row sendMessage added before the request even went out is
+    undone, the typed text goes back into the input box, and the #fileLimitNotice banner shows
+    instead. Returns (notice_text, error_text, retry_btn, user_row_count, restored_input_value)."""
+    page.goto(f"http://127.0.0.1:{port}/chat.html")
+    page.wait_for_function("typeof sendMessage === 'function'", timeout=15000)
+    install_fetch_mock(page, """(url, opts) => new Response(JSON.stringify({detail: %s}),
+        { status: 413, headers: { 'Content-Type': 'application/json' } })""" % json.dumps(detail_obj))
+
+    typed_text = f"doubt text for {case_label}"
+    send_plain_text(page, typed_text)
+
+    page.wait_for_function(
+        "document.querySelectorAll('.typing-row').length === 0 && "
+        "document.querySelectorAll('.inline-regen-spinner').length === 0",
+        timeout=5000,
+    )
+    notice_text = page.evaluate("document.getElementById('fileLimitNotice')?.textContent || null")
+    error_text = page.evaluate(f"{get_last_error_text()}?.textContent || null")
+    retry_btn = page.evaluate("!!document.querySelector('.action-btn[title=\"Retry\"]')")
+    user_row_count = page.evaluate("document.querySelectorAll('.message-row.user').length")
+    restored_value = page.evaluate("document.getElementById('userInput').value")
+    return notice_text, error_text, retry_btn, user_row_count, restored_value
 
 
 def run_bare_string_413_case(page, port):
@@ -225,37 +259,46 @@ def main():
             check("never shows the garbled PDF-limit template (blank MB/pages)", err and "exceeds your plan" not in err, err)
             check("retry icon is kept", retry_btn)
 
-            print("\n# 413: PDF exceeds BOTH the size and page caps -> message names both numbers")
-            err, retry_btn = run_single_413_case(
+            print("\n# 413: PDF exceeds BOTH the size and page caps -> notice names both numbers, no assistant message")
+            notice, err, retry_btn, user_rows, restored = run_plan_limit_413_case(
                 page, port,
                 {"message": "x", "max_mb": 3, "max_pages": 5, "size_mb": 5.0, "pages": 7, "tier": "free", "next_tier": "Pro",
                  "exceeds_size": True, "exceeds_pages": True},
-                None, "plan_limit_both",
+                "plan_limit_both",
             )
-            check("shows the plan-limit message with both real numbers", err and "3" in err and "5" in err, err)
-            check("retry icon is kept", retry_btn)
+            check("notice shows both real numbers", notice and "3" in notice and "5" in notice, notice)
+            check("never shows an assistant error message for this", err is None, err)
+            check("never shows a retry icon for this", not retry_btn)
+            check("the optimistically-added user message is undone, not left in the chat", user_rows == 0, user_rows)
+            check("the typed text is restored to the input box", restored == "doubt text for plan_limit_both", restored)
 
-            print("\n# 413: PDF over the size cap only -> message names only the size, not the page cap")
-            err, retry_btn = run_single_413_case(
+            print("\n# 413: PDF over the size cap only -> notice names only the size, not the page cap")
+            notice, err, retry_btn, user_rows, restored = run_plan_limit_413_case(
                 page, port,
                 {"message": "x", "max_mb": 5, "max_pages": 30, "size_mb": 6.0, "pages": 2, "tier": "pro", "next_tier": "Max",
                  "exceeds_size": True, "exceeds_pages": False},
-                None, "pro_size_only_limit",
+                "pro_size_only_limit",
             )
-            check("shows pro's real 5MB cap", err and "5" in err, err)
-            check("never names the page cap when only size failed", err and "30" not in err, err)
-            check("retry icon is kept", retry_btn)
+            check("notice shows pro's real 5MB cap", notice and "5" in notice, notice)
+            check("notice never names the page cap when only size failed", notice and "30" not in notice, notice)
+            check("never shows an assistant error message for this", err is None, err)
+            check("never shows a retry icon for this", not retry_btn)
+            check("the optimistically-added user message is undone, not left in the chat", user_rows == 0, user_rows)
+            check("the typed text is restored to the input box", restored == "doubt text for pro_size_only_limit", restored)
 
-            print("\n# 413: PDF over the new 30-page cap only -> message names only the page cap, not the size")
-            err, retry_btn = run_single_413_case(
+            print("\n# 413: PDF over the new 30-page cap only -> notice names only the page cap, not the size")
+            notice, err, retry_btn, user_rows, restored = run_plan_limit_413_case(
                 page, port,
                 {"message": "x", "max_mb": 5, "max_pages": 30, "size_mb": 4.5, "pages": 31, "tier": "max", "next_tier": None,
                  "exceeds_size": False, "exceeds_pages": True},
-                None, "max_pages_only_limit",
+                "max_pages_only_limit",
             )
-            check("shows max's real 30-page cap", err and "30" in err, err)
-            check("never names the size cap when only pages failed", err and "5MB" not in err, err)
-            check("retry icon is kept", retry_btn)
+            check("notice shows max's real 30-page cap", notice and "30" in notice, notice)
+            check("notice never names the size cap when only pages failed", notice and "5 MB" not in notice, notice)
+            check("never shows an assistant error message for this", err is None, err)
+            check("never shows a retry icon for this", not retry_btn)
+            check("the optimistically-added user message is undone, not left in the chat", user_rows == 0, user_rows)
+            check("the typed text is restored to the input box", restored == "doubt text for max_pages_only_limit", restored)
 
             print("\n# 413: bare-string detail (defense in depth) -> falls back gracefully, no hang, no throw")
             err = run_bare_string_413_case(page, port)
