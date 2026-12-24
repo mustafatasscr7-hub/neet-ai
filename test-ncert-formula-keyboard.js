@@ -96,7 +96,7 @@ function makeFkModule() {
   vm.runInContext(formulaFormatSource, sandbox, { filename: 'formula-format.js' });
   const wrapped = `(function() {\n${fkSource}\nreturn { FK_ARROWS, FK_SYMBOLS, FK_SUB_DIGIT_MAP, FK_SUP_DIGIT_MAP, ` +
     `fkFormatFormulaText, fkFormatSelection, fkPaste, fkUndoLast, fkSetAutoFormatPaste, fkAutoFormatPasteEnabled, fkInsert, fkInsertFigureLine, fkOpenPanel, fkTogglePanel, FK_FIGURE_LINE_LABEL, ` +
-    `fkInsertFraction, fkClearFractionNav, fkKeydown, fkConvertFractionsSelection, fkTidySelection, ` +
+    `fkInsertFraction, fkFracClose, fkFracConfirm, fkFracUpdatePreview, fkFracFieldInput, fkFracFieldKeydown, fkKeydown, fkConvertFractionsSelection, fkTidySelection, ` +
     `smartTypingEnabled, setSmartTypingEnabled, fkSmartTypingOnInput, fkSmartTypingApplyAt }; })()`;
   const mod = vm.runInContext(wrapped, sandbox, { filename: 'admin-ncert-content.html (extracted formula-keyboard block)' });
   return {
@@ -105,6 +105,28 @@ function makeFkModule() {
     registerPanel(targetId) { return (registry[`fk-panel-${targetId}`] = makePanel()); },
     registerBtn(targetId) { return (registry[`fk-btn-${targetId}`] = makeBtn()); },
     registerHint(targetId) { return (registry[`fk-hint-${targetId}`] = { textContent: '', innerHTML: '', _fkTimer: null }); },
+    // The fraction pop-up's own four elements: the overlay (open/closed via classList, same fake
+    // as a Formula keyboard panel), its two <input> fields (same fake as any textarea field --
+    // fkSmartTypingOnInput/fkSmartTypingApplyAt need nothing a textarea has that an input lacks),
+    // and the live-preview node (innerHTML only, same fake shape as a hint node).
+    registerFracPopup() {
+      let open = false;
+      const overlay = {
+        classList: {
+          contains: (c) => c === 'open' && open,
+          add: (c) => { if (c === 'open') open = true; },
+          remove: (c) => { if (c === 'open') open = false; },
+        },
+        get _open() { return open; },
+      };
+      registry['fkFracOverlay'] = overlay;
+      const numEl = makeField('', 0, 0);
+      const denEl = makeField('', 0, 0);
+      registry['fkFracNumInput'] = numEl;
+      registry['fkFracDenInput'] = denEl;
+      registry['fkFracPreview'] = { innerHTML: '' };
+      return { overlay, numEl, denEl, previewEl: registry['fkFracPreview'] };
+    },
   };
 }
 
@@ -366,7 +388,7 @@ console.log('fkConvertFractionsSelection / fkTidySelection -- selection-or-whole
   });
 }
 
-console.log('fkInsertFraction / Tab navigation -- "( _ / _ )" template with Tab stops');
+console.log('fkInsertFraction -- opens the Numerator/Denominator pop-up instead of inserting a template');
 {
   function fakeKeydownEvent(key, opts) {
     let prevented = false;
@@ -374,82 +396,143 @@ console.log('fkInsertFraction / Tab navigation -- "( _ / _ )" template with Tab 
       preventDefault: () => { prevented = true; }, get _prevented() { return prevented; } }, opts || {});
   }
 
-  test('with no selection, inserts the template and selects the numerator placeholder', () => {
+  test('with no selection, opens the pop-up with an empty numerator and inserts nothing yet', () => {
     const fk = makeFkModule();
     const el = fk.registerField('q', 'see ', 4, 4);
+    const { overlay, numEl, denEl } = fk.registerFracPopup();
     fk.fkInsertFraction('q');
-    assert.strictEqual(el.value, 'see ( _ / _ )');
-    assert.strictEqual(el.value.slice(el.selectionStart, el.selectionEnd), '_', 'the first placeholder should be selected');
-    assert.strictEqual(el.selectionStart, 6, 'placeholder is right after "( "');
+    assert.strictEqual(overlay._open, true, 'the pop-up should open');
+    assert.strictEqual(numEl.value, '');
+    assert.strictEqual(denEl.value, '');
+    assert.strictEqual(el.value, 'see ', 'nothing is inserted into the section box until confirmed');
   });
 
-  test('with a selection, the selected text becomes the numerator and the denominator slot is selected directly', () => {
+  test('with a selection, the selected text pre-fills the numerator (and is left untouched until confirm)', () => {
     const fk = makeFkModule();
     const el = fk.registerField('q', 'RT here', 0, 2); // "RT" selected
+    const { numEl } = fk.registerFracPopup();
     fk.fkInsertFraction('q');
-    assert.strictEqual(el.value, '( RT / _ ) here');
-    assert.strictEqual(el.value.slice(el.selectionStart, el.selectionEnd), '_', 'the denominator placeholder should be selected');
+    assert.strictEqual(numEl.value, 'RT');
+    assert.strictEqual(el.value, 'RT here');
   });
 
-  test('Tab moves from the numerator slot to the denominator slot', () => {
-    const fk = makeFkModule();
-    const el = fk.registerField('q', '', 0, 0);
-    fk.fkInsertFraction('q');
-    // Type over the numerator placeholder, as the admin would.
-    el.value = el.value.slice(0, el.selectionStart) + '2' + el.value.slice(el.selectionEnd);
-    el.setSelectionRange(el.selectionStart + 1, el.selectionStart + 1);
-    assert.strictEqual(el.value, '( 2 / _ )');
-    fk.fkKeydown('q', fakeKeydownEvent('Tab'));
-    assert.strictEqual(el.value.slice(el.selectionStart, el.selectionEnd), '_', 'Tab should land on the denominator placeholder');
-  });
-
-  test('Tab again (after filling the denominator) moves past the closing bracket', () => {
+  test('fkFracConfirm inserts the exact "(numerator / denominator)" string at the saved cursor position', () => {
     const fk = makeFkModule();
     const el = fk.registerField('q', 'x = ', 4, 4);
+    const { numEl, denEl } = fk.registerFracPopup();
     fk.fkInsertFraction('q');
-    fk.fkKeydown('q', fakeKeydownEvent('Tab')); // num -> den
-    el.value = el.value.slice(0, el.selectionStart) + '3' + el.value.slice(el.selectionEnd);
-    el.setSelectionRange(el.selectionStart + 1, el.selectionStart + 1);
-    assert.strictEqual(el.value, 'x = ( _ / 3 )');
-    fk.fkKeydown('q', fakeKeydownEvent('Tab')); // den -> past the bracket
+    numEl.value = 'a';
+    denEl.value = 'b';
+    fk.fkFracConfirm();
+    assert.strictEqual(el.value, 'x = (a / b)');
     assert.strictEqual(el.selectionStart, el.value.length);
     assert.strictEqual(el.selectionEnd, el.value.length);
   });
 
-  test('a selection-filled numerator only needs one Tab to reach past the bracket', () => {
+  test('fkFracConfirm replaces the originally selected text instead of inserting beside it', () => {
     const fk = makeFkModule();
-    const el = fk.registerField('q', 'RT', 0, 2);
-    fk.fkInsertFraction('q'); // numerator pre-filled with "RT", denominator slot selected
-    el.value = el.value.slice(0, el.selectionStart) + 'V' + el.value.slice(el.selectionEnd);
-    el.setSelectionRange(el.selectionStart + 1, el.selectionStart + 1);
-    assert.strictEqual(el.value, '( RT / V )');
-    fk.fkKeydown('q', fakeKeydownEvent('Tab'));
-    assert.strictEqual(el.selectionStart, el.value.length);
+    const el = fk.registerField('q', 'RT here', 0, 2); // "RT" selected
+    const { denEl } = fk.registerFracPopup();
+    fk.fkInsertFraction('q'); // numerator pre-filled with "RT"
+    denEl.value = 'V';
+    fk.fkFracConfirm();
+    assert.strictEqual(el.value, '(RT / V) here');
   });
 
-  test('Tab with no pending fraction navigation does nothing special (default Tab behavior)', () => {
-    const fk = makeFkModule();
-    fk.registerField('q', 'plain text', 3, 3);
-    const e = fakeKeydownEvent('Tab');
-    fk.fkKeydown('q', e);
-    assert.strictEqual(e._prevented, false, 'Tab should not be intercepted when no fraction template is pending');
-  });
-
-  test('fkClearFractionNav cancels a pending Tab sequence', () => {
+  test('fkFracConfirm trims surrounding whitespace from each field before inserting', () => {
     const fk = makeFkModule();
     const el = fk.registerField('q', '', 0, 0);
+    const { numEl, denEl } = fk.registerFracPopup();
     fk.fkInsertFraction('q');
-    fk.fkClearFractionNav('q');
-    const e = fakeKeydownEvent('Tab');
-    fk.fkKeydown('q', e);
-    assert.strictEqual(e._prevented, false, 'Tab should behave normally once the nav state is cleared');
+    numEl.value = '  a  ';
+    denEl.value = '  b  ';
+    fk.fkFracConfirm();
+    assert.strictEqual(el.value, '(a / b)');
   });
 
-  test('Ctrl+/ inserts the fraction template like the button does', () => {
+  test('fkFracConfirm closes the pop-up, and a second call with nothing pending is a safe no-op', () => {
     const fk = makeFkModule();
     const el = fk.registerField('q', '', 0, 0);
+    const { overlay, numEl, denEl } = fk.registerFracPopup();
+    fk.fkInsertFraction('q');
+    numEl.value = 'a'; denEl.value = 'b';
+    fk.fkFracConfirm();
+    assert.strictEqual(overlay._open, false);
+    fk.fkFracConfirm();
+    assert.strictEqual(el.value, '(a / b)', 'the second, state-less call must change nothing further');
+  });
+
+  test('Escape cancels the pop-up without inserting anything', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'see ', 4, 4);
+    const { overlay, numEl } = fk.registerFracPopup();
+    fk.fkInsertFraction('q');
+    numEl.value = 'a';
+    const e = fakeKeydownEvent('Escape');
+    fk.fkFracFieldKeydown('fkFracNumInput', e);
+    assert.strictEqual(e._prevented, true);
+    assert.strictEqual(overlay._open, false);
+    assert.strictEqual(el.value, 'see ', 'Escape must never insert anything');
+  });
+
+  test('Enter confirms from either field', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    const { numEl, denEl } = fk.registerFracPopup();
+    fk.fkInsertFraction('q');
+    numEl.value = 'a'; denEl.value = 'b';
+    const e = fakeKeydownEvent('Enter');
+    fk.fkFracFieldKeydown('fkFracDenInput', e);
+    assert.strictEqual(e._prevented, true);
+    assert.strictEqual(el.value, '(a / b)');
+  });
+
+  test('Tab never blocks moving focus between the two fields, but still runs Smart typing on the field it leaves', () => {
+    const fk = makeFkModule();
+    fk.registerField('q', '', 0, 0);
+    const { numEl } = fk.registerFracPopup();
+    fk.fkInsertFraction('q');
+    numEl.value = 'H2O';
+    numEl.setSelectionRange(3, 3);
+    const e = fakeKeydownEvent('Tab');
+    fk.fkFracFieldKeydown('fkFracNumInput', e);
+    assert.strictEqual(numEl.value, 'H₂O', 'Tab should trigger the same conversion the section box gets');
+    assert.strictEqual(e._prevented, false, 'default focus movement to the other field must never be blocked');
+  });
+
+  test('fkFracFieldInput applies the same trigger-based Smart typing conversions as the section box, and updates the live preview', () => {
+    const fk = makeFkModule();
+    fk.registerField('q', '', 0, 0);
+    const { numEl, previewEl } = fk.registerFracPopup();
+    fk.fkInsertFraction('q');
+    numEl.value = 'H2O ';
+    numEl.setSelectionRange(4, 4);
+    fk.fkFracFieldInput('fkFracNumInput', {});
+    assert.strictEqual(numEl.value, 'H₂O ');
+    assert(/H₂O/.test(previewEl.innerHTML), `expected the live preview to reflect the converted numerator, got: ${previewEl.innerHTML}`);
+  });
+
+  test('fkFracUpdatePreview renders a stacked-fraction span with the current field values', () => {
+    const fk = makeFkModule();
+    fk.registerField('q', '', 0, 0);
+    const { numEl, denEl, previewEl } = fk.registerFracPopup();
+    fk.fkInsertFraction('q');
+    numEl.value = '18 g H₂O';
+    denEl.value = '1 mol H₂O';
+    fk.fkFracUpdatePreview();
+    assert(previewEl.innerHTML.includes('ncert-preview-frac-num'), 'preview should use the numerator class');
+    assert(previewEl.innerHTML.includes('ncert-preview-frac-den'), 'preview should use the denominator class');
+    assert(previewEl.innerHTML.includes('18 g H₂O'));
+    assert(previewEl.innerHTML.includes('1 mol H₂O'));
+  });
+
+  test('Ctrl+/ opens the pop-up like the button does', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', '', 0, 0);
+    const { overlay } = fk.registerFracPopup();
     fk.fkKeydown('q', fakeKeydownEvent('/', { ctrlKey: true }));
-    assert.strictEqual(el.value, '( _ / _ )');
+    assert.strictEqual(overlay._open, true);
+    assert.strictEqual(el.value, '', 'opening the pop-up must never touch the section box directly');
   });
 
   console.log('Smart typing -- toggle default, trigger keys, undo');

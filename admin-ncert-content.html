@@ -227,6 +227,21 @@
   .ncert-preview-table { border-collapse: collapse; margin: 4px 0; font-size: 12px; }
   .ncert-preview-table td { border: 1px solid #2a2a2a; padding: 4px 8px; }
 
+  /* Fraction pop-up -- see fkInsertFraction()/fkFracConfirm() in script. Same dark-modal
+     language as confirm-modal.js's own overlay (same blue accent, same z-index family), just
+     with its own two fields and a live book-style preview instead of a message. */
+  .fk-frac-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 3000; display: none; align-items: center; justify-content: center; }
+  .fk-frac-overlay.open { display: flex; }
+  .fk-frac-modal { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 14px; padding: 20px; width: 300px; max-width: calc(100vw - 32px); box-shadow: 0 12px 32px rgba(0,0,0,0.5); font-family: 'Inter', sans-serif; }
+  .fk-frac-modal-title { font-size: 13px; font-weight: 600; color: #ececec; margin-bottom: 12px; }
+  .fk-frac-modal-field { margin-bottom: 10px; }
+  .fk-frac-modal-field label { display: block; font-size: 11px; color: #999; margin-bottom: 4px; }
+  .fk-frac-modal-field input { width: 100%; box-sizing: border-box; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 7px 10px; color: #ececec; font-size: 13px; font-family: inherit; outline: none; }
+  .fk-frac-modal-field input:focus { border-color: #4f8ef7; }
+  .fk-frac-modal-preview { margin: 12px 0 10px; padding: 14px; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; display: flex; align-items: center; justify-content: center; min-height: 46px; }
+  .fk-frac-modal-preview .fk-frac-popup-preview { font-size: 18px; margin: 0; }
+  .fk-frac-modal-hint { font-size: 11px; color: #666; text-align: center; }
+
   /* Tidy-all-sections + Chapter-check tools, shared by the loaded-chapter detail, the manual
      "New chapter" editor and the upload preview -- see renderSectionToolsBar() in script. */
   .section-tools-bar { padding: 8px 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; border-bottom: 1px solid #1a1a1a; }
@@ -251,6 +266,24 @@
     <input type="password" id="gatePassword" placeholder="Password" autocomplete="off"/>
     <button onclick="verifyPassword()">Enter</button>
     <div class="gate-error" id="gateError"></div>
+  </div>
+</div>
+
+<div class="fk-frac-overlay" id="fkFracOverlay" onmousedown="if (event.target === this) fkFracClose();">
+  <div class="fk-frac-modal" role="dialog" aria-label="Insert fraction">
+    <div class="fk-frac-modal-title">Insert fraction</div>
+    <div class="fk-frac-modal-field">
+      <label for="fkFracNumInput">Numerator</label>
+      <input type="text" id="fkFracNumInput" autocomplete="off" spellcheck="false"
+        oninput="fkFracFieldInput('fkFracNumInput', event)" onkeydown="fkFracFieldKeydown('fkFracNumInput', event)"/>
+    </div>
+    <div class="fk-frac-modal-field">
+      <label for="fkFracDenInput">Denominator</label>
+      <input type="text" id="fkFracDenInput" autocomplete="off" spellcheck="false"
+        oninput="fkFracFieldInput('fkFracDenInput', event)" onkeydown="fkFracFieldKeydown('fkFracDenInput', event)"/>
+    </div>
+    <div class="fk-frac-modal-preview" id="fkFracPreview"></div>
+    <div class="fk-frac-modal-hint">Tab between fields. Enter inserts. Esc cancels.</div>
   </div>
 </div>
 
@@ -885,60 +918,89 @@
     }
   }
 
-  // Fraction shortcut: inserts the "( _ / _ )" template (selected text, if any, fills the
-  // numerator instead of the first placeholder) and sets up Tab-navigation so Tab moves from the
-  // numerator slot to the denominator slot, and Tab again moves past the closing bracket -- see
-  // fkFractionTabStep, which does the actual navigation on each Tab press. No absolute offsets are
-  // tracked (typing into a slot changes every position after it); instead each Tab search looks
-  // forward from the caret, within the current line only, for the next "_" (or ")" for the final
-  // step) -- robust to whatever the admin already typed into the slot.
-  const _fkFractionNav = {};
+  // ---------------- Fraction pop-up ----------------
+  // Replaces the old "( _ / _ )" inline template with a small two-field pop-up (Numerator,
+  // Denominator) plus a live, book-style stacked preview -- so a fraction LOOKS like the NCERT
+  // book while it's being typed, the same way renderPreviewBlocksHtml already shows one once it's
+  // in the box. The stored format this inserts is still plain "(a / b)" text, unchanged -- only
+  // how the admin builds one is different. Selected text (if any) pre-fills the numerator, same
+  // as the old template did. Confirms with Enter, cancels with Esc; Tab just moves between the
+  // two fields (ordinary browser focus order, nothing to intercept) while still running the same
+  // trigger-based Smart typing conversions (molecular formulas, sub/superscripts, arrows...) the
+  // section box itself gets on Tab -- see fkFracFieldKeydown. The final insert always goes through
+  // fkInsertAtCaret, so it lands on the section box's own native undo (Ctrl+Z) stack like every
+  // other Formula keyboard action.
+  let _fkFracState = null; // { targetId, start, end } of the field/selection being replaced, or null when closed
+
+  function fkFracNumEl() { return document.getElementById('fkFracNumInput'); }
+  function fkFracDenEl() { return document.getElementById('fkFracDenInput'); }
+
   function fkInsertFraction(targetId) {
     const el = document.getElementById(targetId);
-    if (!el) return;
+    const overlay = document.getElementById('fkFracOverlay');
+    if (!el || !overlay) return;
     const start = el.selectionStart, end = el.selectionEnd;
-    const hasSelection = end > start;
-    const numPart = hasSelection ? el.value.slice(start, end) : '_';
-    const insertText = `( ${numPart} / _ )`;
+    _fkFracState = { targetId, start, end };
+    const numEl = fkFracNumEl(), denEl = fkFracDenEl();
+    if (numEl) numEl.value = el.value.slice(start, end);
+    if (denEl) denEl.value = '';
+    overlay.classList.add('open');
+    fkFracUpdatePreview();
+    if (numEl) numEl.focus();
+  }
+
+  function fkFracClose() {
+    const overlay = document.getElementById('fkFracOverlay');
+    if (overlay) overlay.classList.remove('open');
+    _fkFracState = null;
+  }
+
+  // Pure display, built from the same "stacked span" markup renderPreviewBlocksHtml already uses
+  // for a saved "(a / b)" -- nothing here is ever written back to a section box.
+  function fkFracUpdatePreview() {
+    const preview = document.getElementById('fkFracPreview');
+    if (!preview) return;
+    const numEl = fkFracNumEl(), denEl = fkFracDenEl();
+    const num = numEl ? numEl.value : '';
+    const den = denEl ? denEl.value : '';
+    preview.innerHTML = `<span class="ncert-preview-frac fk-frac-popup-preview">` +
+      `<span class="ncert-preview-frac-num">${escapeHtml(num) || '&nbsp;'}</span>` +
+      `<span class="ncert-preview-frac-den">${escapeHtml(den) || '&nbsp;'}</span></span>`;
+  }
+
+  // fkSmartTypingOnInput already works on any element shaped like a text field (value,
+  // selectionStart/End) -- a plain <input> here qualifies exactly as well as the section
+  // <textarea> it was written for, so the pop-up's two fields get the very same trigger-based
+  // sub/superscript and molecular-formula conversions with no separate implementation.
+  function fkFracFieldInput(fieldId, e) {
+    fkSmartTypingOnInput(fieldId, e);
+    fkFracUpdatePreview();
+  }
+
+  function fkFracFieldKeydown(fieldId, e) {
+    if (e.key === 'Escape') { e.preventDefault(); fkFracClose(); return; }
+    if (e.key === 'Enter') { e.preventDefault(); fkFracConfirm(); return; }
+    if (e.key === 'Tab') {
+      const el = document.getElementById(fieldId);
+      if (el) fkSmartTypingApplyAt(el, el.selectionStart); // same as Tab's effect in the section box; default focus-move to the other field is never prevented
+    }
+  }
+
+  function fkFracConfirm() {
+    const state = _fkFracState;
+    if (!state) return;
+    const numEl = fkFracNumEl(), denEl = fkFracDenEl();
+    const num = ((numEl && numEl.value) || '').trim();
+    const den = ((denEl && denEl.value) || '').trim();
+    fkFracClose();
+    const el = document.getElementById(state.targetId);
+    if (!el) return;
+    const insertText = `(${num} / ${den})`;
     el.focus();
-    el.setSelectionRange(start, end);
+    el.setSelectionRange(state.start, state.end);
     fkInsertAtCaret(el, insertText);
-    if (hasSelection) {
-      const denStart = start + 5 + numPart.length, denEnd = denStart + 1;
-      el.setSelectionRange(denStart, denEnd);
-      _fkFractionNav[targetId] = 'den';
-    } else {
-      const numStart = start + 2, numEnd = numStart + 1;
-      el.setSelectionRange(numStart, numEnd);
-      _fkFractionNav[targetId] = 'num';
-    }
-  }
-
-  function fkClearFractionNav(targetId) {
-    delete _fkFractionNav[targetId];
-  }
-
-  // One Tab step of the fraction nav sequence above. Searches forward from the caret, stopping at
-  // the next newline so a stray "_"/")" elsewhere in a much later paragraph can never be jumped
-  // to. Finds nothing -> clears the nav state and lets Tab behave normally (moves focus away), the
-  // same as if fkInsertFraction had never been called.
-  function fkFractionTabStep(targetId, el) {
-    const stage = _fkFractionNav[targetId];
-    if (!stage) return false;
-    const from = el.selectionEnd;
-    const lineEnd = el.value.indexOf('\n', from);
-    const searchEnd = lineEnd === -1 ? el.value.length : lineEnd;
-    const needle = stage === 'num' ? '_' : ')';
-    const idx = el.value.indexOf(needle, from);
-    if (idx === -1 || idx > searchEnd) { delete _fkFractionNav[targetId]; return false; }
-    if (stage === 'num') {
-      el.setSelectionRange(idx, idx + 1);
-      _fkFractionNav[targetId] = 'den';
-    } else {
-      el.setSelectionRange(idx + 1, idx + 1);
-      delete _fkFractionNav[targetId];
-    }
-    return true;
+    const caretPos = state.start + insertText.length;
+    el.setSelectionRange(caretPos, caretPos);
   }
 
   // The on-demand fraction converter and equation tidier both run on the current selection, or
@@ -977,11 +1039,10 @@
 
   function fkKeydown(targetId, e) {
     if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // Tab is one of Smart typing's trigger keys -- applied before Tab's own default action
+      // (moving focus away), which is never prevented here, so the admin can still Tab to the
+      // next field as usual right after.
       const el = document.getElementById(targetId);
-      if (el && fkFractionTabStep(targetId, el)) { e.preventDefault(); return; }
-      // Tab is one of Smart typing's trigger keys too, when it isn't busy navigating a pending
-      // fraction template -- applied before Tab's own default action (moving focus away), which is
-      // never prevented here, so the admin can still Tab to the next field as usual right after.
       if (el) fkSmartTypingApplyAt(el, el.selectionStart);
       return;
     }
@@ -1076,7 +1137,7 @@
       ? `<button type="button" class="fk-toggle" title="Insert a new (A) style figure line here and open the Formula keyboard" onmousedown="event.preventDefault()" onclick="fkInsertFigureLine('${targetId}')">Figure line</button>`
       : '';
     const fractionBtn = withFigureLine
-      ? `<button type="button" class="fk-toggle" title="Insert a fraction template; selected text becomes the numerator. Tab moves to the next slot, Tab again moves past the bracket (${fkModKey()}+/)" onmousedown="event.preventDefault()" onclick="fkInsertFraction('${targetId}')">a/b</button>`
+      ? `<button type="button" class="fk-toggle" title="Open a pop-up to build a fraction with a live book-style preview. Selected text becomes the numerator (${fkModKey()}+/)" onmousedown="event.preventDefault()" onclick="fkInsertFraction('${targetId}')">a/b</button>`
       : '';
     // The one visible Smart typing toggle, shown next to the Formula keyboard button on every body
     // text box (not on headings) -- default ON, remembered across sessions (smartTypingEnabled()).
@@ -1108,16 +1169,17 @@
   // already displays correctly on its own, no special handling needed). Parsing itself
   // (FormulaFormat.parsePreview) is pure and DOM-free; this layer only builds the escaped markup
   // and the debounce. The textarea's own value is never read back from or written by any of this
-  // -- it is a pure display derived from the box, nothing more. Collapsed by default; remembers
-  // open/closed per browser (one shared preference, same pattern as the Formula keyboard's own
-  // FK_OPEN_KEY) and does no work at all while collapsed, so hundreds of closed sections cost
-  // nothing -- only the one currently-open card's preview is ever in the DOM to begin with.
+  // -- it is a pure display derived from the box, nothing more. OPEN by default -- a missing
+  // localStorage key means "never explicitly closed", not "closed" (same convention as Smart
+  // typing's own SMART_TYPING_KEY above); remembers open/closed per browser after that (one
+  // shared preference, same pattern as the Formula keyboard's own FK_OPEN_KEY) and does no work
+  // at all while collapsed, so hundreds of closed sections cost nothing.
   const PREVIEW_OPEN_KEY = 'ncert_preview_open';
   const PREVIEW_DEBOUNCE_MS = 300;
   const _previewTimers = {};
 
   function previewDefaultOpen() {
-    try { return localStorage.getItem(PREVIEW_OPEN_KEY) === '1'; } catch (e) { return false; }
+    try { const v = localStorage.getItem(PREVIEW_OPEN_KEY); return v === null ? true : v === '1'; } catch (e) { return true; }
   }
   function previewSetDefaultOpen(open) {
     try { localStorage.setItem(PREVIEW_OPEN_KEY, open ? '1' : '0'); } catch (e) { /* no persistence */ }
@@ -1464,7 +1526,7 @@
       <input type="text" id="${headingId}" value="${escapeAttr(s.heading)}"${headingOninput}/>
       ${renderFormulaKeyboardPanel(headingId, 'symbols')}
       ${renderFormulaKeyboardButton(textId, true)}
-      <textarea id="${textId}" oninput="${textOninput}" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)" onblur="fkClearFractionNav('${textId}')">${escapeHtml(s.text)}</textarea>
+      <textarea id="${textId}" oninput="${textOninput}" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)">${escapeHtml(s.text)}</textarea>
       ${renderFormulaKeyboardPanel(textId, 'full')}
       ${renderPreviewToggle(textId)}
       ${renderPreviewPanel(textId, s.text)}
@@ -1706,7 +1768,7 @@
           <input type="text" id="${headingId}" placeholder="Heading, e.g. 6.1.4 New Topic"/>
           ${renderFormulaKeyboardPanel(headingId, 'symbols')}
           ${renderFormulaKeyboardButton(textId, true)}
-          <textarea id="${textId}" placeholder="Section text" oninput="fkSmartTypingOnInput('${textId}', event); updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)" onblur="fkClearFractionNav('${textId}')"></textarea>
+          <textarea id="${textId}" placeholder="Section text" oninput="fkSmartTypingOnInput('${textId}', event); updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)"></textarea>
           ${renderFormulaKeyboardPanel(textId, 'full')}
           ${renderPreviewToggle(textId)}
           ${renderPreviewPanel(textId, '')}

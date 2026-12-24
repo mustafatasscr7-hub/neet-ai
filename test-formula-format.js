@@ -376,6 +376,41 @@ console.log('Live preview parsing -- structured blocks, never HTML, never mutate
     FormulaFormat.parsePreview(input);
     assert.strictEqual(input, '(a / b) stays the same');
   });
+
+  // The fraction pop-up's own live preview (admin-ncert-content.html's fkFracUpdatePreview) and
+  // this read-only section preview both render a "(a / b)" span the same way -- these cases cover
+  // the shapes the pop-up spec calls out by name: a bare fraction, one with units, one with
+  // sub/superscripts already applied, and one sitting right after an "x" or an "=" sign.
+  test('a fraction with units on both sides still splits into one num/den run', () => {
+    const blocks = FormulaFormat.parsePreview('(5 mol O2 / 2 mol H2O)');
+    assert.deepStrictEqual(blocks[0].runs, [{ type: 'fraction', num: '5 mol O2', den: '2 mol H2O' }]);
+  });
+  test('a fraction whose operands already carry Unicode sub/superscripts renders correctly', () => {
+    const blocks = FormulaFormat.parsePreview('(H₂O / Ca²⁺)');
+    assert.deepStrictEqual(blocks[0].runs, [{ type: 'fraction', num: 'H₂O', den: 'Ca²⁺' }]);
+  });
+  test('a fraction right after an "x" sign is still its own run, not absorbed into the text before it', () => {
+    const blocks = FormulaFormat.parsePreview('Rate = k x (A / B)');
+    assert.deepStrictEqual(blocks[0].runs, [
+      { type: 'text', value: 'Rate = k x ' },
+      { type: 'fraction', num: 'A', den: 'B' },
+    ]);
+  });
+  test('a fraction right after an "=" sign is still its own run', () => {
+    const blocks = FormulaFormat.parsePreview('Density = (m / V)');
+    assert.deepStrictEqual(blocks[0].runs, [
+      { type: 'text', value: 'Density = ' },
+      { type: 'fraction', num: 'm', den: 'V' },
+    ]);
+  });
+  test('a line with two separate fractions produces two fraction runs', () => {
+    const blocks = FormulaFormat.parsePreview('(a / b) then (c / d)');
+    assert.deepStrictEqual(blocks[0].runs, [
+      { type: 'fraction', num: 'a', den: 'b' },
+      { type: 'text', value: ' then ' },
+      { type: 'fraction', num: 'c', den: 'd' },
+    ]);
+  });
 }
 
 console.log('Stored text format is unchanged for already-correct, realistic sample sections');
@@ -388,6 +423,8 @@ console.log('Stored text format is unchanged for already-correct, realistic samp
     'Mass | Volume | Density\n5 g | 2 mL | 2.5 g/mL\n10 g | 4 mL | 2.5 g/mL',
     'The ratio of (NADH / NAD+) rises during glycolysis under anaerobic conditions.',
     'Ca2+ and Mg2+ are both divalent cations found in a NEET-relevant, well-known pathway.',
+    'Moles of water formed = (5 mol O2 / 2 mol H2O) x 2.',
+    'Density = (m / V), where m is mass and V is volume.',
   ];
   for (const s of samples) {
     test(`convertFractions leaves already-canonical text unchanged: ${JSON.stringify(s.slice(0, 30))}...`, () =>
@@ -535,6 +572,8 @@ console.log('Smart typing -- stored output format unchanged for existing, alread
     'Mass | Volume | Density\n5 g | 2 mL | 2.5 g/mL\n10 g | 4 mL | 2.5 g/mL',
     'The ratio of (NADH / NAD+) rises during glycolysis under anaerobic conditions.',
     'Ca\u00b2\u207a and Mg\u00b2\u207a are both divalent cations found in a NEET-relevant, well-known pathway.',
+    'Moles of water formed = (5 mol O\u2082 / 2 mol H\u2082O) x 2.',
+    'Density = (m / V), where m is mass and V is volume.',
   ];
   for (const s of samples) {
     test(`smartTypingTransform leaves already-canonical text unchanged: ${JSON.stringify(s.slice(0, 30))}...`, () =>
