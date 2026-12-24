@@ -12813,6 +12813,7 @@ async def admin_pyq_search(
     uploaded_date: str = None,
     source_pdf_filename: str = None,
     mock_name: str = None,
+    source: str = "pyq",
     warnings: bool = False,
     auto_pass: str = None,
     language: str = None,
@@ -12897,6 +12898,24 @@ async def admin_pyq_search(
         # One India-time calendar day of uploads, as a plain and-group so it combines with the
         # or-groups below instead of overwriting them.
         and_parts = []
+        # source="pyq" (the default, every existing caller before the Mock option existed) keeps
+        # every mock-exam row (mock_exam_columns.sql) out of the normal review list, its search,
+        # and the Contractor Queue -- none of those ever pass source or mock_name, so this applies
+        # to them unconditionally and fixes the "Mock Test-2 · position 34" rows that used to leak
+        # into both. source="mock" (the admin preview's own Mock tab) or a mock_name (narrowing to
+        # one specific exam, e.g. the Mocks panel's drill-down) instead scope to mock rows only --
+        # mock_name alone already implies this, since only a mock row ever has one, but the
+        # explicit source filter is kept anyway as the same belt-and-suspenders the rest of this
+        # feature already uses (see admin_pyq_auto_approve_all's own comment on this). Skipped
+        # entirely when `id` is given: that lookup must still find an exact row (e.g. a reported
+        # question) regardless of its source, the same "overrides every other filter" promise the
+        # id branch above already makes.
+        mock_scope = source == "mock" or bool(mock_name)
+        if not id:
+            if mock_scope:
+                params["source"] = "eq.mock"
+            else:
+                and_parts.append(f"or{PYQ_EXCLUDE_MOCK_OR}")
         # No explicit review_status filter ("Any status") used to also surface rejected rows --
         # those are kept only as reject-reason proof and should stay out of every normal view,
         # same as /admin/pyq-duplicates already excludes them. review_status.is.null is needed
@@ -13212,6 +13231,12 @@ async def _attach_pyq_review_warnings(rows: list):
                                             "text": f"{round(overlap * 100)}% the same as question {str(other_id)[:8]}"})
     await asyncio.to_thread(scan)
 
+# A mock-exam row (mock_exam_columns.sql) never counts toward a real-PYQ number -- "or" (not a
+# plain source.neq.mock) because NULL <> 'mock' is NULL, not TRUE, under 3-valued logic, so a
+# bare neq. would silently drop every pre-migration row that predates the source column. Shared
+# by admin_pyq_search's default scope and admin_pyq_review_summary's counts/batch list below.
+PYQ_EXCLUDE_MOCK_OR = "(source.is.null,source.neq.mock)"
+
 async def _pyq_count(params: dict) -> int:
     resp = await async_client.get(
         f"{SUPABASE_URL}/rest/v1/pyq", headers={**ADMIN_HEADERS, "Prefer": "count=exact"},
@@ -13317,20 +13342,25 @@ async def admin_pyq_contractor_queue_counts(_: None = Depends(verify_admin)):
 
 @app.get("/admin/pyq-review-summary")
 async def admin_pyq_review_summary(_: None = Depends(verify_admin)):
-    """Today's numbers (India time) for the review bar, plus the recent batches for its filter."""
+    """Today's numbers (India time) for the review bar, plus the recent batches for its filter.
+    Every count and the batch list below excludes mock-exam rows (PYQ_EXCLUDE_MOCK_OR) -- these
+    are the normal review bar's own pills, and a mock exam (reviewed through the Mock option
+    instead) would otherwise inflate them and misdate a batch's pending/needs_fix/approved split
+    with rows that were never really part of it."""
     try:
         today_start, _today_end = _ist_day_bounds_utc(_ist_today())
         uploaded, uploaded_contractor, checked, pending, needs_fix, rejected = await asyncio.gather(
-            _pyq_count({"uploaded_at": f"gte.{today_start}"}),
-            _pyq_count({"uploaded_at": f"gte.{today_start}", "uploaded_by": "eq.contractor"}),
-            _pyq_count({"reviewed_at": f"gte.{today_start}"}),
-            _pyq_count({"review_status": "eq.pending"}),
-            _pyq_count({"review_status": "eq.needs_fix"}),
-            _pyq_count({"review_status": "eq.rejected"}),
+            _pyq_count({"uploaded_at": f"gte.{today_start}", "or": PYQ_EXCLUDE_MOCK_OR}),
+            _pyq_count({"uploaded_at": f"gte.{today_start}", "uploaded_by": "eq.contractor", "or": PYQ_EXCLUDE_MOCK_OR}),
+            _pyq_count({"reviewed_at": f"gte.{today_start}", "or": PYQ_EXCLUDE_MOCK_OR}),
+            _pyq_count({"review_status": "eq.pending", "or": PYQ_EXCLUDE_MOCK_OR}),
+            _pyq_count({"review_status": "eq.needs_fix", "or": PYQ_EXCLUDE_MOCK_OR}),
+            _pyq_count({"review_status": "eq.rejected", "or": PYQ_EXCLUDE_MOCK_OR}),
         )
         batch_resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
-            params={"batch_id": "not.is.null", "select": "batch_id,uploaded_by,uploaded_at,review_status",
+            params={"batch_id": "not.is.null", "or": PYQ_EXCLUDE_MOCK_OR,
+                    "select": "batch_id,uploaded_by,uploaded_at,review_status",
                     "order": "uploaded_at.desc", "limit": 1000}
         )
         if batch_resp.status_code >= 400:

@@ -111,6 +111,18 @@ class FakeSupabase:
                     col, _, rest = part.partition(".")
                     rows = [r for r in rows if self.matches(r, col, rest)]
                 continue
+            if field == "or":
+                # Simple, non-nested or=(col.op.val,...) -- e.g. PYQ_EXCLUDE_MOCK_OR, same shape
+                # as the and=(...) case above, just OR'd instead of AND'd across its parts.
+                parts = cond.strip("()").split(",")
+                def _any_match(r, parts=parts):
+                    for part in parts:
+                        col, _, rest = part.partition(".")
+                        if self.matches(r, col, rest):
+                            return True
+                    return False
+                rows = [r for r in rows if _any_match(r)]
+                continue
             rows = [r for r in rows if self.matches(r, field, cond)]
         return rows
 

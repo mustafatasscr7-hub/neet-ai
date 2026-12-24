@@ -602,6 +602,7 @@
     <div class="mode-tab-row">
       <button type="button" id="reviewToggleBtn" class="dup-toggle-btn" onclick="toggleReviewMode()">Review</button>
       <button type="button" id="contractorToggleBtn" class="dup-toggle-btn" onclick="toggleContractorMode()">Contractor queue</button>
+      <button type="button" id="mockToggleBtn" class="dup-toggle-btn" onclick="toggleMockMode()">Mock</button>
       <button type="button" id="dupToggleBtn" class="dup-toggle-btn" onclick="toggleDuplicatesView()">Find duplicates</button>
       <button type="button" id="reportsToggleBtn" class="dup-toggle-btn" onclick="toggleReportsView()">Reported</button>
       <button type="button" id="diagramToggleBtn" class="dup-toggle-btn" onclick="toggleDiagramMode()">Diagram review</button>
@@ -780,6 +781,7 @@
     let reportsMode = false;
     let diagramMode = false;
     let contractorMode = false;
+    let mockMode = false; // the "Mock" tab -- shows only pyq.source='mock' rows (mock_exam_columns.sql), every other mode excludes them
     let contractorDiagramFilter = null; // null | 'with' | 'without'
     let contractorCountsCache = { with_diagram: 0, without_diagram: 0 };
     const CONTRACTOR_UPLOADER_NAME = 'Mr. Md Moniruzzaman';
@@ -1647,6 +1649,9 @@
       params.set('page', currentPage);
       params.set('sort_by', 'created_at');
       params.set('sort_dir', reviewMode ? document.getElementById('reviewSortOrder').value : 'desc');
+      // The Mock option -- /admin/pyq-search defaults to source="pyq" (excluding every mock row)
+      // unless this is sent, or a specific mock_name below already implies it server-side.
+      if (mockMode) params.set('source', 'mock');
       // One mock selected -- show it top to bottom the way the paper itself reads, same ordering
       // contractor-pdf-review.html's own mock filter already sorts its needs-fix/rejected lists by.
       const mockName = document.getElementById('filterMock').value;
@@ -1682,6 +1687,9 @@
         updateResultCountText();
         updateApproveCleanBtn();
         syncMockScope(false);
+        // Keeps the Mock pill's count (totalRows) in sync with whatever this search just
+        // returned -- cheap, DOM-only, no extra request (see renderStatusPills' mockMode branch).
+        renderStatusPills();
       } catch (e) {
         area.innerHTML = '<div class="empty-text">Could not reach server.</div>';
       }
@@ -1738,6 +1746,17 @@
     function renderStatusPills() {
       const row = document.getElementById('statusPillRow');
       if (!row) return;
+      // The normal Pending/Needs fix/Approved/Rejected pills below are PYQ-only numbers
+      // (/admin/pyq-review-summary and /admin/pyq-contractor-queue-counts both exclude
+      // pyq.source='mock' rows) -- showing them above a mock-only list would be a mismatched,
+      // inconsistent count, so the Mock option gets its own single count instead: the current
+      // mock search's own total, which is always exactly what the list below it shows. Per-status
+      // mock counts for one specific exam are already shown by the Mocks panel's own scope bar
+      // (renderMockScopeBar/syncMockScope) once the Mock exam filter narrows to it.
+      if (mockMode) {
+        row.innerHTML = `<span class="status-pill active" title="Mock-exam rows matching the current filters">Mock <span class="status-pill-num">${totalRows}</span></span>`;
+        return;
+      }
       const rs = reviewSummaryData || {};
       const cc = contractorCountsCache || {};
       const curStatus = document.getElementById('filterReviewStatus').value;
@@ -3938,6 +3957,7 @@
       document.getElementById('reportsToggleBtn').classList.remove('active');
       document.getElementById('diagramToggleBtn').classList.remove('active');
       document.getElementById('contractorToggleBtn').classList.remove('active');
+      document.getElementById('mockToggleBtn').classList.remove('active');
       autoPassFilterOn = false;
       document.getElementById('autoApproveTileBtn').classList.remove('active');
       document.getElementById('reviewSortOrder').style.display = 'none';
@@ -3963,6 +3983,7 @@
       reviewMode = false;
       reportsMode = false;
       contractorMode = false;
+      mockMode = false;
       resetModeToggleUi();
       document.getElementById('dupToggleBtn').classList.toggle('active', duplicatesMode);
       document.getElementById('reviewFilters').style.display = duplicatesMode ? 'none' : '';
@@ -3985,6 +4006,7 @@
       duplicatesMode = false;
       reportsMode = false;
       contractorMode = false;
+      mockMode = false;
       resetModeToggleUi();
       document.getElementById('reviewToggleBtn').classList.toggle('active', reviewMode);
       document.getElementById('reviewSortOrder').style.display = reviewMode ? 'inline-block' : 'none';
@@ -4004,6 +4026,7 @@
       reviewMode = false;
       reportsMode = false;
       diagramMode = false;
+      mockMode = false;
       contractorDiagramFilter = null;
       contractorDupData = null;
       contractorDupFilterOn = false;
@@ -4023,6 +4046,28 @@
         renderContractorPanel(contractorCountsCache);
         loadContractorCounts();
       }
+      loadResults();
+    }
+
+    // The Mock option: shows ONLY pyq.source='mock' rows (mock_exam_columns.sql), across every
+    // mock exam unless the existing Mock filter dropdown (filterMock, already used by the Mocks
+    // panel's drill-down) narrows it to one -- same for the existing Subject filter. Every other
+    // mode/view excludes mock rows by default (see /admin/pyq-search's own source="pyq" default),
+    // so this is the one place they're visible again; nothing here hides the normal review
+    // filters (status, subject, search, mock exam) the way Contractor Queue/Diagram review do --
+    // they all stay exactly as useful for narrowing the mock list as they are for the PYQ one.
+    function toggleMockMode() {
+      mockMode = !mockMode;
+      duplicatesMode = false;
+      reviewMode = false;
+      reportsMode = false;
+      contractorMode = false;
+      resetModeToggleUi();
+      document.getElementById('mockToggleBtn').classList.toggle('active', mockMode);
+      document.getElementById('resultNote').textContent = mockMode
+        ? 'Mock-exam questions only. Use the Mock exam / Subject filters above to narrow to one paper.'
+        : '';
+      currentPage = 1;
       loadResults();
     }
 
@@ -4703,6 +4748,7 @@
       duplicatesMode = false;
       reviewMode = false;
       contractorMode = false;
+      mockMode = false;
       resetModeToggleUi();
       document.getElementById('reportsToggleBtn').classList.toggle('active', reportsMode);
       document.getElementById('reviewFilters').style.display = reportsMode ? 'none' : '';
@@ -4726,6 +4772,7 @@
       reviewMode = false;
       reportsMode = false;
       contractorMode = false;
+      mockMode = false;
       resetModeToggleUi();
       document.getElementById('diagramToggleBtn').classList.toggle('active', diagramMode);
       document.getElementById('reviewFilters').style.display = diagramMode ? 'none' : '';
