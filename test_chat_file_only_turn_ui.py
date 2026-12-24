@@ -106,8 +106,12 @@ def main():
                 "FILE_SUMMARY: yes\n\nThis is a 27-page NEET practice PDF with many repeated MCQs and two figure pages.\nWhat would you like to do -- solve all, solve specific questions, explain a topic, or make notes?",
             )
             send_plain_text(page, "Describe this image and answer any NEET related content in it.")
+            # .message-actions (buildActionsDiv) is appended only AFTER the final bubble text is
+            # written -- waiting on it (not just on an empty .bubble-text container existing,
+            # which the old condition did) avoids a race where the typing row is already gone but
+            # the real text/actions haven't landed yet.
             page.wait_for_function(
-                "document.querySelectorAll('.typing-row').length === 0 && document.querySelectorAll('.bubble-text').length > 0",
+                "document.querySelectorAll('.typing-row').length === 0 && !!document.querySelector('.message-row.ai .message-actions')",
                 timeout=5000,
             )
             bubble_text = page.evaluate("document.querySelector('.message-row.ai .bubble-text')?.textContent || ''")
@@ -137,7 +141,7 @@ def main():
             )
             send_plain_text(page, "Which organelle is the powerhouse of the cell?")
             page.wait_for_function(
-                "document.querySelectorAll('.typing-row').length === 0 && document.querySelectorAll('.bubble-text').length > 0",
+                "document.querySelectorAll('.typing-row').length === 0 && !!document.querySelector('.message-row.ai .message-actions')",
                 timeout=5000,
             )
             has_rating_normal = page.evaluate("!!document.querySelector('.message-row.ai .feedback-btn')")

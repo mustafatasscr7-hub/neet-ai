@@ -1825,6 +1825,11 @@
     @keyframes chatPdfSpin { to { transform: rotate(360deg); } }
     .chat-pdf-chip.chat-pdf-chip-error { border-color: #a33; }
     .chat-pdf-chip.chat-pdf-chip-error .chat-pdf-chip-sub { color: #e07a7a; }
+    /* Sits on its own line under the error text (.chat-pdf-chip-meta is a column flexbox) --
+       plain text-link styling, same blue accent as every other interactive element on this
+       page, never the red the error text itself uses (this is an action, not more bad news). */
+    .chat-pdf-chip-retry { align-self: flex-start; background: transparent; border: none; color: #4f8ef7; font-size: 12px; font-weight: 600; padding: 0; margin-top: 2px; cursor: pointer; }
+    .chat-pdf-chip-retry:hover { text-decoration: underline; }
     body.light-mode .chat-pdf-chip { border-color: #e2e2e8 !important; color: #28282b !important; background: #f1f1f4 !important; }
     body.light-mode .chat-pdf-chip-thumb { border-color: rgba(0,0,0,0.12) !important; }
     body.light-mode .chat-pdf-chip-thumb svg { color: #8a8a90 !important; }
@@ -3507,7 +3512,13 @@ let selectedImages = [];
     // 'uploading' while selectedPDFUploadPromise is in flight, then 'ok' or 'error' once it
     // settles -- drives the composer card's spinner/error look in renderAttachmentPreview. Never
     // blocks sending either way (see uploadChatPdfForPersistence's own comment); purely cosmetic.
+    // 'ok' covers a guest's own "nothing to persist" skip too, not just a real successful upload
+    // -- see kickOffPdfUpload's own comment for why that's not an error.
     let selectedPDFStatus = null;
+    // Set alongside selectedPDFStatus = 'error' -- a short reason string (see
+    // uploadChatPdfForPersistence's own return shape) the error chip and its Retry button key
+    // off of; null whenever selectedPDFStatus isn't 'error'.
+    let selectedPDFErrorReason = null;
     // Kicked off the moment a PDF is attached (see the pdfInput change handler below), same
     // timing as each image's own entry.uploadPromise -- resolves to a Storage URL or null.
     let selectedPDFUploadPromise = null;
@@ -3651,6 +3662,19 @@ let selectedImages = [];
       else if (!opts.pagesPending && sizeStr) sub.textContent = [t('chat', 'pdfAttachment'), sizeStr].join(' · ');
       else sub.textContent = t('chat', 'pdfAttachment');
       meta.appendChild(sub);
+      // A real upload failure (never the plan-limit reject above, which never attaches at all)
+      // leaves the file itself perfectly usable for this turn -- see uploadChatPdfForPersistence's
+      // own comment -- so retrying just needs to re-run the same persistence upload, not the
+      // attach itself. On its own row under the error text (meta is a column flexbox) so it's
+      // never clipped by the chip's fixed width the way a second inline chunk of text could be.
+      if (opts.status === 'error' && opts.onRetry) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'chat-pdf-chip-retry';
+        retryBtn.textContent = t('chat', 'retry');
+        retryBtn.onclick = function(e) { e.stopPropagation(); opts.onRetry(); };
+        meta.appendChild(retryBtn);
+      }
       chip.appendChild(meta);
 
       if (opts.onRemove) {
@@ -3733,6 +3757,18 @@ let selectedImages = [];
       }
       if (exceedsPages) return t('chat', 'fileLimitNoticePages').replace('{pages}', localizeNum(maxPages));
       return t('chat', 'fileLimitNoticeSize').replace('{size}', localizeNum(maxMb));
+    }
+
+    // Short, specific reason line for the error chip (see kickOffPdfUpload/buildPdfCardEl) --
+    // same "always exactly one reason, named plainly" spirit as pdfLimitNoticeLine just above.
+    // 'network' is the one reason common enough to deserve its own localized string (a dropped
+    // connection partway through a multi-MB upload); anything else is a short message
+    // /chat-pdf-upload itself already returned (e.g. "PDF too large"), so there's nothing to
+    // localize -- shown verbatim rather than guessed at. reason is never 'guest' here --
+    // kickOffPdfUpload never sets selectedPDFStatus to 'error' for that case.
+    function pdfUploadErrorMessage(reason) {
+      if (reason === 'network') return t('chat', 'pdfUploadFailedNetwork');
+      return reason && reason !== 'server' ? t('chat', 'pdfUploadFailed') + ': ' + reason : t('chat', 'pdfUploadFailed');
     }
 
     // The small transient banner shown directly above the composer for a file rejected on size/
@@ -4010,21 +4046,47 @@ let selectedImages = [];
     // comment in server.py for why this exists (a PDF-based doubt had no persisted reference at
     // all, unlike images, so getResendAttachments's Storage-URL fallback had nothing to fall back
     // to after a reload).
+    //
+    // Returns { ref, reason }, never throws. reason is null on success, 'guest' when there's
+    // simply no session to persist under (expected on the new-chat home screen for a student who
+    // hasn't logged in yet -- not a failure, the file still attaches and sends fine, there's just
+    // nothing to upload for), or a short string describing a REAL failure (addPdfFile's own
+    // caller is what turns the 'guest' case into a non-error chip -- this function only reports
+    // what happened, it doesn't decide how that's shown).
     async function uploadChatPdfForPersistence(dataUrl) {
+      let session;
       try {
-        const { data: { session } } = await client.auth.getSession();
-        if (!session) return null; // guest chats aren't persisted to Supabase at all -- nothing to upload for
-        const base64 = dataUrl.split(',')[1];
-        const res = await fetch(`${API_BASE}/chat-pdf-upload`, {
+        ({ data: { session } } = await client.auth.getSession());
+      } catch (e) {
+        console.error('chat-pdf-upload: reading the session failed', e);
+        return { ref: null, reason: 'network' };
+      }
+      if (!session) return { ref: null, reason: 'guest' };
+      const base64 = dataUrl.split(',')[1];
+      let res;
+      try {
+        res = await fetch(`${API_BASE}/chat-pdf-upload`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
           body: JSON.stringify({ data: base64, user_id: session.user.id })
         });
-        const json = await res.json();
-        return json.ref || json.url || null; // see uploadChatImageForPersistence
       } catch (e) {
-        return null;
+        console.error('chat-pdf-upload: fetch itself failed (offline/CORS/DNS)', e);
+        return { ref: null, reason: 'network' };
       }
+      let json;
+      try {
+        json = await res.json();
+      } catch (e) {
+        console.error('chat-pdf-upload: response body was not valid JSON', e, 'status:', res.status);
+        return { ref: null, reason: 'server' };
+      }
+      const ref = json.ref || json.url || null; // see uploadChatImageForPersistence
+      if (!ref) {
+        console.error('chat-pdf-upload: server rejected the upload', json && json.error, 'status:', res.status);
+        return { ref: null, reason: json && json.error ? json.error : 'server' };
+      }
+      return { ref, reason: null };
     }
 
     // Mirrors server.py's MAX_CHAT_IMAGE_BYTES -- checked AFTER compression (not against the
@@ -4228,6 +4290,45 @@ let selectedImages = [];
     // block on an unknown page count" rule, which already covers a parse failure the same way.
     const PDF_PAGE_COUNT_TIMEOUT_MS = 3000;
 
+    // Shared by addPdfFile's own first kickoff and retryPdfUpload's retry -- runs
+    // uploadChatPdfForPersistence and turns its { ref, reason } into the card's status/reason,
+    // but only if forPDF is still the attachment actually selected (a stale result from an
+    // attach/remove/replace that's since moved on must not repaint an unrelated card). reason
+    // 'guest' -- no session, so there's simply nothing to persist under -- is deliberately NOT
+    // shown as an error: the file itself attached fine and sends fine, it just won't survive a
+    // page refresh, exactly like a guest's image attachment already doesn't. Every OTHER falsy
+    // ref (network error, server rejection) is a real failure, surfaced with its own reason and
+    // a Retry button (see buildPdfCardEl). Returns the resolved ref (or null), same shape
+    // selectedPDFUploadPromise's other caller (sendMessage's persistAttachmentsPromise) expects.
+    function kickOffPdfUpload(forPDF) {
+      return uploadChatPdfForPersistence(forPDF).then(function(result) {
+        if (selectedPDF === forPDF) {
+          if (result.ref || result.reason === 'guest') {
+            selectedPDFStatus = 'ok';
+            selectedPDFErrorReason = null;
+          } else {
+            selectedPDFStatus = 'error';
+            selectedPDFErrorReason = result.reason;
+          }
+          renderAttachmentPreview();
+        }
+        return result.ref;
+      });
+    }
+
+    // Wired to the error chip's own Retry button (buildPdfCardEl) -- re-runs just the
+    // persistence upload against the SAME already-attached file (selectedPDF still holds its
+    // data: URL; nothing about the attach itself needs redoing), rather than asking the student
+    // to pick the file again.
+    function retryPdfUpload() {
+      if (!selectedPDF || selectedPDFStatus !== 'error') return;
+      const forPDF = selectedPDF;
+      selectedPDFStatus = 'uploading';
+      selectedPDFErrorReason = null;
+      renderAttachmentPreview();
+      selectedPDFUploadPromise = kickOffPdfUpload(forPDF);
+    }
+
     // Shared by the pdfInput 'change' handler below, pasting a PDF into the composer and
     // dropping one onto the chat area -- same validation, same composer card, same upload
     // kickoff no matter how the file arrived.
@@ -4303,6 +4404,7 @@ let selectedImages = [];
       selectedPDFName = file.name;
       selectedPDFSize = file.size;
       selectedPDFStatus = 'uploading';
+      selectedPDFErrorReason = null;
       selectedPDFPages = pages;
       selectedPDFMetaPending = !!doc; // a thumbnail is still coming iff a document stayed open for it
       selectedPDFThumbLocalUrl = null;
@@ -4311,10 +4413,7 @@ let selectedImages = [];
       // attachment before this settles, selectedPDF has already moved on and this stale result
       // must not overwrite its (unrelated) status.
       const forPDF = selectedPDF;
-      selectedPDFUploadPromise = uploadChatPdfForPersistence(selectedPDF).then(function(ref) {
-        if (selectedPDF === forPDF) { selectedPDFStatus = ref ? 'ok' : 'error'; renderAttachmentPreview(); }
-        return ref;
-      });
+      selectedPDFUploadPromise = kickOffPdfUpload(forPDF);
       selectedPDFMetaPromise = (async function() {
         if (!doc) return { pages: pages, thumbRef: null };
         const thumb = await renderPdfThumbnailFromDoc(doc);
@@ -4496,6 +4595,8 @@ let selectedImages = [];
         container.appendChild(buildPdfCardEl({
           name: selectedPDFName, size: selectedPDFSize,
           status: selectedPDFStatus,
+          errorMessage: selectedPDFStatus === 'error' ? pdfUploadErrorMessage(selectedPDFErrorReason) : undefined,
+          onRetry: selectedPDFStatus === 'error' ? retryPdfUpload : undefined,
           pages: selectedPDFPages, pagesPending: selectedPDFMetaPending, thumbRef: selectedPDFThumbLocalUrl,
           onRemove: removePdfAttachment,
           // The local file itself, not yet uploaded -- opens straight from its data: URL so the
@@ -4524,6 +4625,7 @@ let selectedImages = [];
       selectedPDFName = null;
       selectedPDFSize = null;
       selectedPDFStatus = null;
+      selectedPDFErrorReason = null;
       selectedPDFUploadPromise = null;
       selectedPDFPages = null;
       selectedPDFMetaPending = false;
@@ -4540,6 +4642,7 @@ let selectedImages = [];
       selectedPDFName = null;
       selectedPDFSize = null;
       selectedPDFStatus = null;
+      selectedPDFErrorReason = null;
       selectedPDFUploadPromise = null;
       selectedPDFPages = null;
       selectedPDFMetaPending = false;
