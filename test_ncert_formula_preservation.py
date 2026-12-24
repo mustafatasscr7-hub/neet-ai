@@ -355,6 +355,54 @@ def test_verifier_still_rejects_a_genuine_near_miss():
           detail=f"shown={shown} dropped={dropped}")
 
 
+# ---------------- 7f. New "_{...}"/"^{...}" marker notation (admin-ncert-content.html's paste-an-
+# -image feature) survives the quote verifier untouched -- it's already plain ASCII on both
+# sides (the stored source and a model's reproduction of it), so neither _normalize_ncert_quote_text
+# nor _locate_source_span needs any new mapping for it at all; this just confirms that's actually
+# true rather than assuming it. ----------------
+
+def test_verifier_matches_exact_marker_quote_verbatim():
+    print("\n7f. _verify_ncert_quotes: a quote containing a '_{...}'/'^{...}' marker matches byte-for-byte, no new mapping needed")
+    source_text = (
+        "The mole fraction of a solute is defined as x_{A} = (n_{A} / n_{A} + n_{B}) where n_{A} "
+        "and n_{B} are the number of moles of solute and solvent respectively in the mixture."
+    )
+    sections = [{"chapter": "Solutions", "heading": "2.1 Overview", "text": source_text}]
+    raw_block = '"x_{A} = (n_{A} / n_{A} + n_{B}) where n_{A} and n_{B} are the number of moles of solute and solvent respectively in the mixture."'
+    shown, dropped = server._verify_ncert_quotes(raw_block, sections)
+    check("a quote containing the marker verbatim is accepted, not dropped", len(shown) == 1 and len(dropped) == 0,
+          detail=f"shown={shown} dropped={dropped}")
+    if shown:
+        check("the marker survives into the shown (student-facing) quote exactly as stored",
+              "x_{A}" in shown[0]["quote"] and "n_{A}" in shown[0]["quote"] and "n_{B}" in shown[0]["quote"])
+
+
+def test_verifier_marker_case_and_whitespace_still_normalized():
+    print("\n7g. a marker quote with different case/whitespace around it still normalizes and matches, same as any other text")
+    source_text = (
+        "The fraction x_{A} is always written with capital letters inside the braces in this "
+        "chapter, for example x_{A} plus x_{B} equals one in every binary mixture discussed here."
+    )
+    sections = [{"chapter": "Solutions", "heading": "2.2 Mole Fraction", "text": source_text}]
+    # Different leading case and extra internal whitespace -- _normalize_ncert_quote_text already
+    # lowercases and collapses whitespace for every quote, marker or not; this confirms that path
+    # isn't skipped just because the quote happens to contain "_{...}".
+    raw_block = '"THE FRACTION x_{A}  IS always written with capital letters inside the braces in this chapter, for example x_{A} plus x_{B} equals one in every binary mixture discussed here."'
+    shown, dropped = server._verify_ncert_quotes(raw_block, sections)
+    check("case/whitespace differences around a marker are still tolerated", len(shown) == 1 and len(dropped) == 0,
+          detail=f"shown={shown} dropped={dropped}")
+
+
+def test_verifier_marker_mismatch_still_rejected():
+    print("\n7h. a marker quote that genuinely changed the subscript letter is still rejected, not loosened")
+    source_text = "The mole fraction x_{A} of the solute is always between zero and one in a real mixture."
+    sections = [{"chapter": "Solutions", "heading": "2.1 Overview", "text": source_text}]
+    raw_block = '"The mole fraction x_{B} of the solute is always between zero and one in a real mixture."'  # wrong letter
+    shown, dropped = server._verify_ncert_quotes(raw_block, sections)
+    check("a changed marker letter (x_{B} instead of x_{A}) is still rejected, not a false match",
+          len(shown) == 0 and len(dropped) == 1, detail=f"shown={shown} dropped={dropped}")
+
+
 # ---------------- 8. Same-size (text-rise-only) subscript/superscript geometry ----------------
 # A PDF subscript/superscript is not always drawn smaller -- some pipelines shift only the
 # baseline and leave the font size at the body size. These exercise that path specifically.
@@ -458,6 +506,9 @@ if __name__ == "__main__":
     test_verifier_matches_hyphen_quote_to_unicode_endash_figure_line()
     test_verifier_matches_ascii_quote_to_unicode_dual_half_arrow_source()
     test_verifier_still_rejects_a_genuine_near_miss()
+    test_verifier_matches_exact_marker_quote_verbatim()
+    test_verifier_marker_case_and_whitespace_still_normalized()
+    test_verifier_marker_mismatch_still_rejected()
     test_same_size_lowered_digit_converts_to_subscript()
     test_same_size_raised_sign_converts_to_superscript()
     test_same_size_digit_only_block_still_a_noop()

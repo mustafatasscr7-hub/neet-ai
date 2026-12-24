@@ -581,5 +581,53 @@ console.log('Smart typing -- stored output format unchanged for existing, alread
   }
 }
 
+console.log('Subscript/superscript markers -- "_{...}"/"^{...}" additive plain-text notation');
+{
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function render(s) { return FormulaFormat.renderMarkersHtml(s, esc); }
+
+  test('a subscript marker renders as a real <sub>', () => assert.strictEqual(render('n_{A}'), 'n<sub>A</sub>'));
+  test('a superscript marker renders as a real <sup>', () => assert.strictEqual(render('x^{B}'), 'x<sup>B</sup>'));
+  test('a multi-character marker body is kept whole, not split', () => assert.strictEqual(render('CH_{3}CH_{2}'), 'CH<sub>3</sub>CH<sub>2</sub>'));
+  test('plain text with no marker at all is escaped unchanged', () => assert.strictEqual(render('ordinary text'), 'ordinary text'));
+  test('surrounding text (including a leading "=") is still escaped around the marker', () =>
+    assert.strictEqual(render('= n_{A} + n_{B}'), '= n<sub>A</sub> + n<sub>B</sub>'));
+  test('HTML-significant characters inside the marker body are still escaped', () => assert.strictEqual(render('x_{<y>}'), 'x<sub>&lt;y&gt;</sub>'));
+  test('HTML-significant characters outside any marker are still escaped', () => assert.strictEqual(render('a < b_{C}'), 'a &lt; b<sub>C</sub>'));
+  test('a bare caret/underscore with no brace group is left as plain escaped text, not treated as a marker', () =>
+    assert.strictEqual(render('mass^2 and x_3'), 'mass^2 and x_3'));
+  test('an unclosed marker (no matching "}") is left as plain escaped text', () => assert.strictEqual(render('x_{A'), 'x_{A'));
+  test('empty/null input renders as an empty string, never throws', () => {
+    assert.strictEqual(render(''), '');
+    assert.strictEqual(render(null), '');
+    assert.strictEqual(render(undefined), '');
+  });
+  test('existing Unicode digit subscript convention is completely untouched (no overlap with the marker)', () =>
+    assert.strictEqual(render('H\u2082O and Ca\u00b2\u207a'), 'H\u2082O and Ca\u00b2\u207a'));
+  test('a marker can sit inside a fraction operand exactly like the task\'s own example', () => {
+    const blocks = FormulaFormat.parsePreview('= (n_{A} / n_{A} + n_{B})');
+    assert.deepStrictEqual(blocks[0].runs, [
+      { type: 'text', value: '= ' },
+      { type: 'fraction', num: 'n_{A}', den: 'n_{A} + n_{B}' },
+    ]);
+    assert.strictEqual(render(blocks[0].runs[1].num), 'n<sub>A</sub>');
+    assert.strictEqual(render(blocks[0].runs[1].den), 'n<sub>A</sub> + n<sub>B</sub>');
+  });
+  test('a fraction operand with a word containing spaces and a period is still detected as a fraction (multi-term numerator/denominator)', () => {
+    const blocks = FormulaFormat.parsePreview('(No. of moles of X / No. of moles of solution)');
+    assert.deepStrictEqual(blocks[0].runs, [
+      { type: 'fraction', num: 'No. of moles of X', den: 'No. of moles of solution' },
+    ]);
+  });
+
+  function types(s) { return FormulaFormat.checkSectionIssues(s).map(x => x.type); }
+  test('a valid "_{...}" marker is never flagged as a leftover raw_marker', () => assert(!types('n_{A} + n_{B}').includes('raw_marker')));
+  test('a valid "^{...}" marker is never flagged as a leftover raw_marker', () => assert(!types('x^{B} here').includes('raw_marker')));
+  test('a marker fraction with no other issues is completely clean', () => assert.deepStrictEqual(types('= (n_{A} / n_{A} + n_{B})'), []));
+  test('an ordinary leftover caret (not a marker -- no brace right after it) is still flagged', () => assert(types('mass^2 unconverted').includes('raw_marker')));
+  test('an ordinary leftover underscore (not a marker) is still flagged', () => assert(types('( _ / 4)').includes('raw_marker')));
+  test('an incomplete marker (missing closing brace) is still flagged', () => assert(types('x_{A unfinished').includes('raw_marker')));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

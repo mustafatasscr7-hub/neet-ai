@@ -4971,9 +4971,29 @@ let selectedImages = [];
     // versions), plain incrementing counter rather than Math.random() so it's deterministic.
     const NCERT_CARD_VISIBLE = 5;
     let _ncertCardSeq = 0;
+    // Converts a stored "_{...}"/"^{...}" marker (admin-ncert-content.html's own additive
+    // subscript/superscript notation, for content a Unicode digit glyph can't cover -- a capital
+    // letter, most non-digit content) into a real <sub>/<sup>, escaping everything else exactly
+    // like escapeHtml already does. A small, independent duplicate of formula-format.js's own
+    // ffRenderMarkersHtml -- chat.html doesn't load that admin-only file, and this is the one
+    // place a verbatim NCERT quote (never a formula-format.js-managed text box) reaches a
+    // student, so it needs the same marker-to-HTML conversion kept in sync here by hand.
+    function renderNcertMarkersHtml(text) {
+      const re = /([_^])\{([^{}\n]+)\}/g;
+      let out = '', last = 0, m;
+      while ((m = re.exec(text))) {
+        out += escapeHtml(text.slice(last, m.index));
+        const tag = m[1] === '_' ? 'sub' : 'sup';
+        out += '<' + tag + '>' + escapeHtml(m[2]) + '</' + tag + '>';
+        last = m.index + m[0].length;
+      }
+      out += escapeHtml(text.slice(last));
+      return out;
+    }
+
     function renderNcertSectionsCardHtml(quotes) {
       if (!quotes || !quotes.length) return '';
-      const quoteHtml = q => `<div class="ncert-sections-card-quote">&ldquo;${escapeHtml(q.quote || '')}&rdquo;</div>`;
+      const quoteHtml = q => `<div class="ncert-sections-card-quote">&ldquo;${renderNcertMarkersHtml(q.quote || '')}&rdquo;</div>`;
       const citationHtml = c => `<div class="ncert-sections-card-citation">${escapeHtml(c)}</div>`;
       // Groups consecutive quotes sharing the same citation so the source shows once above the
       // group instead of repeating after every quote. A run-based group (rather than a full

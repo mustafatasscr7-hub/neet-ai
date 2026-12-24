@@ -242,6 +242,30 @@
   .fk-frac-modal-preview .fk-frac-popup-preview { font-size: 18px; margin: 0; }
   .fk-frac-modal-hint { font-size: 11px; color: #666; text-align: center; }
 
+  /* Paste-a-formula-image dialog -- see fkOpenFormulaImageDialog()/fkImgConfirmInsert() in
+     script. Same dark-modal language as the fraction pop-up just above (same overlay/blue
+     accent/z-index), sized wider for its three columns: the pasted image, an editable text box,
+     and the same stacked-fraction preview renderPreviewBlocksHtml/alignPreviewFractions use for
+     the section box itself, so what the admin sees here matches what they'll get once inserted. */
+  .fk-img-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 3000; display: none; align-items: center; justify-content: center; }
+  .fk-img-overlay.open { display: flex; }
+  .fk-img-modal { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 14px; padding: 20px; width: 860px; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); overflow: auto; box-shadow: 0 12px 32px rgba(0,0,0,0.5); font-family: 'Inter', sans-serif; }
+  .fk-img-modal-title { font-size: 13px; font-weight: 600; color: #ececec; margin-bottom: 12px; }
+  .fk-img-modal-body { display: flex; gap: 14px; }
+  .fk-img-modal-col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
+  .fk-img-modal-col-label { font-size: 11px; color: #999; margin-bottom: 4px; }
+  .fk-img-modal-image { flex: 1; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 8px; display: flex; align-items: center; justify-content: center; min-height: 220px; max-height: 360px; overflow: auto; }
+  .fk-img-modal-image img { max-width: 100%; max-height: 340px; object-fit: contain; }
+  .fk-img-modal-text { flex: 1; display: flex; }
+  .fk-img-modal-text textarea { flex: 1; width: 100%; box-sizing: border-box; min-height: 220px; max-height: 360px; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 8px 10px; color: #ececec; font-size: 13px; font-family: inherit; outline: none; resize: vertical; }
+  .fk-img-modal-text textarea:focus { border-color: #4f8ef7; }
+  .fk-img-modal-text textarea:disabled { color: #777; }
+  .fk-img-modal-preview { flex: 1; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 10px; min-height: 220px; max-height: 360px; overflow: auto; font-size: 13px; color: #ececec; }
+  .fk-img-uncertain { background: rgba(79,142,247,0.22); border-radius: 3px; padding: 0 2px; }
+  .fk-img-modal-notice { display: flex; align-items: center; gap: 10px; padding: 8px 12px; margin-top: 14px; border-radius: 10px; background: rgba(239,68,68,0.10); border: 1px solid rgba(239,68,68,0.28); color: #e29b9b; font-family: 'Inter', sans-serif; font-size: 12.5px; line-height: 1.4; }
+  .fk-img-modal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 14px; }
+  .fk-img-modal-actions .fk-img-insert-anyway { font-size: 12px; color: #999; display: flex; align-items: center; gap: 6px; margin-right: auto; }
+
   /* Tidy-all-sections + Chapter-check tools, shared by the loaded-chapter detail, the manual
      "New chapter" editor and the upload preview -- see renderSectionToolsBar() in script. */
   .section-tools-bar { padding: 8px 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; border-bottom: 1px solid #1a1a1a; }
@@ -284,6 +308,36 @@
     </div>
     <div class="fk-frac-modal-preview" id="fkFracPreview"></div>
     <div class="fk-frac-modal-hint">Tab between fields. Enter inserts. Esc cancels.</div>
+  </div>
+</div>
+
+<div class="fk-img-overlay" id="fkImgOverlay" onmousedown="if (event.target === this) fkImgCancel();">
+  <div class="fk-img-modal" role="dialog" aria-label="Paste formula from image">
+    <div class="fk-img-modal-title">Formula from image</div>
+    <div class="fk-img-modal-body">
+      <div class="fk-img-modal-col">
+        <div class="fk-img-modal-col-label">Image</div>
+        <div class="fk-img-modal-image"><img id="fkImgPreviewImg" alt="Pasted formula"/></div>
+      </div>
+      <div class="fk-img-modal-col">
+        <div class="fk-img-modal-col-label">Text</div>
+        <div class="fk-img-modal-text">
+          <textarea id="fkImgTextInput" autocomplete="off" spellcheck="false" oninput="fkImgUpdatePreview()" onkeydown="fkImgTextKeydown(event)"></textarea>
+        </div>
+      </div>
+      <div class="fk-img-modal-col">
+        <div class="fk-img-modal-col-label">Preview</div>
+        <div class="fk-img-modal-preview" id="fkImgPreview"></div>
+      </div>
+    </div>
+    <div class="fk-img-modal-notice" id="fkImgNotice" style="display:none;"></div>
+    <div class="fk-img-modal-actions">
+      <label class="fk-img-insert-anyway">
+        <input type="checkbox" id="fkImgInsertAnyway" onchange="fkImgUpdateInsertState()"/> Insert anyway
+      </label>
+      <button type="button" class="action-btn" onclick="fkImgCancel()">Cancel</button>
+      <button type="button" class="primary-btn" id="fkImgInsertBtn" onclick="fkImgConfirmInsert()" disabled>Insert</button>
+    </div>
   </div>
 </div>
 
@@ -903,6 +957,17 @@
   function fkPaste(targetId, e) {
     const el = document.getElementById(targetId);
     if (!el || !e.clipboardData) return;
+    // Checked BEFORE the plain-text path below: a clipboard image with no text representation
+    // at all makes getData('text/plain') return '' (not null), which the old code below would
+    // have happily "pasted" as an empty, silent no-op -- this must intercept it first instead.
+    // See fkOpenFormulaImageDialog's own comment for what happens next; a normal text paste
+    // (the common case) falls straight through to the unchanged code below, untouched.
+    const imageFile = fkGetClipboardImageFile(e.clipboardData);
+    if (imageFile) {
+      e.preventDefault();
+      fkOpenFormulaImageDialog(targetId, imageFile);
+      return;
+    }
     const raw = e.clipboardData.getData('text/plain');
     if (raw == null) return;
     e.preventDefault();
@@ -964,8 +1029,9 @@
     const num = numEl ? numEl.value : '';
     const den = denEl ? denEl.value : '';
     preview.innerHTML = `<span class="ncert-preview-frac fk-frac-popup-preview">` +
-      `<span class="ncert-preview-frac-num">${escapeHtml(num) || '&nbsp;'}</span>` +
-      `<span class="ncert-preview-frac-den">${escapeHtml(den) || '&nbsp;'}</span></span>`;
+      `<span class="ncert-preview-frac-num">${FormulaFormat.renderMarkersHtml(num, escapeHtml) || '&nbsp;'}</span>` +
+      `<span class="ncert-preview-frac-den">${FormulaFormat.renderMarkersHtml(den, escapeHtml) || '&nbsp;'}</span></span>`;
+    alignPreviewFractions(preview);
   }
 
   // fkSmartTypingOnInput already works on any element shaped like a text field (value,
@@ -996,6 +1062,191 @@
     const el = document.getElementById(state.targetId);
     if (!el) return;
     const insertText = `(${num} / ${den})`;
+    el.focus();
+    el.setSelectionRange(state.start, state.end);
+    fkInsertAtCaret(el, insertText);
+    const caretPos = state.start + insertText.length;
+    el.setSelectionRange(caretPos, caretPos);
+  }
+
+  // ---------------- Formula from image ----------------
+  // Pastes (Ctrl+V) or drags-and-drops a screenshot of a book formula into a section box and
+  // gets back this editor's own stored plain-text format, with no manual typing -- a small
+  // review dialog (image left, editable text middle, the same stacked-fraction preview the
+  // section box's own live preview uses on the right) stands between the model's raw output and
+  // the box, so nothing lands there unreviewed. Same insert path as the fraction pop-up just
+  // above (fkInsertAtCaret, landing on the section box's own native undo/Ctrl+Z stack) -- never
+  // a separate, parallel insertion mechanism. Cancel (Esc, the Cancel button, or clicking outside
+  // the modal) touches nothing; the section box is never written to until Insert is pressed.
+  let _fkImgState = null; // { targetId, start, end } of the selection being replaced, or null when closed
+
+  function fkGetClipboardImageFile(clipboardData) {
+    const items = clipboardData && clipboardData.items;
+    if (!items) return null;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type && items[i].type.indexOf('image/') === 0) {
+        const f = items[i].getAsFile();
+        if (f) return f;
+      }
+    }
+    return null;
+  }
+
+  // Only ever preventDefault when an image is actually found -- an ordinary text/file drop onto
+  // the section box must keep working exactly as the browser's own native drop already handles
+  // it today; this is purely additive, the same rule fkPaste's own image check below follows.
+  function fkDragOverSection(e) {
+    if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault();
+  }
+  function fkDropSection(targetId, e) {
+    const files = e.dataTransfer ? Array.from(e.dataTransfer.files || []) : [];
+    const imageFile = files.find(f => f.type && f.type.indexOf('image/') === 0);
+    if (!imageFile) return;
+    e.preventDefault();
+    fkOpenFormulaImageDialog(targetId, imageFile);
+  }
+
+  function fkOpenFormulaImageDialog(targetId, file) {
+    const el = document.getElementById(targetId);
+    const overlay = document.getElementById('fkImgOverlay');
+    if (!el || !overlay) return;
+    _fkImgState = { targetId, start: el.selectionStart, end: el.selectionEnd };
+    const textEl = document.getElementById('fkImgTextInput');
+    const anywayCb = document.getElementById('fkImgInsertAnyway');
+    textEl.value = '';
+    textEl.disabled = false;
+    anywayCb.checked = false;
+    document.getElementById('fkImgNotice').style.display = 'none';
+    overlay.classList.add('open');
+    fkImgUpdatePreview();
+    const reader = new FileReader();
+    reader.onload = () => {
+      document.getElementById('fkImgPreviewImg').src = reader.result;
+      fkRunFormulaFromImage(reader.result.split(',')[1]);
+    };
+    reader.onerror = () => fkImgShowNotice('Could not read this image file.');
+    reader.readAsDataURL(file);
+  }
+
+  async function fkRunFormulaFromImage(base64) {
+    const textEl = document.getElementById('fkImgTextInput');
+    textEl.disabled = true;
+    textEl.value = 'Reading image...';
+    document.getElementById('fkImgNotice').style.display = 'none';
+    fkImgUpdatePreview();
+    let data;
+    try {
+      const res = await fetch(`${API_BASE}/admin/ncert-formula-from-image`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ data: base64 }),
+      });
+      data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        textEl.disabled = false;
+        textEl.value = '';
+        fkImgShowNotice(data.error || 'Something went wrong reading this image. Try again.');
+        fkImgUpdatePreview();
+        return;
+      }
+    } catch (e) {
+      textEl.disabled = false;
+      textEl.value = '';
+      fkImgShowNotice('Could not reach the server. Try again.');
+      fkImgUpdatePreview();
+      return;
+    }
+    // The same normalizers the editor already applies elsewhere (Tidy equations, the fraction-
+    // paste converter) -- never anything that changes a word, per their own existing contract
+    // (see formula-format.js's own header). Run here, not server-side, since they're the exact
+    // same client-side functions every other paste/typing path in this file already uses.
+    let text = FormulaFormat.convertFractions(data.text || '').text;
+    text = FormulaFormat.tidyEquations(text).text;
+    textEl.disabled = false;
+    textEl.value = text;
+    fkImgUpdatePreview();
+  }
+
+  function fkImgShowNotice(msg) {
+    const notice = document.getElementById('fkImgNotice');
+    notice.textContent = msg;
+    notice.style.display = 'flex';
+  }
+
+  // Mirrors renderPreviewBlocksHtml exactly, with one addition: a "[?...?]" uncertain span (see
+  // the model's own prompt in server.py) is highlighted instead of shown as plain bracketed
+  // text, so the admin can actually SEE what needs a second look rather than hunting for "[?" in
+  // a wall of text. Never stored with this highlight -- only ever rendered here, in this dialog's
+  // own preview; what lands in the section box (fkImgConfirmInsert) is always the plain text
+  // from the textarea, "[?...?]" markers included verbatim until the admin edits them out.
+  function fkImgEscapeWithUncertain(s) {
+    const re = /\[\?([^\[\]]*?)\?\]/g;
+    let out = '', last = 0, m;
+    while ((m = re.exec(s))) {
+      out += FormulaFormat.renderMarkersHtml(s.slice(last, m.index), escapeHtml);
+      out += '<span class="fk-img-uncertain">' + FormulaFormat.renderMarkersHtml(m[1], escapeHtml) + '</span>';
+      last = m.index + m[0].length;
+    }
+    out += FormulaFormat.renderMarkersHtml(s.slice(last), escapeHtml);
+    return out;
+  }
+
+  function fkImgRenderPreview(text) {
+    const blocks = FormulaFormat.parsePreview(text || '');
+    return blocks.map(block => {
+      if (block.type === 'table') {
+        const rowsHtml = block.rows.map(cells => `<tr>${cells.map(c => `<td>${fkImgEscapeWithUncertain(c)}</td>`).join('')}</tr>`).join('');
+        return `<table class="ncert-preview-table">${rowsHtml}</table>`;
+      }
+      const runsHtml = block.runs.map(run => run.type === 'fraction'
+        ? `<span class="ncert-preview-frac"><span class="ncert-preview-frac-num">${fkImgEscapeWithUncertain(run.num)}</span><span class="ncert-preview-frac-den">${fkImgEscapeWithUncertain(run.den)}</span></span>`
+        : fkImgEscapeWithUncertain(run.value)
+      ).join('');
+      return `<div class="ncert-preview-line">${runsHtml || '&nbsp;'}</div>`;
+    }).join('');
+  }
+
+  function fkImgHasUncertain(text) {
+    return /\[\?[^\[\]]*\?\]/.test(text || '');
+  }
+
+  function fkImgUpdatePreview() {
+    const textEl = document.getElementById('fkImgTextInput');
+    const preview = document.getElementById('fkImgPreview');
+    preview.innerHTML = fkImgRenderPreview(textEl.value);
+    alignPreviewFractions(preview);
+    fkImgUpdateInsertState();
+  }
+
+  function fkImgUpdateInsertState() {
+    const textEl = document.getElementById('fkImgTextInput');
+    const insertBtn = document.getElementById('fkImgInsertBtn');
+    const anywayCb = document.getElementById('fkImgInsertAnyway');
+    const hasText = !textEl.disabled && !!textEl.value.trim();
+    const blocked = fkImgHasUncertain(textEl.value) && !anywayCb.checked;
+    insertBtn.disabled = !hasText || blocked;
+  }
+
+  function fkImgCancel() {
+    document.getElementById('fkImgOverlay').classList.remove('open');
+    _fkImgState = null;
+  }
+
+  // Same input-level Escape pattern the fraction pop-up's own fields already use
+  // (fkFracFieldKeydown) -- never a document-level listener, which would fire for every
+  // keystroke on the whole page for the dialog's entire lifetime just to catch the rare Escape.
+  function fkImgTextKeydown(e) {
+    if (e.key === 'Escape') { e.preventDefault(); fkImgCancel(); }
+  }
+
+  function fkImgConfirmInsert() {
+    const state = _fkImgState;
+    const textEl = document.getElementById('fkImgTextInput');
+    if (!state || document.getElementById('fkImgInsertBtn').disabled) return;
+    const insertText = textEl.value;
+    fkImgCancel();
+    const el = document.getElementById(state.targetId);
+    if (!el || !insertText) return;
     el.focus();
     el.setSelectionRange(state.start, state.end);
     fkInsertAtCaret(el, insertText);
@@ -1185,19 +1436,72 @@
     try { localStorage.setItem(PREVIEW_OPEN_KEY, open ? '1' : '0'); } catch (e) { /* no persistence */ }
   }
 
+  // escapeHtml(...) below is now FormulaFormat.renderMarkersHtml(..., escapeHtml) everywhere
+  // stored text reaches this markup -- same escaping, plus turning a "_{...}"/"^{...}" marker
+  // into a real <sub>/<sup> (there is no Unicode subscript glyph for a capital letter, unlike
+  // the digit case ffParsePreview's own header comment already covers).
   function renderPreviewBlocksHtml(text) {
     const blocks = FormulaFormat.parsePreview(text || '');
     return blocks.map(block => {
       if (block.type === 'table') {
-        const rowsHtml = block.rows.map(cells => `<tr>${cells.map(c => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`).join('');
+        const rowsHtml = block.rows.map(cells => `<tr>${cells.map(c => `<td>${FormulaFormat.renderMarkersHtml(c, escapeHtml)}</td>`).join('')}</tr>`).join('');
         return `<table class="ncert-preview-table">${rowsHtml}</table>`;
       }
       const runsHtml = block.runs.map(run => run.type === 'fraction'
-        ? `<span class="ncert-preview-frac"><span class="ncert-preview-frac-num">${escapeHtml(run.num)}</span><span class="ncert-preview-frac-den">${escapeHtml(run.den)}</span></span>`
-        : escapeHtml(run.value)
+        ? `<span class="ncert-preview-frac"><span class="ncert-preview-frac-num">${FormulaFormat.renderMarkersHtml(run.num, escapeHtml)}</span><span class="ncert-preview-frac-den">${FormulaFormat.renderMarkersHtml(run.den, escapeHtml)}</span></span>`
+        : FormulaFormat.renderMarkersHtml(run.value, escapeHtml)
       ).join('');
       return `<div class="ncert-preview-line">${runsHtml || '&nbsp;'}</div>`;
     }).join('');
+  }
+
+  // Precisely centers each ".ncert-preview-frac" span's BAR (the numerator's own border-bottom)
+  // on its surrounding text's visual middle, the way a printed book lines up "=" or a leading
+  // variable against a stacked fraction -- vertical-align:middle alone (the CSS default this
+  // class already has) only lands on the bar when the numerator and denominator happen to render
+  // the same height, which breaks the moment either one wraps onto more than one line (a
+  // multi-word operand with spaces/periods, several terms like "n_{A} + n_{B}"). The one part of
+  // this whole feature that genuinely needs the DOM (real rendered pixel positions), so it stays
+  // out of formula-format.js's otherwise pure, DOM-free parse/render functions and runs here
+  // instead, once per fraction right after the markup lands.
+  //
+  // vertical-align itself turned out to be the wrong tool here even for a one-off correction:
+  // confirmed live that past a certain offset it stops moving the fraction linearly at all (the
+  // shared line box's own height/baseline recalculates around it, non-linearly, once the box is
+  // pushed far enough) -- so no fixed formula built on it can be trusted for every numerator/
+  // denominator shape. position:relative + top is what this uses instead: a purely visual,
+  // post-layout offset that never feeds back into the line box, so it moves the bar by EXACTLY
+  // the pixel amount requested, every time, regardless of content.
+  //
+  // The target position itself is measured, not computed from font metrics (canvas measureText
+  // on an "=" character was tried first and tracked a small but real, consistent few-px offset
+  // from how that same character actually renders in the DOM -- confirmed live): a throwaway,
+  // invisible "=" text node is inserted right next to the fraction, its own rendered vertical
+  // center read via Range.getBoundingClientRect(), then immediately removed. That center IS
+  // exactly where a real "=" on this same line, in this same font, would sit -- confirmed
+  // pixel-exact (0px average error) against a real adjacent "=" across every operand shape this
+  // was tested with (short/long, single/multi-word, with and without a leading "=").
+  function alignPreviewFractions(container) {
+    // Guards a non-DOM-like container (none in production -- only test-ncert-formula-keyboard.js's
+    // own minimal vm-extracted fake elements, which have no querySelectorAll/getBoundingClientRect
+    // at all) rather than throwing -- this function's whole job needs real layout, so there is
+    // nothing useful it could do there anyway; skipping it changes nothing that test exercises.
+    if (!container || typeof container.querySelectorAll !== 'function') return;
+    const fracs = container.querySelectorAll('.ncert-preview-frac');
+    fracs.forEach(frac => {
+      const num = frac.querySelector('.ncert-preview-frac-num');
+      if (!num || !frac.parentNode) return;
+      const barY = num.getBoundingClientRect().bottom;
+      const probe = document.createTextNode('=');
+      frac.parentNode.insertBefore(probe, frac.nextSibling);
+      const probeRange = document.createRange();
+      probeRange.selectNodeContents(probe);
+      const probeRect = probeRange.getBoundingClientRect();
+      probe.remove();
+      const targetBarY = (probeRect.top + probeRect.bottom) / 2;
+      frac.style.position = 'relative';
+      frac.style.top = (targetBarY - barY) + 'px';
+    });
   }
 
   function updatePreviewNow(textId) {
@@ -1205,6 +1509,7 @@
     const ta = document.getElementById(textId);
     if (!panel || !ta) return;
     panel.innerHTML = renderPreviewBlocksHtml(ta.value);
+    alignPreviewFractions(panel);
   }
 
   function schedulePreviewUpdate(textId) {
@@ -1501,6 +1806,10 @@
     html += addSectionRow(sections.length);
     html += bottomBar;
     container.innerHTML = html;
+    // Covers every preview panel open-by-default on this initial render (updatePreviewNow's own
+    // call covers every later debounced re-render as the admin types) -- see
+    // alignPreviewFractions' own comment for what this actually does.
+    alignPreviewFractions(container);
   }
 
   function renderSectionEditorForm(containerId, i, s) {
@@ -1526,7 +1835,7 @@
       <input type="text" id="${headingId}" value="${escapeAttr(s.heading)}"${headingOninput}/>
       ${renderFormulaKeyboardPanel(headingId, 'symbols')}
       ${renderFormulaKeyboardButton(textId, true)}
-      <textarea id="${textId}" oninput="${textOninput}" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)">${escapeHtml(s.text)}</textarea>
+      <textarea id="${textId}" oninput="${textOninput}" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)" ondragover="fkDragOverSection(event)" ondrop="fkDropSection('${textId}', event)">${escapeHtml(s.text)}</textarea>
       ${renderFormulaKeyboardPanel(textId, 'full')}
       ${renderPreviewToggle(textId)}
       ${renderPreviewPanel(textId, s.text)}
@@ -1768,7 +2077,7 @@
           <input type="text" id="${headingId}" placeholder="Heading, e.g. 6.1.4 New Topic"/>
           ${renderFormulaKeyboardPanel(headingId, 'symbols')}
           ${renderFormulaKeyboardButton(textId, true)}
-          <textarea id="${textId}" placeholder="Section text" oninput="fkSmartTypingOnInput('${textId}', event); updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)"></textarea>
+          <textarea id="${textId}" placeholder="Section text" oninput="fkSmartTypingOnInput('${textId}', event); updateInsertWc('${containerId}')" onkeydown="fkKeydown('${textId}', event)" onpaste="fkPaste('${textId}', event)" ondragover="fkDragOverSection(event)" ondrop="fkDropSection('${textId}', event)"></textarea>
           ${renderFormulaKeyboardPanel(textId, 'full')}
           ${renderPreviewToggle(textId)}
           ${renderPreviewPanel(textId, '')}

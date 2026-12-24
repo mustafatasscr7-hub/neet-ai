@@ -681,8 +681,13 @@ function ffCheckSectionIssues(text) {
 
   // A literal ASCII '^' or '_' surviving in the final text is always a leftover marker -- every
   // legitimate use (caret exponents, the fraction-insert template's placeholders) is meant to be
-  // typed over or converted away before saving, never stored as-is.
-  var markerRe = /[\^_]/g, mkm;
+  // typed over or converted away before saving, never stored as-is. The negative lookahead
+  // excludes the one STORED (not transient) marker shape, "_{...}"/"^{...}" (FF_MARKER_RE,
+  // ffRenderMarkersHtml's own) -- that one is deliberately additive and kept in the final text
+  // forever, rendered as real sub/superscript wherever a person sees it, so it must never be
+  // flagged here as leftover cleanup the admin forgot to finish. A bare "^"/"_" with no matching
+  // "{...}" right after it (an incomplete/malformed marker, or any other stray use) still is.
+  var markerRe = /[\^_](?!\{[^{}\n]+\})/g, mkm;
   while ((mkm = markerRe.exec(text))) {
     issues.push({ type: 'raw_marker', message: 'Leftover "' + mkm[0] + '" marker', offset: mkm.index, length: 1 });
   }
@@ -705,6 +710,43 @@ function ffCheckSectionIssues(text) {
   return issues;
 }
 
+// ---------------- Subscript/superscript markers ----------------
+// Additive, plain-text-stored markers for a subscript/superscript this module's existing Unicode
+// digit maps (FF_SUB_DIGIT_MAP/FF_SUP_DIGIT_MAP) can't cover -- there is no Unicode subscript
+// form for a capital letter (or most non-digit content), so "n_{A}"/"x^{B}" store the admin's
+// intent as plain ASCII instead, exactly like a formula's own "(a / b)" fraction notation already
+// does. One or more characters inside the braces, no nested braces and never spanning a newline
+// (a multi-line selection was never meant to become one sub/superscript). Purely additive: every
+// existing convention (Unicode subscript digits, caret superscripts, H2O-style molecular
+// formulas) is completely untouched by this -- the two systems simply never overlap, since
+// FF_MARKER_RE only ever matches the new "_{...}"/"^{...}" shape, never a bare digit or caret.
+var FF_MARKER_RE = /([_^])\{([^{}\n]+)\}/g;
+
+// Renders `text` as HTML, converting every "_{...}"/"^{...}" marker into a real <sub>/<sup>
+// element and escaping everything else (markers included) through `escapeFn` -- the caller's own
+// HTML-escaper, since this module deliberately owns no DOM/HTML-escaping logic of its own (see
+// ffParsePreview's own "plain text only, never HTML" contract, which this extends rather than
+// breaks: the caller still builds every byte of the final markup, this just tells it where the
+// sub/sup boundaries are). Used by every renderer of stored section text that shows it to a
+// person -- admin-ncert-content.html's live preview panel and fraction pop-up preview, and
+// chat.html's own "From NCERT" quote card (a small, independently-escaping duplicate there, since
+// chat.html doesn't load this file) -- never for text that only ever reaches the AI model, which
+// is sent with the marker untouched (see this module's header for why: the marker is plain ASCII
+// either way, so a model asked to quote it verbatim has nothing to round-trip-corrupt).
+function ffRenderMarkersHtml(text, escapeFn) {
+  text = text == null ? '' : String(text);
+  var re = new RegExp(FF_MARKER_RE.source, 'g');
+  var out = '', last = 0, m;
+  while ((m = re.exec(text))) {
+    out += escapeFn(text.slice(last, m.index));
+    var tag = m[1] === '_' ? 'sub' : 'sup';
+    out += '<' + tag + '>' + escapeFn(m[2]) + '</' + tag + '>';
+    last = m.index + m[0].length;
+  }
+  out += escapeFn(text.slice(last));
+  return out;
+}
+
 // ---------------- Live preview parsing ----------------
 // Pure, DOM-free parse of one section's text into display blocks: a run of consecutive lines
 // containing " | " becomes a 'table' block (rows of trimmed cells); every other line becomes a
@@ -714,7 +756,9 @@ function ffCheckSectionIssues(text) {
 // never HTML" contract intact. Detection here is deliberately more lenient than
 // ffCheckSectionIssues/ffConvertFractions (optional spaces around the slash, since this is
 // read-only display and can never alter the stored text) -- it is fine to show a fraction visual
-// slightly before the admin has finished typing the canonical "(a / b)" spacing.
+// slightly before the admin has finished typing the canonical "(a / b)" spacing. A fraction's own
+// num/den text can itself contain a "_{...}"/"^{...}" marker (e.g. "(n_{A} / n_{A} + n_{B})") --
+// ffRenderMarkersHtml, not this function, is what turns that into real sub/superscript HTML.
 function ffPreviewLineRuns(line) {
   var runs = [];
   var re = /\([ \t]*([^()\n/]+?)[ \t]*\/[ \t]*([^()\n/]+?)[ \t]*\)/g;
@@ -892,6 +936,7 @@ var FormulaFormat = {
   tidyEquations: ffTidyEquations,
   checkSectionIssues: ffCheckSectionIssues,
   parsePreview: ffParsePreview,
+  renderMarkersHtml: ffRenderMarkersHtml,
   smartTypingTransform: ffSmartTypingTransform,
   ARROWS: FF_ARROWS,
   SYMBOLS: FF_SYMBOLS,

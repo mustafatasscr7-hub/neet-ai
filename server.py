@@ -362,6 +362,10 @@ _BODY_SIZE_OVERRIDES = {
     # hand-typed chapter's sections in one plain-JSON body, same shape/size as the /apply stateless
     # fallback above, so it gets the same cap.
     "/admin/ncert-content/chapter/create": 3 * 1024 * 1024,
+    # /admin/ncert-formula-from-image -> one pasted PNG/JPEG screenshot of a book formula, capped
+    # at MAX_NCERT_FORMULA_IMAGE_BYTES (2 MB decoded) -> ~2.7 MB raw body for base64's ~4/3
+    # inflation, plus slack for the JSON envelope itself.
+    "/admin/ncert-formula-from-image": 3 * 1024 * 1024,
 }
 
 def _max_body_bytes_for_path(path: str) -> int:
@@ -20985,6 +20989,94 @@ async def admin_ncert_content_verify_mark_ok(request: Request, _: None = Depends
         print(f"ADMIN NCERT CONTENT VERIFY MARK OK ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
     return {"ok": True}
+
+# Lets an admin paste a screenshot of a book formula straight into a section text box instead of
+# hand-typing it -- see admin-ncert-content.html's own paste/drop handler, which sends the image
+# here, shows the transcribed text in a small review dialog, then inserts it through the
+# existing undoable fkInsertAtCaret path exactly like any other typed/pasted text. Admin-only
+# (verify_admin, never verify_admin_or_contractor_pdf -- CONTRACTOR_PDF_KEY must not work here),
+# rate-limited, and deliberately stateless: the image is decoded only long enough to validate and
+# forward it to Gemini, never written to Storage or any table, and nothing about it or the
+# transcribed text is ever logged beyond their lengths (see the one print below).
+MAX_NCERT_FORMULA_IMAGE_BYTES = 2 * 1024 * 1024
+
+# Wraps exactly one uncertain span in the model's own output -- see the prompt below for why this
+# convention exists (never guess silently) and admin-ncert-content.html's own dialog for how the
+# spans this finds get highlighted and used to gate the Insert button.
+_NCERT_FORMULA_UNCERTAIN_RE = re.compile(r"\[\?(.*?)\?\]", re.S)
+
+_NCERT_FORMULA_IMAGE_PROMPT = """Transcribe the mathematical or chemical equation/formula shown in this image EXACTLY as written. Do not solve it, do not simplify it, do not evaluate it, do not explain it, do not add any commentary of your own -- only transcribe what is actually printed in the image.
+
+Use exactly this stored plain-text format -- the same one this content editor already stores and renders:
+- A fraction is written as "(numerator / denominator)" -- exactly one space on each side of the slash, and never a nested slash inside either side. If a numerator or denominator has more than one term (e.g. a sum), write every term as ordinary plain text inside that same slot, e.g. "(n_{A} / n_{A} + n_{B})".
+- For a subscript or superscript that is a single digit (0-9) or a bare + or - sign, use the real Unicode subscript/superscript character (e.g. "H2O" is written "H\u2082O", "Ca2+" is written "Ca\u00b2\u207a") -- never the marker below for these. For anything else that needs a subscript or superscript (a capital letter, a word, anything with no Unicode subscript/superscript form), use the plain-text marker "_{...}" for a subscript and "^{...}" for a superscript, e.g. "n_{A}", "x^{B}".
+- A leading "=" sign, or any other short label that appears before a fraction in the image (a variable, a word), is kept as ordinary text immediately before the fraction, exactly as shown.
+- Every word stays a normal word -- never translate, abbreviate, or expand it.
+- Exactly one line of text for each visually distinct line in the image -- never merge two displayed lines into one, never split one displayed line into two.
+- An arrow or symbol (reaction arrows, x used as multiply, a degree sign, +/- etc.) is written as the real character this convention already uses for it (e.g. "\u2192" not "->", "\u00d7" not "x", "\u00b0" not "deg") -- never the raw ASCII trigger.
+
+If any single part of the image is blurry, ambiguous, cut off, or you are not genuinely certain of it, wrap ONLY that part in "[?" and "?]", for example "[?NAD?]" if you cannot be fully sure a word is "NAD". Never guess silently and present a guess as certain -- when in doubt, mark it. Leave every part you ARE certain of outside the brackets, written normally.
+
+Return ONLY the transcribed text, nothing else -- no preamble, no markdown code fences, no explanation of what you did."""
+
+@app.post("/admin/ncert-formula-from-image")
+async def admin_ncert_formula_from_image(request: Request, _: None = Depends(verify_admin), __: None = Depends(rate_limit(20, 300, by="ip"))):
+    try:
+        body = await request.json()
+    except Exception:
+        return {"error": "Invalid request body."}
+    data = body.get("data")
+    if not data or not isinstance(data, str):
+        return {"error": "No image data was provided."}
+    try:
+        image_bytes = base64.b64decode(data)
+    except Exception:
+        return {"error": "Could not decode image data."}
+    if len(image_bytes) > MAX_NCERT_FORMULA_IMAGE_BYTES:
+        return {"error": "Image too large (max 2 MB)."}
+
+    # Same Pillow decode/validate/re-encode _chat_image_upload already relies on (see its own
+    # comment) -- actually opening and fully decoding the bytes is the real type check, not
+    # whatever the client claims; re-encoding through Pillow also strips anything a crafted file
+    # smuggled in beyond real pixel data. PNG/JPEG only, per this endpoint's own spec -- WEBP/GIF
+    # (which that shared helper also accepts for chat attachments) are rejected here.
+    file_bytes, ext, media_type, error = await asyncio.to_thread(_process_chat_image_sync, image_bytes)
+    if error:
+        return {"error": error}
+    if ext not in ("png", "jpg"):
+        return {"error": "Only PNG or JPEG images can be used."}
+
+    contents = [genai_types.Content(role="user", parts=[
+        genai_types.Part.from_bytes(data=file_bytes, mime_type=media_type),
+        genai_types.Part.from_text(text=_NCERT_FORMULA_IMAGE_PROMPT),
+    ])]
+    config = genai_types.GenerateContentConfig(max_output_tokens=600)
+    try:
+        resp = await asyncio.wait_for(
+            gemini_client.aio.models.generate_content(model="gemini-3.5-flash-lite", contents=contents, config=config),
+            timeout=25,
+        )
+    except asyncio.TimeoutError:
+        print(f"NCERT FORMULA FROM IMAGE: timed out, image_bytes={len(image_bytes)}", flush=True)
+        return {"error": "Timed out reading this image. Try again."}
+    except Exception as e:
+        print(f"NCERT FORMULA FROM IMAGE ERROR: {e}", flush=True)
+        return {"error": "Something went wrong reading this image. Try again."}
+
+    text = (resp.text or "").strip()
+    usage = resp.usage_metadata
+    if usage:
+        cost = _gemini_cost(usage.prompt_token_count or 0, 0, usage.candidates_token_count or 0)
+        asyncio.create_task(log_provider_usage(
+            "gemini-3.5-flash-lite", False, usage.prompt_token_count or 0, usage.candidates_token_count or 0,
+            cost, "/admin/ncert-formula-from-image",
+        ))
+    print(f"NCERT FORMULA FROM IMAGE: image_bytes={len(image_bytes)} output_chars={len(text)}", flush=True)
+
+    if not text:
+        return {"error": "Could not read this image. Try a clearer screenshot."}
+    uncertain = _NCERT_FORMULA_UNCERTAIN_RE.findall(text)
+    return {"text": text, "uncertain": uncertain}
 
 @app.post("/admin/ncert-content/preview")
 async def admin_ncert_content_preview(request: Request, _: None = Depends(verify_admin), __: None = Depends(rate_limit(10, 300, by="ip"))):
