@@ -3515,10 +3515,11 @@ let selectedImages = [];
     // all, so an oversized pick fails instantly instead of after a slow FileReader pass only to
     // be rejected by /chat-pdf-upload's own identical cap.
     const MAX_CHAT_PDF_BYTES = 20 * 1024 * 1024;
-    // Page count + thumbnail, read client-side with pdf.js once the file is attached (see
-    // extractPdfPreview/addPdfFile). selectedPDFPages/selectedPDFThumbLocalUrl drive the live
-    // composer card the instant extraction settles; selectedPDFMetaPending just tells the card
-    // whether to show "PDF" (pending/never resolved a page count) or lean on selectedPDFPages.
+    // Page count: read client-side with pdf.js before the file attaches at all (see
+    // getPdfPageCountWithTimeout/addPdfFile). Thumbnail: rendered AFTER the chip already shows
+    // ready, from the same open document (see renderPdfThumbnailFromDoc) -- selectedPDFPages/
+    // selectedPDFThumbLocalUrl drive the live composer card as each one settles;
+    // selectedPDFMetaPending just tells the card whether a thumbnail is still coming.
     let selectedPDFPages = null;
     let selectedPDFMetaPending = false;
     let selectedPDFThumbLocalUrl = null;
@@ -4097,24 +4098,45 @@ let selectedImages = [];
       return bytes;
     }
 
-    // First-page thumbnail (rendered to a small JPEG) + page count, entirely client-side. The
-    // two are split into separate try/catches below: doc.numPages comes straight from the file's
-    // own structure, so a page that fails to RENDER (an embedded font/CMap this slim vendored
-    // build doesn't carry) still leaves the page count intact -- only the thumbnail is lost.
-    // Returns null only if the document itself can't even be opened (corrupt/encrypted/not
-    // actually a PDF) -- the card still attaches and sends fine either way (see addPdfFile),
-    // just as a generic "PDF" card with no page count.
+    // Page count only -- no page ever loaded or rendered, so this is just pdf.js parsing the
+    // document's own xref/structure in its worker (see loadPdfJsLib's own comment: a real
+    // Worker, not the main thread). Split out from the thumbnail render below (which USED to run
+    // synchronously as part of the same step, before the composer card could appear at all) so
+    // the attach-time plan-limit gate (addPdfFile) never waits on anything heavier than this.
+    // Hard-capped at timeoutMs: a pathological file that hangs pdf.js's own parse must not hang
+    // the attach forever -- addPdfFile's own "never block on an unknown page count" rule already
+    // covers a timeout the exact same way it covers a parse failure. The caller owns the
+    // returned doc (destroy it once actually done, including the timed-out-but-still-running
+    // case below) -- this function never destroys it itself, unlike the old extractPdfPreview,
+    // since the doc is reused afterward for the thumbnail rather than reopened a second time.
+    async function getPdfPageCountWithTimeout(bytes, timeoutMs) {
+      const openPromise = (async function() {
+        const pdfjsLib = await loadPdfJsLib();
+        const doc = await pdfjsLib.getDocument({ data: bytes }).promise;
+        return { doc: doc, pages: doc.numPages };
+      })();
+      let timedOut = false;
+      const result = await Promise.race([
+        openPromise,
+        new Promise(function(resolve) { setTimeout(function() { timedOut = true; resolve(null); }, timeoutMs); })
+      ]);
+      if (timedOut) {
+        // Still let it finish quietly in the background purely to free its own memory -- nothing
+        // else ever touches this doc again, the gate already moved on without it.
+        openPromise.then(function(r) { r.doc.destroy(); }).catch(function() {});
+        return { doc: null, pages: null };
+      }
+      return result;
+    }
+
+    // First-page thumbnail (rendered to a small JPEG), from a document getPdfPageCountWithTimeout
+    // already opened -- called only AFTER the composer card shows the file as attached (see
+    // addPdfFile), never before, so a dense/slow page render can no longer delay that first paint
+    // the way it used to when this ran as part of the same step as the page count above. Destroys
+    // doc itself once done (success or failure) -- this is always the last thing that touches it.
     const PDF_THUMB_WIDTH = 160;        // matches the ~160px-wide thumbnail the task asks to upload
     const PDF_THUMB_MAX_BYTES = 30 * 1024;
-    async function extractPdfPreview(dataUrl) {
-      let doc = null, pages = null;
-      try {
-        const pdfjsLib = await loadPdfJsLib();
-        doc = await pdfjsLib.getDocument({ data: dataUrlToBytes(dataUrl) }).promise;
-        pages = doc.numPages;
-      } catch (e) {
-        return null;
-      }
+    async function renderPdfThumbnailFromDoc(doc) {
       let thumbDataUrl = null, thumbBlob = null;
       try {
         const page = await doc.getPage(1);
@@ -4142,11 +4164,28 @@ let selectedImages = [];
           if (blob.size <= PDF_THUMB_MAX_BYTES) thumbBlob = blob;
         }
       } catch (e) {
-        // Page count above still stands -- see this function's own comment.
+        // A page that fails to render (an embedded font/CMap this slim vendored build doesn't
+        // carry) just leaves the thumbnail blank -- the page count was already read before this
+        // ever ran, so it's unaffected either way.
       } finally {
         doc.destroy();
       }
-      return { pages: pages, thumbDataUrl: thumbDataUrl, thumbBlob: thumbBlob };
+      return { thumbDataUrl: thumbDataUrl, thumbBlob: thumbBlob };
+    }
+
+    // 32KB chunks -- large enough that ~180 chunks covers a whole 5-6MB PDF (vs. the single
+    // giant call String.fromCharCode(...bytes) would be, which blows the call-stack argument
+    // limit on a file this size), small enough that building `binary` is a few hundred cheap
+    // string appends rather than one JS-level loop over every individual byte (what the old
+    // dataUrlToBytes decode direction did, and what motivated reading the file as raw bytes
+    // once up front instead of round-tripping through a data: URL at all -- see addPdfFile).
+    const BASE64_CHUNK_BYTES = 0x8000;
+    function bytesToBase64(bytes) {
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += BASE64_CHUNK_BYTES) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + BASE64_CHUNK_BYTES));
+      }
+      return btoa(binary);
     }
 
     // Uploads the rendered thumbnail next to its PDF in the same private bucket -- pdfRef is the
@@ -4177,20 +4216,17 @@ let selectedImages = [];
       }
     }
 
-    function readFileAsDataUrl(file) {
-      return new Promise(function(resolve, reject) {
-        const reader = new FileReader();
-        reader.onload = function(event) { resolve(event.target.result); };
-        reader.onerror = function() { reject(reader.error); };
-        reader.readAsDataURL(file);
-      });
-    }
-
-    // Bumped on every attach/remove -- guards the two awaits inside addPdfFile below against a
+    // Bumped on every attach/remove -- guards the awaits inside addPdfFile below against a
     // second pick (or a Remove) landing while the first is still mid-flight (reading the file,
     // parsing it for the page count): whichever attach's own generation no longer matches when it
     // reaches the end must not overwrite whatever the composer now actually holds.
     let pdfAttachGeneration = 0;
+
+    // Hard cap on how long the page-count check (getPdfPageCountWithTimeout) is allowed to take
+    // before addPdfFile gives up and lets the file through regardless -- a pathological PDF that
+    // hangs pdf.js's own parse must never hang the attach itself. See addPdfFile's own "never
+    // block on an unknown page count" rule, which already covers a parse failure the same way.
+    const PDF_PAGE_COUNT_TIMEOUT_MS = 3000;
 
     // Shared by the pdfInput 'change' handler below, pasting a PDF into the composer and
     // dropping one onto the chat area -- same validation, same composer card, same upload
@@ -4203,6 +4239,15 @@ let selectedImages = [];
     // showFileLimitNotice's own comment). pdfLimits null (not yet fetched) never blocks here --
     // the server's own validate_pdf_limits stays the real authority either way, same rule the old
     // check already followed.
+    //
+    // The file's raw bytes are read ONCE (file.arrayBuffer(), not FileReader.readAsDataURL) and
+    // reused for everything below -- pdf.js reads them directly (no base64 round-trip at all),
+    // and bytesToBase64 derives the data: URL chat.html still needs (for sending, and for the
+    // local PDF-panel preview) from that same buffer. The old flow read the file twice in
+    // different senses: FileReader encoded it to base64 once, then dataUrlToBytes decoded that
+    // same base64 straight back into bytes for pdf.js, one JS-level loop iteration per
+    // character -- by far the most expensive step in a 27-page/5MB attach's own profile, and
+    // pure waste (the bytes it was decoding FROM a base64 string pdf.js never otherwise needed).
     async function addPdfFile(file) {
       // accept=".pdf" on the input already steers the OS picker, but nothing stopped a renamed
       // non-PDF file or an oversized one from getting this far -- both now fail fast, client-side,
@@ -4222,27 +4267,45 @@ let selectedImages = [];
         return;
       }
       const myGeneration = ++pdfAttachGeneration;
-      const dataUrl = await readFileAsDataUrl(file);
-      // The page-count half needs the file actually opened -- reuses pdf.js (extractPdfPreview,
-      // the same parse/thumbnail this card needs anyway once attached) rather than a second,
-      // separate parser, just run ahead of the attach decision instead of after it. A file that
-      // can't even be opened (preview === null) is let through here on purpose -- a genuinely
-      // unreadable/corrupted PDF is not a limits problem, so the server decides that one instead
-      // of the client guessing; see validate_pdf_limits' own "unreadable" 413, already handled
-      // further down in streamAIResponse.
-      const preview = await extractPdfPreview(dataUrl);
+      let bytes;
+      try {
+        bytes = new Uint8Array(await file.arrayBuffer());
+      } catch (e) {
+        return; // the file itself vanished/became unreadable mid-pick -- nothing to attach or send
+      }
       if (myGeneration !== pdfAttachGeneration) return; // superseded by a newer attach/removal
-      if (pdfLimits && preview && typeof preview.pages === 'number' && preview.pages > pdfLimits.max_pages) {
+      // The page-count half needs the file actually opened -- a file that can't even be opened,
+      // or whose parse ran past the timeout above, is let through here on purpose: a genuinely
+      // unreadable/corrupted PDF (or a pathologically slow one) is not a limits problem, so the
+      // server decides that one instead of the client guessing; see validate_pdf_limits' own
+      // "unreadable" 413, already handled further down in streamAIResponse. doc stays non-null
+      // only on a real success -- it's reused below for the thumbnail, then destroyed once that's
+      // done, never reopened a second time.
+      let doc = null, pages = null;
+      try {
+        const r = await getPdfPageCountWithTimeout(bytes, PDF_PAGE_COUNT_TIMEOUT_MS);
+        doc = r.doc; pages = r.pages;
+      } catch (e) {
+        // doc/pages stay null -- same "let it through" outcome as a timeout.
+      }
+      if (myGeneration !== pdfAttachGeneration) { if (doc) doc.destroy(); return; }
+      if (pdfLimits && typeof pages === 'number' && pages > pdfLimits.max_pages) {
+        if (doc) doc.destroy();
         showFileLimitNotice([pdfLimitNoticeLine(false, true, pdfLimits.max_mb, pdfLimits.max_pages)]);
         return;
       }
-      selectedPDF = dataUrl;
+      // The chip appears HERE -- already "ready" (not pending on anything but the upload below),
+      // before any thumbnail has ever been rendered. This is the actual fix for the slow attach:
+      // a thumbnail render (canvas draw + JPEG encode, possibly at several quality attempts) used
+      // to run as part of this same step, before the card could appear at all; it's now kicked
+      // off only after this point, see selectedPDFMetaPromise below.
+      selectedPDF = 'data:application/pdf;base64,' + bytesToBase64(bytes);
       selectedPDFName = file.name;
       selectedPDFSize = file.size;
       selectedPDFStatus = 'uploading';
-      selectedPDFPages = preview ? preview.pages : null;
-      selectedPDFMetaPending = false;
-      selectedPDFThumbLocalUrl = preview ? preview.thumbDataUrl : null;
+      selectedPDFPages = pages;
+      selectedPDFMetaPending = !!doc; // a thumbnail is still coming iff a document stayed open for it
+      selectedPDFThumbLocalUrl = null;
       renderAttachmentPreview();
       // Captures the exact data URL this upload is for -- if the student removes/replaces the
       // attachment before this settles, selectedPDF has already moved on and this stale result
@@ -4253,13 +4316,19 @@ let selectedImages = [];
         return ref;
       });
       selectedPDFMetaPromise = (async function() {
-        if (!preview) return { pages: null, thumbRef: null };
-        let thumbRef = null;
-        if (preview.thumbBlob) {
-          const pdfRef = await selectedPDFUploadPromise;
-          if (pdfRef) thumbRef = await uploadChatPdfThumbForPersistence(pdfRef, preview.thumbBlob);
+        if (!doc) return { pages: pages, thumbRef: null };
+        const thumb = await renderPdfThumbnailFromDoc(doc);
+        if (selectedPDF === forPDF) {
+          selectedPDFMetaPending = false;
+          selectedPDFThumbLocalUrl = thumb.thumbDataUrl;
+          renderAttachmentPreview();
         }
-        return { pages: preview.pages, thumbRef: thumbRef };
+        let thumbRef = null;
+        if (thumb.thumbBlob) {
+          const pdfRef = await selectedPDFUploadPromise;
+          if (pdfRef) thumbRef = await uploadChatPdfThumbForPersistence(pdfRef, thumb.thumbBlob);
+        }
+        return { pages: pages, thumbRef: thumbRef };
       })();
     }
 
@@ -7233,8 +7302,9 @@ let selectedImages = [];
         await textLayer.render();
       } catch (e) {
         // A page that fails to render (an embedded font/CMap this slim vendored build doesn't
-        // carry) just stays blank -- same graceful degradation extractPdfPreview's thumbnail
-        // already relies on; the rest of the document still works.
+        // carry) just stays blank -- same graceful degradation the composer's own first-page
+        // thumbnail (renderPdfThumbnailFromDoc) already relies on; the rest of the document
+        // still works.
       }
       p.rendering = false;
     }
@@ -11568,14 +11638,15 @@ function plainTextFromMarkdown(text) {
               // An oversized/over-page PDF for the student's own plan. addPdfFile's own
               // attach-time check already rejects this before it ever joins the composer in the
               // common case (see its own comment) -- getting all the way here means that check
-              // couldn't run (e.g. the page count couldn't be read client-side, deliberately let
-              // through -- see extractPdfPreview's own comment) and the server is the one actually
-              // catching it. Handled exactly like that earlier, never-sent rejection, not like a
-              // real failed message: the user row sendMessage optimistically added before this
-              // request even went out is undone and the typed text restored (never for a retry,
-              // which has no such row of its own to undo), and the SAME notice shown instead --
-              // never showErrorBubble here, so no assistant reply and no retry icon ever appear
-              // for a file that, as far as the chat is concerned, was never actually sent.
+              // couldn't run (e.g. the page count couldn't be read client-side, or timed out,
+              // deliberately let through -- see getPdfPageCountWithTimeout's own comment) and the
+              // server is the one actually catching it. Handled exactly like that earlier,
+              // never-sent rejection, not like a real failed message: the user row sendMessage
+              // optimistically added before this request even went out is undone and the typed
+              // text restored (never for a retry, which has no such row of its own to undo), and
+              // the SAME notice shown instead -- never showErrorBubble here, so no assistant
+              // reply and no retry icon ever appear for a file that, as far as the chat is
+              // concerned, was never actually sent.
               if (!retryTarget) revertOptimisticUserMessage(aiIndex - 1, options.pendingRevertText);
               showFileLimitNotice([pdfLimitNoticeLine(!!detail.exceeds_size, !!detail.exceeds_pages, detail.max_mb, detail.max_pages)]);
             } else {
