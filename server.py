@@ -16968,6 +16968,45 @@ async def admin_pyq_classifier_data(subject: str, source: str = "pyq", _: None =
 # not assumed. So "svg" belongs on the same allowlist as the raster formats, not specially gated.
 ALLOWED_DIAGRAM_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "svg"}
 
+# Diagram cards never render wider than a phone's full card width (pyqbank.html/mobile's own
+# CSS tops out well under 500 logical px, ~160px tall for the question image); DIAGRAM_MAX_DIMENSION
+# is deliberately generous -- well above what even a 3x-DPI phone needs at full card width -- so
+# this never visibly softens a diagram, only trims resolution nobody can see. Found live via
+# production sampling (2026-12-24): uploads arrive as raw PDF-page screenshots with no resize on
+# either end, up to 2304x1348/1.67MB for a PNG displayed at ~350x160 -- the dominant cause of
+# multi-second diagram loads on mobile, well ahead of caching or URL-resolution concerns.
+DIAGRAM_MAX_DIMENSION = 1280
+
+def _resize_diagram_image_sync(file_bytes: bytes, ext: str) -> bytes:
+    """Best-effort downscale + re-encode for an admin-uploaded diagram. SVG (vector) and anything
+    Pillow can't decode are returned unchanged -- this is a size optimization on top of the
+    allowlist check above, never a hard gate like _process_chat_image_sync's validation re-encode.
+    Always re-encodes through Pillow's own optimize pass even when no resize is needed (measured
+    ~6% free savings on an already-reasonably-sized PNG in production sampling), but only ever
+    returns the smaller of the two -- re-encoding a WEBP, say, isn't guaranteed to shrink it."""
+    if ext == "svg":
+        return file_bytes
+    try:
+        img = Image.open(io.BytesIO(file_bytes))
+        img.load()
+    except Exception:
+        return file_bytes
+    fmt = (img.format or "").upper()
+    if max(img.size) > DIAGRAM_MAX_DIMENSION:
+        img.thumbnail((DIAGRAM_MAX_DIMENSION, DIAGRAM_MAX_DIMENSION), Image.LANCZOS)
+    out = io.BytesIO()
+    try:
+        if fmt == "JPEG":
+            img.convert("RGB").save(out, format="JPEG", quality=85, optimize=True)
+        elif fmt == "PNG":
+            img.save(out, format="PNG", optimize=True)
+        else:
+            img.save(out, format=fmt or "PNG")
+    except Exception:
+        return file_bytes
+    resized = out.getvalue()
+    return resized if len(resized) < len(file_bytes) else file_bytes
+
 @app.post("/admin/pyq-diagram-upload")
 async def admin_pyq_diagram_upload(body: DiagramUploadRequest, _: None = Depends(verify_admin_or_contractor_pdf)):
     # Previously had NO file-type check at all -- any file (not just images) would upload
@@ -16980,6 +17019,7 @@ async def admin_pyq_diagram_upload(body: DiagramUploadRequest, _: None = Depends
         file_bytes = base64.b64decode(body.data)
     except Exception:
         return {"error": "Could not decode image data"}
+    file_bytes = await asyncio.to_thread(_resize_diagram_image_sync, file_bytes, ext)
     import uuid
     path = f"{uuid.uuid4().hex}.{ext}"
     try:
@@ -17011,6 +17051,7 @@ async def admin_diagram_upload(body: DiagramUploadRequest, _: None = Depends(ver
         file_bytes = base64.b64decode(body.data)
     except Exception:
         return {"error": "Could not decode image data"}
+    file_bytes = await asyncio.to_thread(_resize_diagram_image_sync, file_bytes, ext)
     import uuid
     path = f"{uuid.uuid4().hex}.{ext}"
     try:
