@@ -4290,6 +4290,17 @@ let selectedImages = [];
     // block on an unknown page count" rule, which already covers a parse failure the same way.
     const PDF_PAGE_COUNT_TIMEOUT_MS = 3000;
 
+    // Checks raw bytes, not the base64 string -- a base64-prefix check would need to account
+    // for group-boundary alignment, and would miss a leading UTF-8 BOM (0xEF 0xBB 0xBF) before
+    // "%PDF-", which /chat-pdf-upload's own check (server.py, file_bytes.lstrip(b"\xef\xbb\xbf"))
+    // already tolerates -- checking bytes directly matches that exactly with no such edge case.
+    // Used as addPdfFile's own corruption guard, see its own comment.
+    function looksLikePdfBytes(bytes) {
+      let i = 0;
+      if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) i = 3;
+      return bytes.length >= i + 5 && bytes[i] === 0x25 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x44 && bytes[i + 3] === 0x46 && bytes[i + 4] === 0x2D; // % P D F -
+    }
+
     // Shared by addPdfFile's own first kickoff and retryPdfUpload's retry -- runs
     // uploadChatPdfForPersistence and turns its { ref, reason } into the card's status/reason,
     // but only if forPDF is still the attachment actually selected (a stale result from an
@@ -4375,6 +4386,14 @@ let selectedImages = [];
         return; // the file itself vanished/became unreadable mid-pick -- nothing to attach or send
       }
       if (myGeneration !== pdfAttachGeneration) return; // superseded by a newer attach/removal
+      // Built from `bytes` BEFORE it is handed to pdf.js below, and pdf.js gets an independent
+      // copy (bytes.slice()), never `bytes` itself -- pdf.js's getDocument({ data }) transfers
+      // the ArrayBuffer to its own Worker, which DETACHES it: confirmed live, a real Uint8Array
+      // passed this way has both .length and .buffer.byteLength become 0 the instant that
+      // promise resolves. Computing base64 first and only ever letting pdf.js touch a copy means
+      // neither order can regress into sending an empty/corrupt PDF again -- see the guard right
+      // after getPdfPageCountWithTimeout below for the belt-and-suspenders check on top of this.
+      let base64 = bytesToBase64(bytes);
       // The page-count half needs the file actually opened -- a file that can't even be opened,
       // or whose parse ran past the timeout above, is let through here on purpose: a genuinely
       // unreadable/corrupted PDF (or a pathologically slow one) is not a limits problem, so the
@@ -4384,7 +4403,7 @@ let selectedImages = [];
       // done, never reopened a second time.
       let doc = null, pages = null;
       try {
-        const r = await getPdfPageCountWithTimeout(bytes, PDF_PAGE_COUNT_TIMEOUT_MS);
+        const r = await getPdfPageCountWithTimeout(bytes.slice(), PDF_PAGE_COUNT_TIMEOUT_MS);
         doc = r.doc; pages = r.pages;
       } catch (e) {
         // doc/pages stay null -- same "let it through" outcome as a timeout.
@@ -4395,12 +4414,36 @@ let selectedImages = [];
         showFileLimitNotice([pdfLimitNoticeLine(false, true, pdfLimits.max_mb, pdfLimits.max_pages)]);
         return;
       }
+      // Belt-and-suspenders: re-check bytes/base64 are still intact right before they're ever
+      // attached -- looksLikePdfBytes catches an empty OR truncated/garbled result the length
+      // check alone could miss. A length mismatch or failed magic-byte check here means
+      // something (a future change, not necessarily this one) detached/corrupted `bytes` after
+      // all -- rebuild straight from the file rather than ever attaching/sending empty content.
+      if (bytes.length !== file.size || !base64 || !looksLikePdfBytes(bytes)) {
+        console.error('addPdfFile: PDF bytes were corrupted before attaching, rebuilding from the file', { bytesLength: bytes.length, fileSize: file.size, base64Length: base64 ? base64.length : 0 });
+        try {
+          bytes = new Uint8Array(await file.arrayBuffer());
+          base64 = bytesToBase64(bytes);
+        } catch (e) {
+          if (doc) doc.destroy();
+          return;
+        }
+        if (myGeneration !== pdfAttachGeneration) { if (doc) doc.destroy(); return; }
+        if (bytes.length !== file.size || !base64 || !looksLikePdfBytes(bytes)) {
+          // Still broken after a fresh read -- not a transient detach, a genuinely unreadable
+          // file. Never attach/send empty content; same silent-bail shape as the unreadable-file
+          // catch above (the server's own validate_pdf_limits is the backstop either way).
+          console.error('addPdfFile: PDF still corrupted after rebuilding from the file, refusing to attach it');
+          if (doc) doc.destroy();
+          return;
+        }
+      }
       // The chip appears HERE -- already "ready" (not pending on anything but the upload below),
       // before any thumbnail has ever been rendered. This is the actual fix for the slow attach:
       // a thumbnail render (canvas draw + JPEG encode, possibly at several quality attempts) used
       // to run as part of this same step, before the card could appear at all; it's now kicked
       // off only after this point, see selectedPDFMetaPromise below.
-      selectedPDF = 'data:application/pdf;base64,' + bytesToBase64(bytes);
+      selectedPDF = 'data:application/pdf;base64,' + base64;
       selectedPDFName = file.name;
       selectedPDFSize = file.size;
       selectedPDFStatus = 'uploading';
