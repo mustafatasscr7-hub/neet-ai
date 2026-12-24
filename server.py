@@ -6007,6 +6007,75 @@ SYSTEM_PROMPT_NO_CLARIFY = (
 # whole text -- any real typed question alongside an image still gets a real NCERT search.
 IMAGE_ONLY_PLACEHOLDER_TEXT = "Describe this image and answer any NEET related content in it."
 
+def _is_file_only_turn(text: str, images: list, pdf) -> bool:
+    """True when this turn brought a fresh image or PDF of its own (not just image_history/
+    pdf_history -- a pure follow-up on media attached earlier is a real follow-up, not a bare
+    file drop) and the student wrote nothing real alongside it: either truly empty/whitespace
+    text, or chat.html's own IMAGE_ONLY_PLACEHOLDER_TEXT auto-filled caption (sent for ANY
+    attachment type with a blank compose box, not just images -- see that constant's own
+    comment -- so this check is never narrowed to `images` alone the way skip_ncert_search's old
+    check was).
+
+    Bug report: a student attaching a 27-page practice set with no text got a random question
+    from it answered as if that's what they'd asked, complete with a rating row and a PYQ
+    button -- a file with no instruction must never be read as a question. See
+    FILE_SUMMARY_MARKER below for how the model is told to respond instead."""
+    return bool(images or pdf) and (not (text or "").strip() or (text or "").strip() == IMAGE_ONLY_PLACEHOLDER_TEXT)
+
+# First-line marker (same shape/convention as "DOUBT_TYPE: conversational", "PLANNER_TASK: yes"
+# etc.) for a file-only-turn reply -- chat.html strips this line and, because of it, skips the
+# rating row and never calls /reply-availability (the Diagram/PYQ button gate) for this message.
+# Must stay in sync with chat.html's own FILE_SUMMARY_MARKER_RE.
+FILE_SUMMARY_MARKER = "FILE_SUMMARY: yes"
+
+def _file_only_turn_context() -> str:
+    return f"""
+
+IMPORTANT -- THIS TURN IS A FILE WITH NO QUESTION ATTACHED:
+The student attached a file (image or PDF) and wrote nothing else -- there is no actual question
+to answer yet, even if you can see one or more questions in the file. Do NOT solve, answer, or
+explain any question from it. Do NOT use the VISUAL_INTENT/NEET Importance/Chapter/Key Points/
+Quick Recall format at all -- none of it applies here.
+
+Instead, write EXACTLY this and nothing else:
+1. The literal line "{FILE_SUMMARY_MARKER}" by itself, with nothing else on that line.
+2. A blank line.
+3. 2 to 4 short lines describing what the file actually is: its type (e.g. a practice question
+   set, a textbook page, a diagram), the subject area, and a rough count of questions or pages.
+   If many of the questions in the file are repeats/duplicates of each other, say so in one
+   short line.
+4. One closing line, in the student's own language, asking what they want to do, offering these
+   concrete options: solve all the questions, solve specific question numbers, explain a topic
+   from the file, or make short notes from the file.
+Keep the whole reply short -- this is a quick orientation message, not an answer."""
+
+# Always appended whenever a PDF is involved (fresh this turn or still active via pdf_history) --
+# unlike _file_only_turn_context above, this is for the ORDINARY follow-up turns that reference
+# the file, so it must still be there once the student actually starts asking about it. Each half
+# is self-gating in its own wording ("if the student is asking about one particular question" /
+# "if the student asks to solve all, most, or a large batch") exactly the way mcq_context's own
+# "If there are no multiple-choice options... ignore this instruction entirely" already is --
+# the model decides per-turn whether either half actually applies, same pattern, so this is safe
+# to include on every PDF turn rather than needing its own trigger-phrase detection in Python.
+PDF_QUESTION_HANDLING_CONTEXT = """
+
+IMPORTANT -- ANSWERING ONE SPECIFIC QUESTION FROM AN ATTACHED FILE:
+If the student is asking about one particular question from the attached file, by its number or
+by topic, start your answer by quoting that exact question from the file -- its number, its
+full stem, and its options -- exactly as written, before solving it, so the student can check you
+picked the right one. If the student names a question number that does not actually appear in
+the file, say so plainly instead of guessing or answering a different question.
+
+IMPORTANT -- SOLVING ALL OR MANY QUESTIONS FROM THE FILE AT ONCE:
+If the student asks you to solve all, most, or a large batch of the questions in the file, answer
+in a compact format: for each question, give only its number, the correct option, and a one-line
+reason -- not the full normal answer format. When several questions in the file are identical or
+near-identical repeats of each other, answer that question once and list every question number it
+covers (e.g. "Q6, Q11, Q14, ... -- same as Q5") instead of repeating the same explanation for each
+one. Stay within your normal output length -- if you run out of room before finishing every
+question, end with one clear line naming exactly which question numbers are still left, and offer
+to continue with those next."""
+
 # Out-of-band trailer for the running-summary layer -- appended (never interleaved) as the very
 # LAST thing in a /chat text-doubt stream, strictly AFTER the real answer content, only when the
 # background summarization call (see _update_running_summary) actually produced a new summary
@@ -8180,8 +8249,8 @@ async def _force_citation_when_no_retrieval(stream, has_retrieval: bool):
     to inspect the model's answer content at all, only find-and-strip one line).
 
     Bails out immediately (no buffering at all beyond what's already accumulated) the instant a
-    conversational (DOUBT_TYPE:) or ambiguous/clarify (AMBIGUOUS: yes) reply is detected, since
-    the SYSTEM_PROMPT's own format rules mean neither of those ever contains a Chapter line --
+    conversational (DOUBT_TYPE:), ambiguous/clarify (AMBIGUOUS: yes), or file-only-turn
+    (FILE_SUMMARY_MARKER) reply is detected, since none of those ever contains a Chapter line --
     without this, such a reply would sit buffered until the safety-valve cap below, for nothing.
     """
     if has_retrieval:
@@ -8197,7 +8266,7 @@ async def _force_citation_when_no_retrieval(stream, has_retrieval: bool):
             continue
         buffer += chunk
 
-        if "DOUBT_TYPE:" in buffer or "AMBIGUOUS: yes" in buffer:
+        if "DOUBT_TYPE:" in buffer or "AMBIGUOUS: yes" in buffer or FILE_SUMMARY_MARKER in buffer:
             resolved = True
             yield buffer
             continue
@@ -8739,6 +8808,9 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
     _call_kwargs = dict(locals())
     answer_style = _normalize_answer_style(answer_style)
     images = (images or [])[:3]
+    # See _is_file_only_turn's own docstring -- a fresh image/PDF with no real question attached
+    # gets a short describe-and-ask reply instead of the model picking something to solve.
+    is_file_only_turn = _is_file_only_turn(text, images, pdf)
 
     # See _detect_image_correction's own docstring. Re-fetch failure (deleted file, network
     # blip) falls straight through to the normal flow below rather than raising -- the student
@@ -8834,16 +8906,20 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
     # AFTER this whole gather, adding its own latency on top of the old NCERT retrieval instead of
     # overlapping it; folded in here, it's hidden behind retrieval's own latency on virtually every
     # request (confirmed live, 2026-11-16: retrieval alone ranged ~0.6-9s against plan's own
-    # ~350ms). Skip the search entirely for an image-only doubt (see IMAGE_ONLY_PLACEHOLDER_TEXT
-    # above) -- there's no real question text to search on. The diagram-existence check is only
-    # meaningful for text doubts (format-ambiguity -- "explain it or show the diagram?" -- doesn't
-    # apply once an image is already attached), so it's skipped for images/pdf the same way; the
-    # quote feature is gated the same way below, so `sections_candidate` reuses that exact test.
-    # Also skipped for a bare continuation/small-talk follow-up ("why", "simpler", ...) that rule
-    # 11 already tells the model to answer from the conversation above, never from retrieval -- see
+    # ~350ms). Skip the search entirely for a file-only turn (is_file_only_turn -- covers both an
+    # image-only doubt and, since _is_file_only_turn checks images-or-pdf, a PDF dropped with no
+    # caption too, which this used to miss entirely since the old check here was images-only) --
+    # there's no real question text to search on, and personalization (mistake_rows/
+    # mock_wrong_rows, both `= []` in the skip branch below) would otherwise add real cost to a
+    # reply that's deliberately short. The diagram-existence check is only meaningful for text
+    # doubts (format-ambiguity -- "explain it or show the diagram?" -- doesn't apply once an image
+    # is already attached), so it's skipped for images/pdf the same way; the quote feature is
+    # gated the same way below, so `sections_candidate` reuses that exact test. Also skipped for a
+    # bare continuation/small-talk follow-up ("why", "simpler", ...) that rule 11 already tells the
+    # model to answer from the conversation above, never from retrieval -- see
     # _looks_like_bare_continuation for how conservative this is.
     has_prior_context = bool(history) or bool(running_summary)
-    skip_ncert_search = (bool(images) and text.strip() == IMAGE_ONLY_PLACEHOLDER_TEXT) or _looks_like_bare_continuation(text, images, pdf, has_prior_context)
+    skip_ncert_search = is_file_only_turn or _looks_like_bare_continuation(text, images, pdf, has_prior_context)
     diagram_exists_coro = _diagram_exists_for(text) if not images and not pdf else _empty_bool()
     # `and not skip_ncert_search` added alongside the continuation-skip case above: without it, a
     # bare continuation (not images, not pdf, non-empty text) would leave sections_candidate True
@@ -9139,14 +9215,24 @@ the options or build up to the answer first and only reveal which one is correct
 bolded option line must be the very first thing in the answer. Then continue directly into the
 full explanation (including why each other option is wrong) on the lines after it, exactly as you
 normally would -- do not shorten, skip, or omit anything else. If there are no multiple-choice
-options in the question, ignore this instruction entirely.""" if (images or pdf) else ""
+options in the question, ignore this instruction entirely.""" if (images or pdf) and not is_file_only_turn else ""
         # Scoped to a FRESH attachment only (images/pdf THIS turn), not image_history/pdf_history
         # alone -- a pure follow-up on media attached earlier (fresh_attachment=False below) is
         # told by _format_recent_history_for_media to explain without a "Correct option:"/"Final
         # Answer:" lead line; this rule used to apply unconditionally whenever any image/PDF was
         # anywhere in the chat, contradicting that follow-up instruction on the exact turns it
         # matters most (e.g. "why is B correct" after a photographed MCQ).
-        full_system = SYSTEM_PROMPT + name_context + style_context + student_context + graph_context + conciseness_context + mcq_context + legibility_context + attached_file_guard
+        # See _is_file_only_turn/_file_only_turn_context's own comments -- this turn's reply is a
+        # short describe-and-ask message, never a real answer, so it overrides (never combines
+        # meaningfully with) mcq_context above, which is already gated off for this same turn.
+        file_only_turn_context = _file_only_turn_context() if is_file_only_turn else ""
+        # Always on for any PDF turn (fresh or still active via pdf_history), not just file-only
+        # ones -- this is what makes the FOLLOW-UP turn (once the student actually asks about a
+        # question from the file) quote it before answering, and batches a "solve all" request.
+        # Self-gating in its own wording (see PDF_QUESTION_HANDLING_CONTEXT's own comment), so it
+        # costs nothing extra on a turn where neither half actually applies.
+        pdf_question_context = PDF_QUESTION_HANDLING_CONTEXT if (pdf or pdf_history) else ""
+        full_system = SYSTEM_PROMPT + name_context + style_context + student_context + graph_context + conciseness_context + mcq_context + legibility_context + attached_file_guard + pdf_question_context + file_only_turn_context
         if ncert_sections_active:
             full_system = full_system + _NCERT_SECTIONS_RULE
         if _is_mnemonic_request(text):

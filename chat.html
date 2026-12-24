@@ -4737,6 +4737,9 @@ let selectedImages = [];
       // going through that loop), since every render path (reload, version-switch, retry) funnels
       // through this one function.
       text = text.replace(/^\s*DOUBT_TYPE:\s*conversational\s*\n+/i, '');
+      // Same reasoning, same fix shape, for "FILE_SUMMARY: yes" (server.py's file-only-turn
+      // marker) -- see isFileSummary's own declaration in the streaming loop for the live case.
+      text = text.replace(/^\s*FILE_SUMMARY:\s*yes\s*\n+/i, '');
       // Same reasoning, same fix shape, for "VISUAL_INTENT: yes/no" -- the streaming loop strips
       // this live too (see its own comment, just above where it reads VISUAL_INTENT_BUFFER_CAP),
       // but that only covers a message as it's being freshly generated. Any message saved to
@@ -5113,7 +5116,19 @@ let selectedImages = [];
           return '<div class="chat-math-display">' + katex.renderToString(addFracSpacing(math.trim()), { displayMode: true, throwOnError: false, output: 'html' }) + '</div>';
         } catch(e) { if (window.__sentryCaptureRenderer) window.__sentryCaptureRenderer('katex', e); return _; }
       });
-      html = html.replace(/\$([^$\n]+)\$/g, function(_, math) {
+      // The optional trailing group matches a single bare line break right after the closing $
+      // (with any trailing spaces/tabs before it), never a real paragraph break ($$1\n\n$$,
+      // rejected by the (?!\n) lookahead) -- a model answer wrapping a long sentence onto the
+      // next line right after an inline equation is common, and marked's breaks:true option
+      // below turns that one \n into a bare <br> with no space of its own. Left alone, that
+      // merges the equation directly into the next word with nothing between them at all (e.g.
+      // "$F = -kx$\nfor springs" rendering as "F=-kx" immediately followed by "for", no gap --
+      // confirmed live, textContent literally reads "...kxfor springs..."). Re-emitting that
+      // newline as a real space here, before marked ever sees it, fixes it at the source instead
+      // of trying to patch marked's own <br> behavior after the fact. An ordinary space already
+      // there (the far more common case) is untouched -- this only ever fires for the bare-\n
+      // shape, which previously had no separator substituted for it at all.
+      html = html.replace(/\$([^$\n]+)\$([ \t]*\n(?!\n))?/g, function(_, math, newlineAfter) {
         try {
           // Wrapped in a class rather than sized via a competing CSS rule on .katex directly --
           // KaTeX's own stylesheet already sets .katex's font-size to a deliberately-tuned ratio
@@ -5123,7 +5138,7 @@ let selectedImages = [];
           // em-based sizing then still correctly inherits and scales from. The actual size lives
           // in CSS (.chat-math-inline, scoped to .message-bubble.ai) rather than inline here, so
           // it applies uniformly and stays out of non-bubble contexts like the PYQ solve box.
-          return '<span class="chat-math-inline">' + katex.renderToString(addFracSpacing(math.trim()), { displayMode: false, throwOnError: false, output: 'html' }) + '</span>';
+          return '<span class="chat-math-inline">' + katex.renderToString(addFracSpacing(math.trim()), { displayMode: false, throwOnError: false, output: 'html' }) + '</span>' + (newlineAfter ? ' ' : '');
         } catch(e) { if (window.__sentryCaptureRenderer) window.__sentryCaptureRenderer('katex', e); return _; }
       });
       // breaks:true so a single newline in question/option text (e.g. one option per line)
@@ -7806,18 +7821,26 @@ let selectedImages = [];
           </span>
         ` : '';
         const feedback = msg ? msg.feedback : null;
-        actions.innerHTML = `
-          ${versionNavHtml}
-          <span class="message-time">${timeStr}</span>
-          <button class="action-btn" title="Copy" onclick="copyMessage(this)">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-          </button>
+        // A file-only-turn reply (msg.fileSummary -- see streamAIResponse's own isFileSummary)
+        // never gets the thumbs-up/down rating row: it's a describe-and-ask message, not a
+        // solved answer, so there's nothing here for a rating to actually be about. Copy/Share/
+        // Retry/Read-aloud/version-nav are unaffected -- those apply to any message, not just
+        // solved ones.
+        const feedbackBtnHtml = (msg && msg.fileSummary) ? '' : `
           <button class="action-btn feedback-btn feedback-up ${feedback === 'up' ? 'voted-up' : ''}" title="Good response" onclick="rateMessage(this, 'up')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"/></svg>
           </button>
           <button class="action-btn feedback-btn feedback-down ${feedback === 'down' ? 'voted-down' : ''}" title="Bad response" onclick="rateMessage(this, 'down')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L13 22h0a3.13 3.13 0 0 1-3-3.88Z"/></svg>
           </button>
+        `;
+        actions.innerHTML = `
+          ${versionNavHtml}
+          <span class="message-time">${timeStr}</span>
+          <button class="action-btn" title="Copy" onclick="copyMessage(this)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          </button>
+          ${feedbackBtnHtml}
           ${readAloudBtnHtml}
           <button class="action-btn" title="Share" onclick="shareMessage(this)">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
@@ -11943,6 +11966,15 @@ function plainTextFromMarkdown(text) {
         // gets added immediately with an Undo, or several tasks at once in one tick-list card.
         let isPlannerAutoAdd = false;
         let isPlannerMulti = false;
+        // FILE_SUMMARY: yes is server.py's own file-only-turn marker (see _is_file_only_turn/
+        // FILE_SUMMARY_MARKER there) -- a fresh image/PDF with no real question attached got a
+        // short describe-and-ask reply instead of a solved answer. Unlike the planner/
+        // clarification flags above, the content AFTER this marker is just an ordinary streamed
+        // reply (stripped and rendered through the ordinary renderStreamingText path below, same
+        // as the "conv" -- DOUBT_TYPE: conversational -- case), so this is read after the loop
+        // only to skip the rating row and the Diagram/PYQ button row, never to change how the
+        // text itself renders.
+        let isFileSummary = false;
 
         // Set inline, the moment VISUAL_INTENT: yes resolves below -- read after the loop to
         // decide the "Show Diagram" button (skipped if already auto-embedded). Declared here,
@@ -12005,6 +12037,8 @@ function plainTextFromMarkdown(text) {
                 // else branch below, which flushes the buffered text (marker line included)
                 // straight into fullText -- exactly the leaked "DOUBT_TYPE: conversational" text.
                 const conv = firstLine.match(/^\s*DOUBT_TYPE:\s*conversational\s*$/i);
+                // server.py's FILE_SUMMARY_MARKER -- see isFileSummary's own declaration above.
+                const fileSummary = firstLine.match(/^\s*FILE_SUMMARY:\s*yes\s*$/i);
                 // Two more mutually-exclusive first-line markers -- see the isPlannerTask/
                 // isPlannerUpgrade declarations above for what follows each.
                 const plannerTask = firstLine.match(/^\s*PLANNER_TASK:\s*(yes|no)\s*$/i);
@@ -12019,6 +12053,9 @@ function plainTextFromMarkdown(text) {
                   visualIntent = m[1].toLowerCase();
                   appendToFullText(rest);
                 } else if (conv) {
+                  appendToFullText(rest);
+                } else if (fileSummary) {
+                  isFileSummary = true;
                   appendToFullText(rest);
                 } else if (plannerTask && plannerTask[1].toLowerCase() === 'yes') {
                   isPlannerTask = true;
@@ -12113,6 +12150,7 @@ function plainTextFromMarkdown(text) {
           const m = trimmed.match(/^VISUAL_INTENT:\s*(yes|no)$/i);
           const amb = trimmed.match(/^AMBIGUOUS:\s*(yes|no)$/i);
           const conv = trimmed.match(/^DOUBT_TYPE:\s*conversational$/i);
+          const fileSummary = trimmed.match(/^FILE_SUMMARY:\s*yes$/i);
           const plannerTask = trimmed.match(/^PLANNER_TASK:\s*(yes|no)$/i);
           const plannerUpgrade = trimmed.match(/^PLANNER_UPGRADE:\s*(yes|no)$/i);
           const plannerAutoAdd = trimmed.match(/^PLANNER_AUTO_ADD:\s*(yes|no)$/i);
@@ -12123,6 +12161,8 @@ function plainTextFromMarkdown(text) {
             visualIntent = m[1].toLowerCase();
           } else if (conv) {
             // whole buffer WAS just the marker -- nothing left to add
+          } else if (fileSummary) {
+            isFileSummary = true; // whole buffer WAS just the marker -- nothing left to add
           } else if (plannerTask && plannerTask[1].toLowerCase() === 'yes') {
             isPlannerTask = true; // nothing follows it -- the title-parse fallback below fails safe
           } else if (plannerUpgrade && plannerUpgrade[1].toLowerCase() === 'yes') {
@@ -12382,8 +12422,11 @@ function plainTextFromMarkdown(text) {
         // for image/PDF doubts since those never go through the shared cache this reuses anyway.
         // Same metaHtml gate as the Diagram/PYQ button row above -- a conversational reply (no
         // NEET Importance/Chapter line) was never a real doubt with an "alternate method" to
-        // begin with, so this used to burn a real LLM call on every "hello".
-        if (metaHtml && !(options.images && options.images.length) && !options.pdf) {
+        // begin with, so this used to burn a real LLM call on every "hello". isFileSummary is
+        // explicit here (not just relying on metaHtml staying empty) for the same reason the
+        // rating row and attachAnswerActions below both check it directly too -- a describe-
+        // and-ask reply was never a solved answer, so none of these belong on it.
+        if (metaHtml && !isFileSummary && !(options.images && options.images.length) && !options.pdf) {
           ensureAlternateMethod(questionText, fullText, getLang(), historyLen === 0).then(altText => {
             if (altText) appendAlternateMethodToggle(bubble, altText);
           });
@@ -12414,6 +12457,10 @@ function plainTextFromMarkdown(text) {
             // this correctly clears any vote/highlight left over from the version being replaced.
             aiMsg.feedback = null;
             aiMsg.feedbackId = null;
+            // Re-set on every retry rather than left over from the original version -- a retried
+            // answer can turn out to be a file-only-turn reply (or stop being one) independently
+            // of what the first attempt was.
+            aiMsg.fileSummary = isFileSummary || undefined;
           } else {
             // currentConversation[aiIndex] was never actually written -- happens when retrying a
             // response that failed/errored before it got recorded (its row still exists and is
@@ -12423,7 +12470,7 @@ function plainTextFromMarkdown(text) {
             // "Something went wrong" row right underneath the answer that had just rendered
             // successfully. Starting fresh as the first version is exactly what the non-retry
             // branch below already does for a brand-new message -- there's nothing to version.
-            aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString() };
+            aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString(), fileSummary: isFileSummary || undefined };
             currentConversation[aiIndex] = aiMsg;
           }
           // The existing actions row (copy/retry/share/version-nav) already lives in
@@ -12438,7 +12485,7 @@ function plainTextFromMarkdown(text) {
           const keepTimeStr = aiMsg.time ? new Date(aiMsg.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : (oldActions.querySelector('.message-time')?.textContent || aiTimeStr);
           oldActions.replaceWith(buildActionsDiv('ai', keepTimeStr, aiMsg));
         } else {
-          aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString() };
+          aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString(), fileSummary: isFileSummary || undefined };
           currentConversation.push(aiMsg);
           aiRow.querySelector('.message-content').appendChild(buildActionsDiv('ai', aiTimeStr, aiMsg));
         }
@@ -12448,7 +12495,10 @@ function plainTextFromMarkdown(text) {
         // case; diagramPrefetch (set, non-null, for the medium-confidence VISUAL_INTENT: yes
         // case) is passed through purely so a click reuses it instead of re-fetching, same as
         // before -- whether the button itself shows is decided by the fresh availability check.
-        if (metaHtml) {
+        // !isFileSummary is explicit (see ensureAlternateMethod's own comment just above) -- a
+        // describe-and-ask reply has no "Chapter:" line to search PYQs/diagrams against anyway,
+        // but this is the deterministic guard, not a side effect of the model happening to omit it.
+        if (metaHtml && !isFileSummary) {
           attachAnswerActions(bubble, {
             searchText: pyqSearchText,
             chapterText,
