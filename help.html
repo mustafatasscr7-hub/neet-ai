@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <script src="./env-config.js"></script>
   <script src="./sentry-bundle.min.js"></script>
   <script src="./sentry-init.js"></script>
   <meta charset="UTF-8" />
@@ -241,8 +242,8 @@
     // -- every other page that loads those two shared scripts defines this first; help.html has
     // no auth-gated functionality of its own, but omitting this throws a ReferenceError the
     // moment sidebar.js runs, since it's a bare global reference, not an optional one.
-    const SUPABASE_URL = 'https://hvhnfttrfouajlyhvunq.supabase.co';
-    const SUPABASE_KEY = 'sb_publishable_MhYQksUcHaJur_Yzf5Dj2w_GNPUisxB'; // pragma: allowlist secret -- publishable key, public by design
+    const SUPABASE_URL = NEET_ENV.SUPABASE_URL;
+    const SUPABASE_KEY = NEET_ENV.SUPABASE_KEY;
     const { createClient } = supabase;
     const client = createClient(SUPABASE_URL, SUPABASE_KEY);
 

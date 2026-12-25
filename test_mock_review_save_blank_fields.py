@@ -91,7 +91,7 @@ def _start_server(server):
             def _serve():
                 with open(os.path.join(HERE, page_filename), "r", encoding="utf-8") as f:
                     text = f.read()
-                text = text.replace("const API_BASE = 'https://neet-ai-production.up.railway.app';", f"const API_BASE = '{base}';")
+                text = text.replace("const API_BASE = NEET_ENV.API_BASE;", f"const API_BASE = '{base}';")
                 text = text.replace("const API_BASE = '/api';", f"const API_BASE = '{base}';")
                 return HTMLResponse(text)
             return _serve

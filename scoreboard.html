@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <script src="./env-config.js"></script>
   <script src="./sentry-bundle.min.js"></script>
   <script src="./sentry-init.js"></script>
   <meta charset="UTF-8" />
@@ -460,9 +461,9 @@
   <script src="./i18n.js"></script>
   <script src="./shortcuts.js"></script>
   <script>
-    const SUPABASE_URL = 'https://hvhnfttrfouajlyhvunq.supabase.co';
-    const SUPABASE_KEY = 'sb_publishable_MhYQksUcHaJur_Yzf5Dj2w_GNPUisxB'; // pragma: allowlist secret -- publishable key, public by design
-    const API_BASE = 'https://neet-ai-production.up.railway.app'; // needed for /report-question -- this page otherwise only talks to Supabase directly
+    const SUPABASE_URL = NEET_ENV.SUPABASE_URL;
+    const SUPABASE_KEY = NEET_ENV.SUPABASE_KEY;
+    const API_BASE = NEET_ENV.API_BASE; // needed for /report-question -- this page otherwise only talks to Supabase directly
     const { createClient } = supabase;
     const client = createClient(SUPABASE_URL, SUPABASE_KEY);
 

@@ -193,7 +193,7 @@ def _admin_pdf_review_routes(server):
             with open(os.path.join(HERE, "admin-pdf-review.html"), "r", encoding="utf-8") as f:
                 text = f.read()
             return HTMLResponse(text.replace(
-                "const API_BASE = 'https://neet-ai-production.up.railway.app';", f"const API_BASE = '{base}';",
+                "const API_BASE = NEET_ENV.API_BASE;", f"const API_BASE = '{base}';",
             ))
 
         # Every other local, relative resource admin-pdf-review.html's <head>/<script> tags

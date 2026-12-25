@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <script src="./env-config.js"></script>
   <script src="./sentry-bundle.min.js"></script>
   <script src="./sentry-init.js"></script>
   <meta charset="UTF-8" />
@@ -241,7 +242,7 @@
   <script src="./theme.js"></script>
   <script src="./i18n.js"></script>
   <script>
-    const API_BASE = 'https://neet-ai-production.up.railway.app'; // needed for /report-question -- this page otherwise only talks to Supabase directly
+    const API_BASE = NEET_ENV.API_BASE; // needed for /report-question -- this page otherwise only talks to Supabase directly
 
     // Hoisted up from their original spots further down (each right before the function that
     // first uses it) -- those placements put each const's own declaration AFTER
@@ -325,7 +326,7 @@ if (rankBtn) rankBtn.href = `./rank-predictor.html?score=${Math.max(0, data.scor
     async function saveFromResults(i) {
       const q = data.results[i];
       const { createClient } = supabase;
-      const client = createClient('https://hvhnfttrfouajlyhvunq.supabase.co', 'sb_publishable_MhYQksUcHaJur_Yzf5Dj2w_GNPUisxB');
+      const client = createClient(NEET_ENV.SUPABASE_URL, NEET_ENV.SUPABASE_KEY);
       const { data: { session } } = await client.auth.getSession();
       if (!session) { alert('Please log in to save questions.'); return; }
       const btn = document.getElementById('save-' + i);

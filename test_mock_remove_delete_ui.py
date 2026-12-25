@@ -120,7 +120,7 @@ def main():
         with open(os.path.join(HERE, "admin-pdf-review.html"), "r", encoding="utf-8") as f:
             text = f.read()
         return HTMLResponse(text.replace(
-            "const API_BASE = 'https://neet-ai-production.up.railway.app';", f"const API_BASE = '{base}';",
+            "const API_BASE = NEET_ENV.API_BASE;", f"const API_BASE = '{base}';",
         ))
 
     for name, media in [("mock-question-add.js", "application/javascript"), ("confirm-modal.js", "application/javascript"),

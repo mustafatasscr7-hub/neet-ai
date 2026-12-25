@@ -7,7 +7,9 @@
 // Adds X-Device-Id to every fetch this page makes to the NEET-AI API, and only there -- never to
 // Supabase or any other origin. Load it before any script that calls the API or getDeviceId().
 (function () {
-  const API_ORIGIN = 'https://neet-ai-production.up.railway.app';
+  // Falls back to the production origin if env-config.js (loaded before this file on every
+  // page) somehow didn't run -- same defensive pattern sentry-init.js uses for the same reason.
+  const API_ORIGIN = (window.NEET_ENV && window.NEET_ENV.API_BASE) || 'https://neet-ai-production.up.railway.app';
   let cached = null;
 
   // Same shape the app and older pages generate; cached so a browser that blocks localStorage

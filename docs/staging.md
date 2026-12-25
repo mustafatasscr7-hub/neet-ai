@@ -47,3 +47,12 @@ needed (noted in the schema file).
   at the `staging` branch, served from `dev.neet-ai.com`. Vercel redeploys automatically
   on push, the same way production does from `main`.
 - Only ever push the `staging` branch for this environment — `main` stays production.
+
+## Frontend host switch
+
+Every page loads `env-config.js` first and reads `window.NEET_ENV.{API_BASE,SUPABASE_URL,
+SUPABASE_KEY}` instead of hardcoding them. On any hostname starting with `dev.` or
+containing `staging`, it points at the staging backend and the staging Supabase project;
+every other hostname (including local dev) keeps the exact production values. No code
+change is needed to add a second staging-like preview host — just give it a hostname that
+matches one of those two rules.

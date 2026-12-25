@@ -2,6 +2,8 @@
   - APP_ENV=staging adds `X-Robots-Tag: noindex` to every response (see
     server._StagingRobotsMiddleware) and makes /health/ready report {"env": "staging"}.
   - https://dev.neet-ai.com is in CORSMiddleware's allow_origins.
+  - vercel.json's CSP connect-src (both header blocks) includes the staging backend and the
+    staging Supabase project, alongside every production address.
 
 The conditional `if APP_ENV == "staging": app.add_middleware(...)` only runs at module import
 time, and this suite's own conftest.py never sets APP_ENV -- so the "it actually turns on"
@@ -11,6 +13,7 @@ already built).
 
 Run with: pytest test_staging_env_markers.py
 """
+import json
 import os
 import subprocess
 import sys
@@ -40,6 +43,36 @@ def test_dev_origin_in_cors_allowlist():
     assert "https://dev.neet-ai.com" in kwargs["allow_origins"]
     # The production origin must still be there too -- this is additive, not a replacement.
     assert "https://neet-ai-jet.vercel.app" in kwargs["allow_origins"]
+
+
+def _vercel_csp_connect_src_values():
+    """Returns a {source: set(connect-src URLs)} map, one entry per header block in
+    vercel.json -- order-independent, since the exact position of a new address in the
+    space-separated connect-src string doesn't matter, only that every existing one is kept."""
+    with open(os.path.join(REPO_ROOT, "vercel.json"), encoding="utf-8") as f:
+        config = json.load(f)
+    out = {}
+    for block in config["headers"]:
+        for header in block["headers"]:
+            if header["key"] == "Content-Security-Policy":
+                for directive in header["value"].split(";"):
+                    directive = directive.strip()
+                    if directive.startswith("connect-src "):
+                        out[block["source"]] = set(directive.split()[1:])
+    return out
+
+
+def test_vercel_csp_connect_src_has_staging_and_keeps_production():
+    for source, values in _vercel_csp_connect_src_values().items():
+        # Every production address that was already there must still be there -- additive only.
+        assert "'self'" in values, (source, values)
+        assert "https://neet-ai-production.up.railway.app" in values, (source, values)
+        assert "https://hvhnfttrfouajlyhvunq.supabase.co" in values, (source, values)
+        assert "https://o4512124002762752.ingest.de.sentry.io" in values, (source, values)
+        assert "https://dev.neet-ai.com" in values, (source, values)
+        # The two new staging addresses from docs/staging.md / env-config.js.
+        assert "https://neet-ai-staging-production.up.railway.app" in values, (source, values)
+        assert "https://hyejyrvxkbvjecfapryj.supabase.co" in values, (source, values)
 
 
 def test_robots_middleware_not_registered_outside_staging():

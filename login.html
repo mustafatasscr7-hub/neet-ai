@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <script src="./env-config.js"></script>
   <script src="./sentry-bundle.min.js"></script>
   <script src="./sentry-init.js"></script>
   <meta charset="UTF-8" />
@@ -347,8 +348,8 @@
   <script src="./theme.js"></script>
   <script src="./i18n.js"></script>
   <script>
-    const SUPABASE_URL = 'https://hvhnfttrfouajlyhvunq.supabase.co'
-    const SUPABASE_KEY = 'sb_publishable_MhYQksUcHaJur_Yzf5Dj2w_GNPUisxB'
+    const SUPABASE_URL = NEET_ENV.SUPABASE_URL
+    const SUPABASE_KEY = NEET_ENV.SUPABASE_KEY
     const { createClient } = supabase
     const client = createClient(SUPABASE_URL, SUPABASE_KEY)
 
@@ -447,7 +448,7 @@
     })
 
     // ---------- Phone + OTP login ----------
-    const AUTH_API_BASE = 'https://neet-ai-production.up.railway.app'
+    const AUTH_API_BASE = NEET_ENV.API_BASE
     let currentOtpPhone = ''
     let resendTimerInterval = null
 

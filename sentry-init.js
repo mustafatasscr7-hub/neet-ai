@@ -19,7 +19,10 @@
   var RELEASE = "a5ed3f10a797ed58fbc313cec993b50561f66242"; // pragma: allowlist secret -- a git commit sha, not a credential
 
   var DSN = "https://7092525c27d5abde0daaed70a71bc553@o4512124002762752.ingest.de.sentry.io/4512624702586960";
-  var API_ORIGIN = "https://neet-ai-production.up.railway.app";
+  // Falls back to the production origin if env-config.js (loaded right before this file on
+  // every page) didn't run for any reason -- same "must never break the page" rule as the rest
+  // of this file.
+  var API_ORIGIN = (window.NEET_ENV && window.NEET_ENV.API_BASE) || "https://neet-ai-production.up.railway.app";
 
   // Any field with one of these names is dropped outright wherever it shows up in extra/context/
   // breadcrumb data -- these are exactly the shapes a doubt, an answer or a login field take

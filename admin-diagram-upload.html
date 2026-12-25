@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <script src="./env-config.js"></script>
   <script src="./sentry-bundle.min.js"></script>
   <script src="./sentry-init.js"></script>
 <meta charset="UTF-8"/>
@@ -213,7 +214,7 @@
 
 <script src="./confirm-modal.js"></script>
 <script>
-  const API_BASE = 'https://neet-ai-production.up.railway.app';
+  const API_BASE = NEET_ENV.API_BASE;
   let adminKey = sessionStorage.getItem('admin_key') || '';
   // Each pending upload: { id, base64, mediaType, filename, name, description, nameHi,
   // descriptionHi }. Subject/Class/Chapter/Subtopic are shared fields applied to the whole

@@ -108,7 +108,7 @@ def main():
         with open(os.path.join(HERE, "admin-pyq-preview.html"), "r", encoding="utf-8") as f:
             text = f.read()
         return HTMLResponse(text.replace(
-            "const API_BASE = 'https://neet-ai-production.up.railway.app';",
+            "const API_BASE = NEET_ENV.API_BASE;",
             f"const API_BASE = '{base}';",
         ))
 
