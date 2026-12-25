@@ -786,5 +786,70 @@ console.log('Reaction condition above/below the arrow -- "\u2192{above}" / "\u21
     assert.strictEqual(FormulaFormat.tidyEquations('A\u2192B').text, 'A \u2192 B'));
 }
 
+console.log('Structure-diagram "[[struct]]" blocks -- opaque, untouched by every normalizer, rendered as a fixed-width character grid');
+{
+  // A synthetic (never a real book drawing) struct block, as server.py's own layout would
+  // produce it for an invented two-atom chain.
+  const STRUCT_TEXT = 'CH3\u2013CH3\n[[struct]]\n CH3    \n      \\   \n         CH3\n[[/struct]]';
+
+  test('parsePreview recognizes a "[[struct]]" block as its own block type, markers stripped', () => {
+    const blocks = FormulaFormat.parsePreview(STRUCT_TEXT);
+    assert.strictEqual(blocks.length, 2);
+    assert.deepStrictEqual(blocks[0], { type: 'line', runs: [{ type: 'text', value: 'CH3\u2013CH3' }] });
+    assert.strictEqual(blocks[1].type, 'struct');
+    assert.strictEqual(blocks[1].content, ' CH3    \n      \\   \n         CH3');
+  });
+  test('an unclosed "[[struct]]" (no matching "[[/struct]]") still produces a best-effort struct block, never a crash', () => {
+    const blocks = FormulaFormat.parsePreview('before\n[[struct]]\n CH3\n   \\\n');
+    assert.strictEqual(blocks[blocks.length - 1].type, 'struct');
+  });
+
+  test('renderStructBlockHtml renders one fixed-width char span per character, one row div per line', () => {
+    const html = FormulaFormat.renderStructBlockHtml(' C\\', (s) => s);
+    assert.strictEqual(html, '<div class="ncert-struct-block"><div class="ncert-struct-row">'
+      + '<span class="ncert-struct-char">&nbsp;</span>'
+      + '<span class="ncert-struct-char">C</span>'
+      + '<span class="ncert-struct-char">\\</span>'
+      + '</div></div>');
+  });
+  test('renderStructBlockHtml renders a blank line as a single non-breaking-space char span, never an empty div', () => {
+    const html = FormulaFormat.renderStructBlockHtml('', (s) => s);
+    assert.strictEqual(html, '<div class="ncert-struct-block"><div class="ncert-struct-row"><span class="ncert-struct-char">&nbsp;</span></div></div>');
+  });
+  test('renderStructBlockHtml escapes HTML-significant characters via the caller-supplied escapeFn', () => {
+    const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const html = FormulaFormat.renderStructBlockHtml('<', esc);
+    assert(html.includes('&lt;'));
+  });
+
+  test('isInsideStructBlock is true for a caret positioned inside the block, false outside it', () => {
+    assert.strictEqual(FormulaFormat.isInsideStructBlock(STRUCT_TEXT, STRUCT_TEXT.indexOf('CH3', STRUCT_TEXT.indexOf('[[struct]]'))), true);
+    assert.strictEqual(FormulaFormat.isInsideStructBlock(STRUCT_TEXT, 0), false);
+    assert.strictEqual(FormulaFormat.isInsideStructBlock(STRUCT_TEXT, STRUCT_TEXT.length), false);
+  });
+
+  test('ffFormatText never touches anything inside a struct block (a bare "/" and "\\" survive, no chemistry-formula detection fires)', () => {
+    assert.strictEqual(FormulaFormat.formatText(STRUCT_TEXT).text, STRUCT_TEXT);
+  });
+  test('ffTidyEquations never touches anything inside a struct block (no stray spacing applied around its "\\")', () => {
+    assert.strictEqual(FormulaFormat.tidyEquations(STRUCT_TEXT).text, STRUCT_TEXT);
+  });
+  test('ffConvertFractions never merges lines inside a struct block, even ones shaped like its own patterns', () => {
+    const text = '[[struct]]\n3\n---\n4\n[[/struct]]';
+    assert.deepStrictEqual(FormulaFormat.convertFractions(text), { text: text, count: 0 });
+  });
+  test('smartTypingTransform-reused pipeline (formatText+tidyEquations) is a true no-op on an already-stored struct block', () => {
+    assert.strictEqual(FormulaFormat.smartTypingTransform(STRUCT_TEXT), null);
+  });
+
+  function types(s) { return FormulaFormat.checkSectionIssues(s).map(x => x.type); }
+  test('Chapter check never flags anything inside a struct block (lone slash, lone-char lines, double spaces all suppressed)', () =>
+    assert.deepStrictEqual(types(STRUCT_TEXT), []));
+  test('Chapter check still flags issues OUTSIDE a struct block normally', () =>
+    assert(types('ratio is 5/6 roughly\n' + STRUCT_TEXT).includes('lone_slash')));
+  test('Chapter check on a text with only an unclosed struct block raises no issues (never half-flags a partial block)', () =>
+    assert.deepStrictEqual(types('[[struct]]\n 1\n/\n'), []));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

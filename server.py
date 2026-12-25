@@ -21023,18 +21023,52 @@ _NCERT_FORMULA_UNCERTAIN_RE = re.compile(r"\[\?(.*?)\?\]", re.S)
 # The model's own self-reported counts, on the final line of its response -- see the prompt's own
 # "COUNTS:" instruction. Parsed out before anything else touches the text (the admin never sees
 # this line at all), then compared against what the server itself counts in the transcription --
-# see _ncert_formula_completeness_check below for why this line exists.
-_NCERT_FORMULA_COUNTS_RE = re.compile(r"\n?COUNTS:\s*equals\s*=\s*(\d+)\s+fractions\s*=\s*(\d+)\s+arrows\s*=\s*(\d+)\s*$", re.I)
+# see _ncert_formula_completeness_check/_ncert_formula_actual_struct_counts below for why this
+# line exists. One shape for every response kind (equals/fractions/arrows/lines for a plain
+# equation, atoms/bonds for a structure, the fields irrelevant to that kind always reported as 0
+# -- see the prompt's own instruction) rather than a different COUNTS shape per kind, to keep both
+# the instruction and this regex simple. Group order: equals, fractions, arrows, lines, atoms, bonds.
+_NCERT_FORMULA_COUNTS_RE = re.compile(
+    r"\n?COUNTS:\s*equals\s*=\s*(\d+)\s+fractions\s*=\s*(\d+)\s+arrows\s*=\s*(\d+)\s+lines\s*=\s*(\d+)\s+atoms\s*=\s*(\d+)\s+bonds\s*=\s*(\d+)\s*$",
+    re.I,
+)
 
 # A figure/diagram image never gets transcribed as text at all (see the prompt's own "FIGURE:"
 # instruction) -- this is the sentinel that tells the two apart. Reason text kept short on
 # purpose (shown verbatim in the dialog).
 _NCERT_FORMULA_FIGURE_RE = re.compile(r"^\s*FIGURE:\s*(.*)$", re.I | re.S)
 
+# A simple skeletal/zigzag structure drawing -- see _ncert_struct_layout's own header for the
+# exact atoms/bonds JSON schema this introduces, and admin-ncert-content.html's
+# ffRenderStructBlockHtml for how the resulting "[[struct]]" block it produces gets displayed.
+_NCERT_FORMULA_STRUCT_RE = re.compile(r"^\s*STRUCT:\s*", re.I | re.S)
+# A ring/heterocycle/sugar-ring or anything else too intricate to lay out as a simple atom/bond
+# grid -- never drawn (see _ncert_formula_render_ring for why), just its formula/name if read.
+_NCERT_FORMULA_RING_RE = re.compile(r"^\s*RING:\s*", re.I | re.S)
+_NCERT_FORMULA_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```\s*$", re.I)
+
+
+def _ncert_formula_strip_fences(s: str) -> str:
+    """The prompt explicitly asks for raw JSON, never a markdown code fence -- stripped anyway,
+    defensively, since a vision model ignoring that one instruction is far more likely than it
+    getting the JSON itself wrong."""
+    return _NCERT_FORMULA_CODE_FENCE_RE.sub("", s.strip()).strip()
+
+
 _NCERT_FORMULA_IMAGE_PROMPT = """You are looking at one cropped image from an NCERT textbook page. First decide what kind of image this is.
 
-If the image is MAINLY a structure drawing, molecular/organic structure diagram, apparatus sketch, circuit diagram, graph/plot, photograph, or a reaction mechanism shown with curved arrows (not a typed-looking equation) -- i.e. something that cannot be faithfully typed as text at all -- respond with ONLY this single line and nothing else:
-FIGURE: <one short plain-English reason, e.g. "This is a structure diagram, it cannot be typed as text.">
+If the image is a skeletal/zigzag organic structure drawing -- a chain of atoms (drawn as plain atoms with labels like "CH3"/"CH2"/"CH"/"OH", not implicit unlabelled vertices) connected by straight bonds, with at most simple straight branches, and NO ring anywhere in it -- respond with ONLY this, nothing else:
+STRUCT:
+{"structures": [{"caption": "<the printed label under/beside it, e.g. \\"(b)\\" or \\"Ethane\\", or null>", "group": <int>, "atoms": [{"id": "<short unique id>", "label": "<e.g. CH\\u2083, CH\\u2082, CH, OH -- Unicode subscripts, same convention as everywhere else>", "row": <int>, "col": <int>}, ...], "bonds": [{"a": "<atom id>", "b": "<atom id>", "order": 1|2|3}, ...]}, ...]}
+Coordinate rules, read carefully -- these are what keep the final drawing from drifting out of alignment, since a deterministic layout (never your own free-hand text) renders this data: col is the left-to-right position along the chain, starting at 0, incrementing by exactly 1 per atom, left to right, with NO gaps. row 0 and row 1 are the two alternating zigzag positions (a "peak" atom and a "valley" atom next to each other always differ by exactly 1 in both row and col). A branch hanging straight down from a row-1 atom is its own atom at row 2, SAME col, joined by a bond with no row/col change needed on the branch atom's own neighbors; a branch hanging straight up from a row-0 atom is row -1, same col. Every bond's two atoms must differ by exactly 1 in col and by exactly 1 in row (a diagonal zigzag bond), or by exactly 1 in row with the SAME col (a vertical branch bond), or by exactly 1 in col with the SAME row (a rare flat/horizontal segment, e.g. a C=O off the end of a chain) -- never anything else. Several structures shown together keep their own left-to-right order: give structures meant to appear SIDE BY SIDE the SAME "group" number, and ones stacked one below the other DIFFERENT "group" numbers, in the order they appear in the image.
+
+If the image is a ring (benzene, cyclohexane, a heterocycle, a sugar ring, fused rings) or any other structure too intricate to reduce to the simple atom/bond grid above -- respond with ONLY this, nothing else:
+RING:
+{"molecular_formula": "<e.g. C6H12O6, Unicode subscripts>", "condensed_formula": "<a condensed/line formula if one is shown or obviously derivable, else empty string>", "name": "<the printed name if shown, else null>"}
+Never force a ring or a fused/complex structure into the STRUCT shape above -- a wrong ring drawn as confident-looking text is worse than admitting it needs a human to check it against the book.
+
+If the image is some OTHER kind of non-text figure entirely -- a graph/plot, a circuit diagram, an apparatus sketch, a photograph, or a reaction mechanism shown with curved arrows -- respond with ONLY this single line and nothing else:
+FIGURE: <one short plain-English reason, e.g. "This is a graph, it cannot be typed as text.">
 Do this even if a short text label or caption appears under or beside the drawing -- only transcribe that label on its own if the ENTIRE image is that text with no drawing at all.
 
 Otherwise, transcribe the mathematical or chemical equation/formula/reaction shown EXACTLY as written, left to right, top to bottom. Go term by term: every number, every variable, every "=" sign, every operator, every fraction, every arrow -- nothing skipped, nothing added, nothing solved, nothing simplified, nothing explained. Do not evaluate it. Do not add any commentary of your own.
@@ -21057,9 +21091,9 @@ Use exactly this stored plain-text format -- the same one this content editor al
 
 If any single part of the image is blurry, ambiguous, cut off, or you are not genuinely certain of it, wrap ONLY that part in "[?" and "?]", for example "[?NAD?]" if you cannot be fully sure a word is "NAD". Never guess silently and present a guess as certain -- when in doubt, mark it. Leave every part you ARE certain of outside the brackets, written normally. If something cannot be represented in plain text at all by any rule above, mark that part "[?...?]" with a short reason instead of guessing a stand-in.
 
-Return ONLY the transcribed text (or the single "FIGURE:" line), nothing else -- no preamble, no markdown code fences, no explanation of what you did. UNLESS you returned a "FIGURE:" line, end your response with exactly one more line, on its own, with no other text after it:
-COUNTS: equals=<N> fractions=<M> arrows=<K>
-where N is how many "=" signs you can see in the image, M is how many fraction bars/divisions you can see (count a fraction nested inside another fraction as 2), and K is how many reaction/equilibrium arrows you can see. Count what is actually in the IMAGE, not what you ended up typing."""
+Return ONLY the transcribed text, or the single "FIGURE:"/"RING:" line, or the "STRUCT:"/"RING:" JSON, nothing else -- no preamble, no markdown code fences, no explanation of what you did. UNLESS you returned a "FIGURE:" line, end your response with exactly one more line, on its own, with no other text after it:
+COUNTS: equals=<N> fractions=<M> arrows=<K> lines=<L> atoms=<P> bonds=<Q>
+N/M/K are how many "=" signs, fraction bars/divisions (count a fraction nested inside another fraction as 2), and reaction/equilibrium arrows you can see in the image -- use 0 0 0 for a STRUCT or RING response, since those don't apply. L is how many separate visually-distinct lines/rows the image shows (the same count the "one line of text per visually distinct line" rule above refers to) -- use 0 for a RING response, since there is no line-by-line text being produced there. P/Q are how many atoms and bonds you can see in the image -- use 0 0 for a plain equation/reaction or a RING response, since those don't apply either. Count what is actually in the IMAGE, not what you ended up typing."""
 
 # A second, independent pass over the exact same image: same model, same prompt, a different
 # sampling temperature (see the two generate_content calls below) -- cheap insurance against a
@@ -21069,25 +21103,28 @@ _NCERT_FORMULA_READ_TEMPERATURES = (0.0, 0.4)
 
 
 def _ncert_formula_strip_counts(text: str):
-    """Splits the model's own trailing "COUNTS: equals=N fractions=M arrows=K" line off `text`,
-    returning (transcription_without_counts_line, (N, M, K) or None if the line was missing/
-    malformed -- a missing/malformed line is just treated as "no self-reported counts", not an
-    error, since a transcription is still useful without it."""
+    """Splits the model's own trailing "COUNTS: equals=N fractions=M arrows=K lines=L atoms=P
+    bonds=Q" line off `text`, returning (text_without_counts_line, (N, M, K, L, P, Q) or None if
+    the line was missing/malformed -- a missing/malformed line is just treated as "no self-reported
+    counts", not an error, since a transcription/structure is still useful without it."""
     m = _NCERT_FORMULA_COUNTS_RE.search(text)
     if not m:
         return text.strip(), None
     body = text[: m.start()].rstrip()
-    return body, (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return body, tuple(int(g) for g in m.groups())
 
 
 def _ncert_formula_actual_counts(text: str):
     """The server's own count of "=" signs, fraction bars (every recognized "(... / ...)" span,
     including a nested one counted once for its own slash plus once for each nested fraction
-    inside it -- matching the model's own "count a nested fraction as 2" instruction), and
-    reaction/equilibrium arrows, in the FINAL (already [?...?]-marked) transcription text --
-    compared against the model's own self-reported counts by _ncert_formula_completeness_check."""
+    inside it -- matching the model's own "count a nested fraction as 2" instruction), reaction/
+    equilibrium arrows, and lines (the same "one line of text per visually distinct line in the
+    image" the prompt's own transcription rule already asks for), in the FINAL (already
+    [?...?]-marked) transcription text -- compared against the model's own self-reported counts by
+    _ncert_formula_completeness_check."""
     equals = text.count("=")
     arrows = len(re.findall(r"[\u2192\u21cc]", text))
+    lines = text.count("\n") + 1 if text else 0
     fractions = 0
     depth = 0
     for i, ch in enumerate(text):
@@ -21097,17 +21134,259 @@ def _ncert_formula_actual_counts(text: str):
             depth = max(0, depth - 1)
         elif ch == "/" and depth > 0:
             fractions += 1
-    return equals, fractions, arrows
+    return equals, fractions, arrows, lines
 
 
 def _ncert_formula_completeness_check(text: str, reported_counts) -> bool:
-    """True if `text`'s own actual counts disagree with what the model reported seeing in the
-    image for this same read -- see the prompt's own "COUNTS:" instruction for where
-    `reported_counts` comes from. A missing self-report (None) is never treated as a mismatch --
-    there's nothing to disagree with."""
+    """True if `text`'s own actual equals/fractions/arrows/lines counts disagree with what the
+    model reported seeing in the image for this same read -- see the prompt's own "COUNTS:"
+    instruction for where `reported_counts` (a 6-tuple; only the first 4 fields apply to plain
+    text) comes from. A missing self-report (None) is never treated as a mismatch -- there's
+    nothing to disagree with."""
     if reported_counts is None:
         return False
-    return _ncert_formula_actual_counts(text) != tuple(reported_counts)
+    return _ncert_formula_actual_counts(text) != tuple(reported_counts[:4])
+
+
+def _ncert_formula_actual_struct_counts(structures: list):
+    """The server's own count of atoms/bonds across every structure in one read's own JSON data
+    -- compared against that same read's self-reported atoms=/bonds= counts, the structure-drawing
+    equivalent of _ncert_formula_actual_counts/_ncert_formula_completeness_check above."""
+    atoms = sum(len(s.get("atoms") or []) for s in structures)
+    bonds = sum(len(s.get("bonds") or []) for s in structures)
+    return atoms, bonds
+
+
+# ---------------- Structure-diagram layout (deterministic, no model text-art) ----------------
+# The model (see _NCERT_FORMULA_IMAGE_PROMPT's own "STRUCT:" instruction) returns STRUCTURED
+# atom/bond data for a simple skeletal/zigzag structure drawing -- never free-hand text art, which
+# reliably misaligns -- and these pure functions lay it out into the stored
+# "[[struct]]"/"[[/struct]]" plain-text block, reproducing the printed drawing's own arrangement.
+# See admin-ncert-content.html's own renderer (ffRenderStructBlockHtml in formula-format.js) for
+# how this plain text becomes an aligned monospace grid on screen -- these functions only ever
+# produce plain text, nothing HTML, and never call the model.
+#
+# Schema (the body of a "STRUCT:" response, after its own "COUNTS:" line is stripped off --
+# see _ncert_formula_one_read): {"structures": [{"caption": str|None, "group": int,
+# "atoms": [...], "bonds": [...]}, ...]}.
+# Atom: {"id": str, "label": str, "row": int, "col": int} -- col is the left-to-right position
+# along the chain (0, 1, 2, ... with no gaps); row 0 and row 1 are the two alternating zigzag
+# positions, a branch hanging down from a row-1 atom is its own atom at row 2 (same col), hanging
+# up from a row-0 atom is row -1 (same col) -- see the prompt's own coordinate rules, which this
+# layout takes as given (never re-derived from pixels, there is no image here, only this JSON).
+# Bond: {"a": atom_id, "b": atom_id, "order": 1|2|3} -- direction is always DERIVED from the two
+# atoms' own row/col (same row = horizontal, same col = vertical, both differ by exactly 1 =
+# diagonal), never trusted as free-form model text, so a bond's glyph is always geometrically
+# consistent with where its two atoms actually are. A bond whose two atoms aren't adjacent in
+# exactly one of those three ways raises StructureTooComplexError -- the caller
+# (admin_ncert_formula_from_image) catches that and routes the whole structure to the same
+# "too complex, don't guess" path a real ring gets (see _ncert_formula_render_ring).
+# "group": structures sharing the same group number are placed SIDE BY SIDE (horizontally,
+# row-matched, a fixed gap between them); different group numbers are stacked vertically, each
+# group separated by a blank line -- groups appear in the order their first structure appears in
+# the list, exactly like the image (Python dict/OrderedDict preserves first-insertion order).
+_STRUCT_CELL_MIN_WIDTH = 4
+_STRUCT_GAP_WIDTH = 3  # columns reserved between adjacent columns for a horizontal bond's glyph
+_STRUCT_SIDE_BY_SIDE_GAP = "    "
+
+
+class StructureTooComplexError(Exception):
+    """Raised when a structure's own atom/bond data can't be laid out as a simple grid (missing
+    atoms, a bond that isn't row/col-adjacent in a recognized way, an unsupported bond order, or
+    no atoms at all) -- the caller treats this exactly like a ring: never drawn, flagged
+    "[?ring or complex structure, check against the book?]" instead of guessing."""
+
+
+def _struct_bond_direction(atom_a: dict, atom_b: dict):
+    """Returns (direction, left_atom, right_atom) derived purely from the two atoms' own row/col
+    -- see this module's own header for why a model-supplied direction is never trusted over the
+    real coordinates. `left`/`right` are by column (ties broken arbitrarily, not that ties matter
+    once direction is known). Raises StructureTooComplexError if not recognizably adjacent."""
+    left, right = (atom_a, atom_b) if atom_a["col"] <= atom_b["col"] else (atom_b, atom_a)
+    dc = right["col"] - left["col"]
+    dr = right["row"] - left["row"]
+    if dc == 0 and dr != 0:
+        return "vertical", left, right
+    if dr == 0 and dc == 1:
+        return "horizontal", left, right
+    if dc == 1 and dr == 1:
+        return "down-slant", left, right
+    if dc == 1 and dr == -1:
+        return "up-slant", left, right
+    raise StructureTooComplexError(f"bond between non-adjacent atoms (dc={dc}, dr={dr})")
+
+
+def _struct_bond_glyph(direction: str, order: int) -> str:
+    """Horizontal/vertical get the task's own explicit double/triple glyphs ("=", "||", "\u2261");
+    a diagonal has none specified, so this extends the single-bond character naturally (the
+    task's own general pattern for every other bond shape) by repeating it `order` times."""
+    if order not in (1, 2, 3):
+        raise StructureTooComplexError(f"unsupported bond order {order!r}")
+    if direction == "horizontal":
+        return {1: "-", 2: "=", 3: "\u2261"}[order]
+    if direction == "vertical":
+        return {1: "|", 2: "||", 3: "|||"}[order]
+    if direction == "down-slant":
+        return "\\" * order
+    if direction == "up-slant":
+        return "/" * order
+    raise StructureTooComplexError(f"unknown bond direction {direction!r}")
+
+
+def _ncert_struct_layout_one(struct: dict) -> list:
+    """Lays out one structure's own atoms/bonds into a list of EQUAL-LENGTH text lines (no
+    "[[struct]]" markers, no caption line yet -- see _ncert_struct_layout for how several of these
+    get combined). Every atom label sits centered in its own fixed-width cell so slanted bonds
+    meet it cleanly, per the task's own spec. Raises StructureTooComplexError for anything that
+    can't be a clean grid."""
+    atoms = struct.get("atoms") or []
+    bonds = struct.get("bonds") or []
+    if not atoms:
+        raise StructureTooComplexError("no atoms")
+    by_id = {a["id"]: a for a in atoms}
+    cell_w = max(_STRUCT_CELL_MIN_WIDTH, max(len(a["label"]) for a in atoms) + 2)
+    col_w = cell_w + _STRUCT_GAP_WIDTH
+    min_row = min(a["row"] for a in atoms)
+    max_row = max(a["row"] for a in atoms)
+    min_col = min(a["col"] for a in atoms)
+    max_col = max(a["col"] for a in atoms)
+    n_rows = max_row - min_row + 1
+    n_cols = max_col - min_col + 1
+    width = n_cols * col_w
+    # One canvas line per atom-row, plus one "connector" line between each pair of adjacent atom-
+    # rows (for vertical/diagonal bonds) -- 2*n_rows-1 lines total; a horizontal bond shares its
+    # own row's line instead of needing a connector line of its own.
+    canvas = [[" "] * width for _ in range(2 * n_rows - 1)]
+
+    def col_center(col):
+        return (col - min_col) * col_w + cell_w // 2
+
+    def write(line_idx, start, s):
+        for k, ch in enumerate(s):
+            canvas[line_idx][start + k] = ch
+
+    for a in atoms:
+        line_idx = 2 * (a["row"] - min_row)
+        start = (a["col"] - min_col) * col_w
+        write(line_idx, start, a["label"].center(cell_w))
+
+    for b in bonds:
+        a1, a2 = by_id.get(b["a"]), by_id.get(b["b"])
+        if a1 is None or a2 is None:
+            raise StructureTooComplexError(f"bond references unknown atom {b.get('a')!r}/{b.get('b')!r}")
+        direction, left, right = _struct_bond_direction(a1, a2)
+        glyph = _struct_bond_glyph(direction, b.get("order", 1))
+        if direction == "horizontal":
+            line_idx = 2 * (left["row"] - min_row)
+            gap_start = (left["col"] - min_col) * col_w + cell_w
+            write(line_idx, gap_start + (_STRUCT_GAP_WIDTH - len(glyph)) // 2, glyph)
+        else:
+            # The connector sits between the two atoms' own rows regardless of which one is
+            # "left" by column -- an up-slant's right-by-column atom is the HIGHER (smaller-row)
+            # one, so min(a1["row"], a2["row"]) is the correct anchor, not left["row"].
+            line_idx = 2 * (min(a1["row"], a2["row"]) - min_row) + 1
+            pos = col_center(left["col"]) if direction == "vertical" else (col_center(left["col"]) + col_center(right["col"])) // 2
+            write(line_idx, pos - len(glyph) // 2, glyph)
+
+    # Deliberately NOT rstripped per-line here -- every line in this one structure must stay the
+    # SAME fixed width (an independent per-line rstrip would make row0's width diverge from
+    # row1's whenever one row's rightmost column is blank, silently breaking the side-by-side
+    # combiner's assumption, in _ncert_struct_layout below, that every line of one structure
+    # shares one width).
+    return ["".join(row) for row in canvas]
+
+
+def _ncert_struct_layout(structures: list) -> str:
+    """Pure function, no model involvement: lays out `structures` (the model's own atom/bond
+    data) into one "[[struct]]"/"[[/struct]]" block, side by side within a group and stacked
+    across groups, each with its own caption line beneath it if given. Propagates
+    StructureTooComplexError (never caught here) for anything that can't be drawn as a clean grid
+    -- the caller is what decides to fall back to the ring/complex-structure path."""
+    groups = OrderedDict()
+    for s in structures:
+        groups.setdefault(s.get("group", 0), []).append(s)
+
+    stacked_blocks = []
+    for group_structs in groups.values():
+        per_struct_lines = []
+        for s in group_structs:
+            lines = _ncert_struct_layout_one(s)
+            caption = s.get("caption")
+            if caption:
+                width = len(lines[0]) if lines else len(caption)
+                lines = lines + [caption.center(width) if len(caption) < width else caption]
+            per_struct_lines.append(lines)
+        height = max(len(ls) for ls in per_struct_lines)
+        padded = []
+        for ls in per_struct_lines:
+            width = len(ls[0]) if ls else 0
+            padded.append(ls + [" " * width] * (height - len(ls)))
+        rows = [_STRUCT_SIDE_BY_SIDE_GAP.join(ls[i] for ls in padded) for i in range(height)]
+        stacked_blocks.append("\n".join(rows))
+
+    body = "\n\n".join(stacked_blocks)
+    return f"[[struct]]\n{body}\n[[/struct]]"
+
+
+def _ncert_struct_condensed_formula(struct: dict) -> str:
+    """Condensed structural formula (e.g. "CH3\u2013CH2\u2013CH(CH3)\u2013CH2\u2013CH2\u2013CH2\u2013CH3"),
+    generated by code from the same atom/bond data the layout above uses -- never free-hand model
+    text. Backbone = every atom at row 0 or 1 (this module's own zigzag-row convention, see
+    _ncert_struct_layout_one's own header); anything else is a branch, shown in parentheses right
+    after the backbone atom in its own column that it's attached to."""
+    atoms = struct.get("atoms") or []
+    bonds = struct.get("bonds") or []
+    backbone = sorted((a for a in atoms if a["row"] in (0, 1)), key=lambda a: a["col"])
+    bond_order = {}
+    for b in bonds:
+        bond_order[frozenset((b["a"], b["b"]))] = b.get("order", 1)
+    bond_glyph = {1: "\u2013", 2: "=", 3: "\u2261"}  # en dash for a single bond -- never a plain hyphen, to stay visually distinct from a word hyphen
+
+    branch_by_col = {}
+    for a in atoms:
+        if a["row"] not in (0, 1):
+            branch_by_col.setdefault(a["col"], []).append(a)
+
+    parts = []
+    for i, atom in enumerate(backbone):
+        label = atom["label"]
+        for branch_atom in branch_by_col.get(atom["col"], []):
+            label += f"({branch_atom['label']})"
+        parts.append(label)
+        if i + 1 < len(backbone):
+            nxt = backbone[i + 1]
+            order = bond_order.get(frozenset((atom["id"], nxt["id"])), 1)
+            parts.append(bond_glyph.get(order, "\u2013"))
+    return "".join(parts)
+
+
+def _ncert_formula_render_struct(structures: list) -> str:
+    """Builds the full stored-text result for a structure drawing: one condensed structural
+    formula line per structure (generated by code, see _ncert_struct_condensed_formula), then the
+    "[[struct]]"/"[[/struct]]" block itself (see _ncert_struct_layout) -- the exact reproduction
+    of the printed drawing's own layout, never free-hand model text art. Propagates
+    StructureTooComplexError (never caught here) so the caller can fall back to the ring path."""
+    condensed_lines = [_ncert_struct_condensed_formula(s) for s in structures]
+    block = _ncert_struct_layout(structures)
+    return "\n".join(condensed_lines) + "\n" + block
+
+
+def _ncert_formula_render_ring(ring_info: dict) -> str:
+    """Builds the stored-text result for a ring or otherwise-too-complex structure: never drawn
+    (a wrong ring is worse than no ring at all), just its molecular/condensed formula and printed
+    name if the model could read them, with the whole thing wrapped in "[?...?]" so Insert stays
+    blocked until the admin checks it against the book -- fkImgUpdateInsertState in
+    admin-ncert-content.html already gates Insert on any "[?...?]" span, so nothing further is
+    needed there for this to work. No "insert figure placeholder" button here or for a true
+    FIGURE result either -- this editor has no existing image/figure-placeholder convention to
+    reuse (fkInsertFigureLine/FK_FIGURE_LINE_LABEL is a different feature, multi-panel prose
+    labels, not an image-location marker), so per the task's own stated fallback this is
+    message-only."""
+    ring_info = ring_info or {}
+    parts = [str(ring_info[k]) for k in ("name", "molecular_formula", "condensed_formula") if ring_info.get(k)]
+    info = " ".join(parts)
+    reason = "ring or complex structure, check against the book"
+    return f"{info} [?{reason}?]" if info else f"[?{reason}?]"
 
 
 def _ncert_formula_mark_differences(primary: str, secondary: str) -> str:
@@ -21132,26 +21411,53 @@ def _ncert_formula_mark_differences(primary: str, secondary: str) -> str:
     return "".join(out)
 
 
-async def _ncert_formula_one_read(file_bytes: bytes, media_type: str, temperature: float):
-    """One independent Gemini read of the image. Returns (figure_reason_or_None, text,
-    reported_counts, usage) -- figure_reason is set (and every other field is None/empty) when
-    this read says the image is a figure, not a formula."""
+async def _ncert_formula_one_read(file_bytes: bytes, media_type: str, temperature: float) -> dict:
+    """One independent Gemini read of the image. Always returns a dict with a "kind" key:
+    "figure" (+ reason), "struct" (+ structures, reported_counts), "ring" (+ ring_info), or
+    "text" (+ text, reported_counts) -- "usage" is always included. A "STRUCT:" response whose
+    JSON doesn't even parse, or has no structures, is folded into "ring" with an empty ring_info
+    (the same conservative "can't trust this, don't guess" path a real ring gets) rather than
+    raised as an error -- see admin_ncert_formula_from_image for how a "ring" kind is rendered."""
     contents = [genai_types.Content(role="user", parts=[
         genai_types.Part.from_bytes(data=file_bytes, mime_type=media_type),
         genai_types.Part.from_text(text=_NCERT_FORMULA_IMAGE_PROMPT),
     ])]
-    config = genai_types.GenerateContentConfig(max_output_tokens=900, temperature=temperature)
+    config = genai_types.GenerateContentConfig(max_output_tokens=1400, temperature=temperature)
     resp = await asyncio.wait_for(
         gemini_client.aio.models.generate_content(model=NCERT_FORMULA_IMAGE_MODEL, contents=contents, config=config),
         timeout=30,
     )
     raw = (resp.text or "").strip()
     usage = resp.usage_metadata
+
     fm = _NCERT_FORMULA_FIGURE_RE.match(raw)
     if fm:
-        return fm.group(1).strip() or "This looks like a diagram or structure drawing, not a formula -- it cannot be typed as text.", None, None, usage
+        reason = fm.group(1).strip() or "This looks like a diagram or structure drawing, not a formula -- it cannot be typed as text."
+        return {"kind": "figure", "reason": reason, "usage": usage}
+
+    sm = _NCERT_FORMULA_STRUCT_RE.match(raw)
+    if sm:
+        rest, counts = _ncert_formula_strip_counts(raw[sm.end():])
+        try:
+            parsed = json.loads(_ncert_formula_strip_fences(rest))
+            structures = parsed["structures"]
+            if not structures:
+                raise ValueError("empty structures list")
+        except Exception:
+            return {"kind": "ring", "ring_info": {}, "usage": usage}
+        return {"kind": "struct", "structures": structures, "reported_counts": counts, "usage": usage}
+
+    rm = _NCERT_FORMULA_RING_RE.match(raw)
+    if rm:
+        rest, _counts = _ncert_formula_strip_counts(raw[rm.end():])
+        try:
+            ring_info = json.loads(_ncert_formula_strip_fences(rest))
+        except Exception:
+            ring_info = {}
+        return {"kind": "ring", "ring_info": ring_info, "usage": usage}
+
     text, counts = _ncert_formula_strip_counts(raw)
-    return None, text, counts, usage
+    return {"kind": "text", "text": text, "reported_counts": counts, "usage": usage}
 
 
 @app.post("/admin/ncert-formula-from-image")
@@ -21193,8 +21499,17 @@ async def admin_ncert_formula_from_image(request: Request, _: None = Depends(ver
         return {"error": "Something went wrong reading this image. Try again."}
 
     total_output_chars = 0
-    for figure_reason, text, _counts, usage in results:
-        total_output_chars += len(text or figure_reason or "")
+    for r in results:
+        # Length only, never content -- a STRUCT/RING read has no "text"/"reason" field at all,
+        # so its own length is measured via json.dumps of its own data (still just a count, never
+        # printed or logged itself).
+        if r.get("kind") == "struct":
+            total_output_chars += len(json.dumps(r.get("structures") or []))
+        elif r.get("kind") == "ring":
+            total_output_chars += len(json.dumps(r.get("ring_info") or {}))
+        else:
+            total_output_chars += len(r.get("text") or r.get("reason") or "")
+        usage = r.get("usage")
         if usage:
             cost = _gemini_pro_cost(usage.prompt_token_count or 0, usage.candidates_token_count or 0)
             asyncio.create_task(log_provider_usage(
@@ -21203,16 +21518,50 @@ async def admin_ncert_formula_from_image(request: Request, _: None = Depends(ver
             ))
     print(f"NCERT FORMULA FROM IMAGE: image_bytes={len(image_bytes)} output_chars={total_output_chars} reads={len(results)}", flush=True)
 
-    primary_figure, primary_text, primary_counts, _ = results[0]
-    secondary_figure, secondary_text, secondary_counts, _ = results[1]
+    primary, secondary = results
+
+    def _uncertain_text_result(text: str):
+        return {"kind": "text", "text": text, "uncertain": _NCERT_FORMULA_UNCERTAIN_RE.findall(text), "completeness_warning": None}
 
     # Never guess text for a figure -- if EITHER independent read says this is a figure/diagram,
     # trust that read over the other one's attempt to transcribe it (a false "figure" verdict
     # just means the admin retries or types it by hand; a false transcription of an actual
     # diagram is the exact bug this whole feature exists to avoid).
-    if primary_figure or secondary_figure:
-        return {"kind": "figure", "reason": primary_figure or secondary_figure}
+    if primary["kind"] == "figure" or secondary["kind"] == "figure":
+        return {"kind": "figure", "reason": primary.get("reason") or secondary.get("reason")}
 
+    # The two independent reads disagree on what KIND of image this even is (one saw a simple
+    # drawable structure, the other a ring, or a plain equation...) -- never guess which one is
+    # right; fall back to the same conservative "check against the book" path a genuine ring gets.
+    if primary["kind"] != secondary["kind"]:
+        return _uncertain_text_result(_ncert_formula_render_ring({}))
+
+    if primary["kind"] == "ring":
+        return _uncertain_text_result(_ncert_formula_render_ring(primary["ring_info"]))
+
+    if primary["kind"] == "struct":
+        try:
+            text = _ncert_formula_render_struct(primary["structures"])
+        except StructureTooComplexError:
+            return _uncertain_text_result(_ncert_formula_render_ring({}))
+        result = _uncertain_text_result(text)
+        actual_atoms, actual_bonds = _ncert_formula_actual_struct_counts(primary["structures"])
+        rc = primary.get("reported_counts")
+        mismatch = rc is not None and (rc[4], rc[5]) != (actual_atoms, actual_bonds)
+        # Also cross-check the two independent reads' own atom/bond counts for agreement -- the
+        # structure-drawing equivalent of the plain-text dual-read diff above (diffing the two
+        # generated "[[struct]]" grids character-by-character would be noisy and unhelpful, since
+        # even a tiny coordinate difference cascades into a completely different-looking grid; a
+        # coarser count comparison is the meaningful signal here).
+        if secondary["kind"] == "struct":
+            if _ncert_formula_actual_struct_counts(secondary["structures"]) != (actual_atoms, actual_bonds):
+                mismatch = True
+        if mismatch:
+            result["completeness_warning"] = "Check that nothing is missing"
+        return result
+
+    # Both reads are plain text/reactions -- the original dual-read diff-and-merge path.
+    primary_text, secondary_text = primary["text"], secondary["text"]
     if not primary_text and not secondary_text:
         return {"error": "Could not read this image. Try a clearer screenshot."}
     if not primary_text:
@@ -21224,7 +21573,7 @@ async def admin_ncert_formula_from_image(request: Request, _: None = Depends(ver
     uncertain = _NCERT_FORMULA_UNCERTAIN_RE.findall(merged_text)
 
     completeness_warning = None
-    if _ncert_formula_completeness_check(primary_text, primary_counts) or _ncert_formula_completeness_check(secondary_text, secondary_counts):
+    if _ncert_formula_completeness_check(primary_text, primary.get("reported_counts")) or _ncert_formula_completeness_check(secondary_text, secondary.get("reported_counts")):
         completeness_warning = "Check that nothing is missing"
 
     return {"kind": "text", "text": merged_text, "uncertain": uncertain, "completeness_warning": completeness_warning}

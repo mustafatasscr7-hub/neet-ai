@@ -207,6 +207,47 @@ def main():
             check("a reaction condition renders stacked above the arrow", 'ncert-preview-arrow-above' in arrowcond_html and 'ncert-preview-arrow-glyph' in arrowcond_html, arrowcond_html)
             check("Chapter check raises no issue for any of these new shapes together", page.evaluate(
                 "FormulaFormat.checkSectionIssues('(e / (e / m_{e})) and \\u221A(x) and vec(F) and |x| and A \\u2192{Pt, 300 \\u00b0C} B').length") == 0)
+
+            print("\n# Part 1: a structure-diagram '[[struct]]' block renders as a monospace grid whose bond characters measurably line up with their atoms")
+            # An invented two-atom zigzag (never a real book drawing), exactly the shape
+            # server.py's own deterministic layout would produce for it.
+            struct_text = "CH3\u2013CH3\n[[struct]]\n CH3    \n      \\   \n         CH3\n[[/struct]]"
+            struct_html = page.evaluate("(t) => renderPreviewBlocksHtml(t)", struct_text)
+            check("the struct block renders its own wrapper class", "ncert-struct-block" in struct_html, struct_html)
+            check("Chapter check raises no issue inside the struct block (a bare backslash, a lone-looking atom label)",
+                  page.evaluate("(t) => FormulaFormat.checkSectionIssues(t).length", struct_text) == 0)
+            measurements = page.evaluate("""(html) => {
+                const div = document.createElement('div');
+                div.style.cssText = 'position:fixed;top:-9999px;left:0;background:#fff;font-size:16px;';
+                div.innerHTML = html;
+                document.body.appendChild(div);
+                const block = div.querySelector('.ncert-struct-block');
+                const rows = block.querySelectorAll('.ncert-struct-row');
+                // Row 0 = " CH3    " (the 'C' of the top atom is char index 1); row 1 = the
+                // connector line (the '\\\\' bond is char index 6); row 2 = "         CH3" (the
+                // 'C' of the bottom atom is char index 9).
+                const topC = rows[0].children[1].getBoundingClientRect();
+                const bond = rows[1].children[6].getBoundingClientRect();
+                const bottomC = rows[2].children[9].getBoundingClientRect();
+                // Column consistency: the SAME character index in two DIFFERENT rows must land at
+                // the exact same horizontal position, regardless of what character (space, atom
+                // letter, bond glyph) actually occupies that column -- this is what the fixed-width
+                // per-character span is for, and is the real guarantee being measured here, not a
+                // specific font's own glyph metrics.
+                const colAt6Row0 = rows[0].children[6].getBoundingClientRect();
+                div.remove();
+                return {
+                    topCenterX: (topC.left + topC.right) / 2,
+                    bondCenterX: (bond.left + bond.right) / 2,
+                    bottomCenterX: (bottomC.left + bottomC.right) / 2,
+                    colConsistent: Math.abs(colAt6Row0.left - bond.left) < 0.5,
+                };
+            }""", struct_html)
+            check("the same character column lines up pixel-for-pixel across different rows (the fixed-width-span guarantee)",
+                  measurements["colConsistent"], measurements)
+            check("the diagonal bond character sits horizontally between the two atoms it connects",
+                  measurements["bondCenterX"] > measurements["topCenterX"] - 5 and measurements["bondCenterX"] < measurements["bottomCenterX"] + 5,
+                  measurements)
             page.close()
 
             print("\n# Part 2: a normal text paste is completely unaffected by the new image check")

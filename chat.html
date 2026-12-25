@@ -1453,6 +1453,15 @@
     .ncert-sections-card-toggle:hover { text-decoration: underline; }
     body.light-mode .ncert-sections-card { background: rgba(79,142,247,0.06) !important; color: #3a3a3a !important; }
     body.light-mode .ncert-sections-card-citation { color: #6b6b6b !important; }
+    /* Structure-diagram "[[struct]]" block inside a quoted NCERT excerpt -- a hand-kept-in-sync
+       duplicate of admin-ncert-content.html's own .ncert-struct-* CSS (see
+       renderNcertStructBlockHtml below for why chat.html can't just load formula-format.js). One
+       fixed-width "ch" span per character is what makes a slanted bond line up with its atom
+       regardless of this font stack's own Unicode-subscript glyph metrics -- not the monospace
+       font itself, which is here only for a reasonably compact, book-like look. */
+    .ncert-struct-block { font-family: 'Cascadia Mono', 'Consolas', 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace; line-height: 1.25; white-space: nowrap; margin: 4px 0; }
+    .ncert-struct-row { white-space: nowrap; }
+    .ncert-struct-char { display: inline-block; width: 1ch; text-align: center; }
     /* Scoped to .message-bubble.ai so the same wrapper class parseWithMath() also produces for
        the PYQ-modal solve box (a different container, not an answer bubble) is unaffected --
        this rule simply doesn't match there, no JS-side conditional needed. .message-bubble.user
@@ -4991,9 +5000,48 @@ let selectedImages = [];
       return out;
     }
 
+    // A structure-diagram block (admin-ncert-content.html's own "[[struct]]"/"[[/struct]]"
+    // convention -- see formula-format.js's ffRenderStructBlockHtml, which this hand-kept-in-sync
+    // duplicate mirrors) as one fixed-width character span per column, so a slanted bond still
+    // lines up with its atom here too. `content` is already stripped of its marker lines.
+    function renderNcertStructBlockHtml(content) {
+      const lines = String(content == null ? '' : content).split('\n');
+      const rowsHtml = lines.map(line => {
+        let charsHtml = '';
+        for (const ch of line) charsHtml += `<span class="ncert-struct-char">${ch === ' ' ? '&nbsp;' : escapeHtml(ch)}</span>`;
+        return `<div class="ncert-struct-row">${charsHtml || '<span class="ncert-struct-char">&nbsp;</span>'}</div>`;
+      });
+      return `<div class="ncert-struct-block">${rowsHtml.join('')}</div>`;
+    }
+
+    // One quote can contain a "[[struct]]" block alongside ordinary text (e.g. a sentence
+    // introducing a structure, followed by the structure itself) -- splits on it so the diagram
+    // gets the monospace grid treatment while the rest still gets the usual marker rendering.
+    const NCERT_STRUCT_BLOCK_RE = /\[\[struct\]\]\n?([\s\S]*?)\n?\[\[\/struct\]\]/g;
+    function renderNcertQuoteBodyHtml(text) {
+      NCERT_STRUCT_BLOCK_RE.lastIndex = 0;
+      const hasStruct = NCERT_STRUCT_BLOCK_RE.test(text);
+      NCERT_STRUCT_BLOCK_RE.lastIndex = 0;
+      let out = '', last = 0, m;
+      while ((m = NCERT_STRUCT_BLOCK_RE.exec(text))) {
+        out += renderNcertMarkersHtml(text.slice(last, m.index));
+        out += renderNcertStructBlockHtml(m[1]);
+        last = m.index + m[0].length;
+      }
+      out += renderNcertMarkersHtml(text.slice(last));
+      return { html: out, hasStruct };
+    }
+
     function renderNcertSectionsCardHtml(quotes) {
       if (!quotes || !quotes.length) return '';
-      const quoteHtml = q => `<div class="ncert-sections-card-quote">&ldquo;${renderNcertMarkersHtml(q.quote || '')}&rdquo;</div>`;
+      // A quote containing a structure diagram skips the curly-quote decoration -- "&ldquo;...&rdquo;"
+      // around a multi-line monospace grid reads as quoted prose, which this isn't.
+      const quoteHtml = q => {
+        const body = renderNcertQuoteBodyHtml(q.quote || '');
+        return body.hasStruct
+          ? `<div class="ncert-sections-card-quote">${body.html}</div>`
+          : `<div class="ncert-sections-card-quote">&ldquo;${body.html}&rdquo;</div>`;
+      };
       const citationHtml = c => `<div class="ncert-sections-card-citation">${escapeHtml(c)}</div>`;
       // Groups consecutive quotes sharing the same citation so the source shows once above the
       // group instead of repeating after every quote. A run-based group (rather than a full

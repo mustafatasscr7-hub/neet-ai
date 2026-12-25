@@ -249,6 +249,17 @@
   .ncert-preview-arrow-above, .ncert-preview-arrow-below { font-size: 0.72em; color: #bbb; white-space: nowrap; }
   .ncert-preview-arrow-glyph { font-size: 1em; }
 
+  /* Structure-diagram "[[struct]]" block -- see ffRenderStructBlockHtml's own comment in
+     formula-format.js for why every character gets its OWN fixed-width span rather than relying
+     on a monospace font's glyph metrics to line up a Unicode subscript atom label with a bond
+     character: "1ch" here is just sizing (a reasonable, compact cell width from this font stack's
+     own "0" glyph), never what makes alignment correct -- that's guaranteed by every span sharing
+     the exact same CSS width regardless of what single character sits inside it. Tight line-height
+     and no-wrap, per spec, so a wide structure never reflows mid-row. */
+  .ncert-struct-block { font-family: 'Cascadia Mono', 'Consolas', 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace; line-height: 1.25; white-space: nowrap; margin: 2px 0; }
+  .ncert-struct-row { white-space: nowrap; }
+  .ncert-struct-char { display: inline-block; width: 1ch; text-align: center; }
+
   /* Fraction pop-up -- see fkInsertFraction()/fkFracConfirm() in script. Same dark-modal
      language as confirm-modal.js's own overlay (same blue accent, same z-index family), just
      with its own two fields and a live book-style preview instead of a message. */
@@ -796,6 +807,12 @@
   function fkSmartTypingApplyAt(el, cursorPos) {
     if (!smartTypingEnabled()) return;
     if (el.selectionStart !== el.selectionEnd) return; // never mid-selection
+    // A "[[struct]]" block's own content is a precise character grid (see formula-format.js's
+    // own header on the convention) -- Smart typing's own transform only ever sees a small
+    // cursor-local window (never the whole field), so it has no way to know on its own whether
+    // that window sits inside one; this check needs the full field value, which only this caller
+    // has, so it happens here instead.
+    if (FormulaFormat.isInsideStructBlock(el.value, cursorPos)) return;
     const rawStart = Math.max(0, cursorPos - SMART_TYPING_WINDOW);
     let windowStart = rawStart;
     if (rawStart > 0 && !/[ \t\n]/.test(el.value[rawStart - 1])) {
@@ -1244,6 +1261,13 @@
   function fkImgRenderPreview(text) {
     const blocks = FormulaFormat.parsePreview(text || '');
     return blocks.map(block => {
+      // A struct block's own content never carries a "[?...?]" span -- a structure result either
+      // lays out cleanly or falls back entirely to the ring/complex-structure plain-text path
+      // (which has no struct block at all) -- so plain escaping is enough here, same as any other
+      // renderer of one (admin-ncert-content.html's own live preview, chat.html's quote card).
+      if (block.type === 'struct') {
+        return FormulaFormat.renderStructBlockHtml(block.content, escapeHtml);
+      }
       if (block.type === 'table') {
         const rowsHtml = block.rows.map(cells => `<tr>${cells.map(c => `<td>${fkImgEscapeWithUncertain(c)}</td>`).join('')}</tr>`).join('');
         return `<table class="ncert-preview-table">${rowsHtml}</table>`;
@@ -1492,6 +1516,9 @@
   function renderPreviewBlocksHtml(text) {
     const blocks = FormulaFormat.parsePreview(text || '');
     return blocks.map(block => {
+      if (block.type === 'struct') {
+        return FormulaFormat.renderStructBlockHtml(block.content, escapeHtml);
+      }
       if (block.type === 'table') {
         const rowsHtml = block.rows.map(cells => `<tr>${cells.map(c => `<td>${FormulaFormat.renderMarkersHtml(c, escapeHtml)}</td>`).join('')}</tr>`).join('');
         return `<table class="ncert-preview-table">${rowsHtml}</table>`;

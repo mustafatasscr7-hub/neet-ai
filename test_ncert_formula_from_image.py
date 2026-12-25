@@ -274,6 +274,25 @@ def test_nothing_logged_beyond_lengths(capsys):
     check("the transcribed text itself never appears in stdout", canary_text not in captured.out, captured.out)
 
 
+def test_struct_and_ring_also_never_logged_beyond_lengths(capsys):
+    print("\n# A STRUCT/RING response's own atom labels / molecular formula never appear in stdout either, only lengths")
+    canary_label = "CANARY_ATOM_LABEL_MUST_NEVER_APPEAR_IN_LOGS"
+    struct_json = (
+        '{"structures": [{"atoms": [{"id": "A", "label": "' + canary_label + '", "row": 0, "col": 0}, '
+        '{"id": "B", "label": "CH3", "row": 1, "col": 1}], "bonds": [{"a": "A", "b": "B", "order": 1}]}]}'
+    )
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse("STRUCT:\n" + struct_json + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"))
+    post_image(client, make_png_b64())
+    captured = capsys.readouterr()
+    check("the struct atom label never appears in stdout", canary_label not in captured.out, captured.out)
+
+    canary_formula = "CANARY_MOLECULAR_FORMULA_MUST_NEVER_APPEAR_IN_LOGS"
+    client2, fake_gemini2, recording2 = setup(response=FakeGeminiResponse('RING:\n{"molecular_formula": "' + canary_formula + '", "condensed_formula": "", "name": null}'))
+    post_image(client2, make_png_b64())
+    captured2 = capsys.readouterr()
+    check("the ring molecular formula never appears in stdout", canary_formula not in captured2.out, captured2.out)
+
+
 def test_nested_fraction_passes_through_untouched():
     print("\n# A nested fraction in the model's own output is returned verbatim (the server never reformats it)")
     model_text = "(e / (e / m_{e}))"
@@ -298,7 +317,7 @@ def test_figure_detection_when_only_one_read_disagrees():
     print("\n# If EITHER of the two independent reads says figure, the result is a figure -- never a guessed transcription")
     client, fake_gemini, recording = setup(responses=[
         FakeGeminiResponse("FIGURE: This is an apparatus sketch, it cannot be typed as text."),
-        FakeGeminiResponse("(a / b)\nCOUNTS: equals=0 fractions=1 arrows=0"),
+        FakeGeminiResponse("(a / b)\nCOUNTS: equals=0 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
     ])
     res = post_image(client, make_png_b64())
     data = res.json()
@@ -309,8 +328,8 @@ def test_figure_detection_when_only_one_read_disagrees():
 def test_two_reads_that_differ_are_marked_uncertain():
     print("\n# Two independent reads that disagree on a word produce a [?...?] span and block Insert client-side")
     client, fake_gemini, recording = setup(responses=[
-        FakeGeminiResponse("(n_{A} / n_{A} + NAD)\nCOUNTS: equals=0 fractions=1 arrows=0"),
-        FakeGeminiResponse("(n_{A} / n_{A} + NAH)\nCOUNTS: equals=0 fractions=1 arrows=0"),
+        FakeGeminiResponse("(n_{A} / n_{A} + NAD)\nCOUNTS: equals=0 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+        FakeGeminiResponse("(n_{A} / n_{A} + NAH)\nCOUNTS: equals=0 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
     ])
     res = post_image(client, make_png_b64())
     data = res.json()
@@ -323,8 +342,8 @@ def test_two_reads_that_differ_are_marked_uncertain():
 def test_two_reads_that_agree_produce_no_uncertain_spans():
     print("\n# Two independent reads that agree exactly produce clean text with no [?...?] spans at all")
     client, fake_gemini, recording = setup(responses=[
-        FakeGeminiResponse("H\u2082O \u2192{\u0394} H\u2082 + O\u2082\nCOUNTS: equals=0 fractions=0 arrows=1"),
-        FakeGeminiResponse("H\u2082O \u2192{\u0394} H\u2082 + O\u2082\nCOUNTS: equals=0 fractions=0 arrows=1"),
+        FakeGeminiResponse("H\u2082O \u2192{\u0394} H\u2082 + O\u2082\nCOUNTS: equals=0 fractions=0 arrows=1 lines=1 atoms=0 bonds=0"),
+        FakeGeminiResponse("H\u2082O \u2192{\u0394} H\u2082 + O\u2082\nCOUNTS: equals=0 fractions=0 arrows=1 lines=1 atoms=0 bonds=0"),
     ])
     res = post_image(client, make_png_b64())
     data = res.json()
@@ -337,7 +356,7 @@ def test_completeness_mismatch_flags_whole_result():
     print("\n# A model that under-reports what it transcribed (missing an '=' it claims not to have seen) triggers the completeness warning")
     # The text has one real "=" but the model's own COUNTS line claims zero -- a self-
     # contradiction that should never be silently trusted.
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=0 fractions=1 arrows=0"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=0 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("a completeness warning is set", bool(data.get("completeness_warning")), data)
@@ -347,11 +366,21 @@ def test_completeness_mismatch_flags_whole_result():
 
 def test_completeness_match_sets_no_warning():
     print("\n# A model whose self-reported counts genuinely match the text it produced sets no completeness warning")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("no completeness warning when the counts agree", not data.get("completeness_warning"), data)
     check("the COUNTS line is stripped from the returned text either way", "COUNTS" not in data.get("text", ""), data)
+
+
+def test_lines_mismatch_flags_whole_result():
+    print("\n# A model that under-reports how many visually distinct lines it saw also triggers the completeness warning, not just equals/fractions/arrows")
+    model_text = "line one\nline two\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=0 bonds=0"
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("a completeness warning is set for the under-reported line count", bool(data.get("completeness_warning")), data)
+    check("the two real lines are both still present in the text", "line one" in data.get("text", "") and "line two" in data.get("text", ""), data)
 
 
 def test_missing_counts_line_is_not_treated_as_a_mismatch():
@@ -361,6 +390,141 @@ def test_missing_counts_line_is_not_treated_as_a_mismatch():
     data = res.json()
     check("a missing COUNTS line alone never sets the completeness warning", not data.get("completeness_warning"), data)
     check("the text itself is unaffected", data.get("text") == "x = (a / b)", data)
+
+
+# ---------------- Structure-diagram and ring/complex-structure dispatch ----------------
+# A real zigzag chain of two invented atoms -- just enough to exercise the STRUCT dispatch path
+# end to end without duplicating test_ncert_struct_layout.py's own much more thorough coverage of
+# the layout algorithm itself.
+_SIMPLE_STRUCT_JSON = (
+    '{"structures": [{"caption": null, "group": 0, '
+    '"atoms": [{"id": "A", "label": "CH3", "row": 0, "col": 0}, {"id": "B", "label": "CH3", "row": 1, "col": 1}], '
+    '"bonds": [{"a": "A", "b": "B", "order": 1}]}]}'
+)
+
+
+def test_struct_response_produces_a_struct_block_and_condensed_formula():
+    print("\n# A STRUCT: response lays out a real [[struct]] block plus a condensed formula line, never free-hand model text")
+    model_text = "STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("kind is 'text' (the client never needs a separate 'struct' kind)", data.get("kind") == "text", data)
+    check("the result contains a real [[struct]]/[[/struct]] block", "[[struct]]" in data.get("text", "") and "[[/struct]]" in data.get("text", ""), data)
+    check("the condensed formula line is present", "CH3\u2013CH3" in data.get("text", ""), data)
+    check("no completeness warning when the self-reported atom/bond counts match", not data.get("completeness_warning"), data)
+    check("nothing was ever written to Supabase", len(recording.calls) == 0, recording.calls)
+
+
+def test_struct_response_with_wrong_self_reported_counts_flags_completeness():
+    print("\n# A STRUCT: response whose own COUNTS line under-reports its atoms/bonds is flagged, same as the plain-text completeness check")
+    model_text = "STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=0 bonds=0"
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("a completeness warning is set for the mismatched atom/bond self-report", bool(data.get("completeness_warning")), data)
+
+
+def test_struct_response_with_invalid_json_falls_back_to_ring_path():
+    print("\n# A STRUCT: response whose JSON doesn't even parse never crashes -- falls back to the same conservative ring/complex path")
+    model_text = "STRUCT:\nthis is not valid json at all"
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("still a clean 200, never a 500", res.status_code == 200, res.status_code)
+    check("falls back to the ring/complex uncertain marker", "ring or complex structure" in data.get("text", ""), data)
+    check("Insert would be blocked (the uncertain list is non-empty)", len(data.get("uncertain") or []) > 0, data)
+
+
+def test_struct_response_with_non_adjacent_bond_falls_back_to_ring_path():
+    print("\n# A STRUCT: response whose own bond geometry can't be laid out cleanly is never drawn wrong -- falls back to the ring path")
+    bad_json = (
+        '{"structures": [{"atoms": ['
+        '{"id": "A", "label": "CH3", "row": 0, "col": 0}, {"id": "B", "label": "CH3", "row": 0, "col": 9}], '
+        '"bonds": [{"a": "A", "b": "B", "order": 1}]}]}'
+    )
+    model_text = "STRUCT:\n" + bad_json
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("falls back to the ring/complex uncertain marker, never a malformed drawing", "ring or complex structure" in data.get("text", ""), data)
+
+
+def test_ring_response_never_draws_a_ring_shows_formula_and_blocks_insert():
+    print("\n# A RING: response (e.g. an invented sugar ring) never gets drawn -- shows its formula/name, blocks Insert")
+    model_text = 'RING:\n{"molecular_formula": "C6H12O6", "condensed_formula": "", "name": "Invented-ulose"}'
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("kind is 'text'", data.get("kind") == "text", data)
+    check("the molecular formula is shown", "C6H12O6" in data.get("text", ""), data)
+    check("the printed name is shown", "Invented-ulose" in data.get("text", ""), data)
+    check("wrapped in the ring/complex uncertain marker so Insert stays blocked", "[?ring or complex structure, check against the book?]" in data.get("text", ""), data)
+    check("no [[struct]] block was ever produced for a ring", "[[struct]]" not in data.get("text", ""), data)
+
+
+def test_ring_response_with_invalid_json_still_blocks_insert_cleanly():
+    print("\n# A RING: response whose JSON doesn't parse still produces a clean, Insert-blocking result, never a crash")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse("RING:\nnot json"))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("still a clean 200", res.status_code == 200, res.status_code)
+    check("still blocks Insert via the uncertain marker", "ring or complex structure" in data.get("text", ""), data)
+
+
+def test_disagreement_between_struct_and_text_reads_falls_back_to_ring_path():
+    print("\n# If the two independent reads disagree on what KIND of image this even is, never guess -- fall back to the conservative ring path")
+    client, fake_gemini, recording = setup(responses=[
+        FakeGeminiResponse("STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"),
+        FakeGeminiResponse("CH3-CH3\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=0 bonds=0"),
+    ])
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("kind-disagreement never guesses -- falls back to the ring/complex uncertain marker", "ring or complex structure" in data.get("text", ""), data)
+
+
+def test_disagreement_between_struct_and_ring_falls_back_to_ring_path():
+    print("\n# A disagreement between STRUCT and RING classifications also falls back to the conservative ring path, never a guess")
+    client, fake_gemini, recording = setup(responses=[
+        FakeGeminiResponse("STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"),
+        FakeGeminiResponse('RING:\n{"molecular_formula": "C6H6", "condensed_formula": "", "name": null}'),
+    ])
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("falls back to the ring/complex uncertain marker on kind disagreement", "ring or complex structure" in data.get("text", ""), data)
+
+
+def test_both_reads_agreeing_on_struct_with_matching_atom_bond_counts_sets_no_warning():
+    print("\n# Both independent reads agreeing on the same STRUCT shape, with matching atom/bond counts, sets no completeness warning")
+    client, fake_gemini, recording = setup(responses=[
+        FakeGeminiResponse("STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"),
+        FakeGeminiResponse("STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"),
+    ])
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("kind is 'text'", data.get("kind") == "text", data)
+    check("no completeness warning when both reads fully agree", not data.get("completeness_warning"), data)
+    check("still contains the real struct block", "[[struct]]" in data.get("text", ""), data)
+
+
+def test_both_reads_agreeing_on_struct_kind_but_different_atom_counts_flags_completeness():
+    print("\n# Both reads say STRUCT, but their own atom/bond counts disagree with each other -- flagged, same 'never silently trust' rule")
+    three_atom_json = (
+        '{"structures": [{"atoms": ['
+        '{"id": "A", "label": "CH3", "row": 0, "col": 0}, {"id": "B", "label": "CH2", "row": 1, "col": 1}, '
+        '{"id": "C", "label": "CH3", "row": 0, "col": 2}], '
+        '"bonds": [{"a": "A", "b": "B", "order": 1}, {"a": "B", "b": "C", "order": 1}]}]}'
+    )
+    client, fake_gemini, recording = setup(responses=[
+        FakeGeminiResponse("STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"),
+        FakeGeminiResponse("STRUCT:\n" + three_atom_json + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=3 bonds=2"),
+    ])
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("a completeness warning is set when the two reads' own atom/bond counts disagree", bool(data.get("completeness_warning")), data)
+    # The first read's own structure is still what gets drawn -- see admin_ncert_formula_from_image's own comment on why a
+    # character-by-character diff of the two generated grids isn't attempted.
+    check("the first read's own structure is what gets drawn", "CH3\u2013CH3" in data.get("text", ""), data)
 
 
 def main():
@@ -384,8 +548,19 @@ def main():
         test_two_reads_that_differ_are_marked_uncertain,
         test_two_reads_that_agree_produce_no_uncertain_spans,
         test_completeness_mismatch_flags_whole_result,
+        test_lines_mismatch_flags_whole_result,
         test_completeness_match_sets_no_warning,
         test_missing_counts_line_is_not_treated_as_a_mismatch,
+        test_struct_response_produces_a_struct_block_and_condensed_formula,
+        test_struct_response_with_wrong_self_reported_counts_flags_completeness,
+        test_struct_response_with_invalid_json_falls_back_to_ring_path,
+        test_struct_response_with_non_adjacent_bond_falls_back_to_ring_path,
+        test_ring_response_never_draws_a_ring_shows_formula_and_blocks_insert,
+        test_ring_response_with_invalid_json_still_blocks_insert_cleanly,
+        test_disagreement_between_struct_and_text_reads_falls_back_to_ring_path,
+        test_disagreement_between_struct_and_ring_falls_back_to_ring_path,
+        test_both_reads_agreeing_on_struct_with_matching_atom_bond_counts_sets_no_warning,
+        test_both_reads_agreeing_on_struct_kind_but_different_atom_counts_flags_completeness,
     ]
     for t in tests:
         t()
@@ -399,6 +574,19 @@ def main():
     with contextlib.redirect_stdout(buf):
         post_image(client, make_png_b64())
     check("the transcribed text itself never appears in stdout", canary_text not in buf.getvalue())
+
+    # test_struct_and_ring_also_never_logged_beyond_lengths needs capsys too -- same standalone substitute.
+    print("\n# A STRUCT/RING response's own atom labels / molecular formula never appear in stdout either, only lengths")
+    canary_label = "CANARY_ATOM_LABEL_MUST_NEVER_APPEAR_IN_LOGS"
+    struct_json = (
+        '{"structures": [{"atoms": [{"id": "A", "label": "' + canary_label + '", "row": 0, "col": 0}, '
+        '{"id": "B", "label": "CH3", "row": 1, "col": 1}], "bonds": [{"a": "A", "b": "B", "order": 1}]}]}'
+    )
+    client3, fake_gemini3, recording3 = setup(response=FakeGeminiResponse("STRUCT:\n" + struct_json + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"))
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        post_image(client3, make_png_b64())
+    check("the struct atom label never appears in stdout", canary_label not in buf2.getvalue())
 
     print(f"\n{len(_passed)} passed, {len(_failed)} failed")
     if _failed:

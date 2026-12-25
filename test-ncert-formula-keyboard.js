@@ -659,6 +659,26 @@ console.log('fkInsertFraction -- opens the Numerator/Denominator pop-up instead 
     fk.fkSmartTypingOnInput('q', {});
     assert.strictEqual(el.value, 'm/s ', 'a unit pair must never be converted');
   });
+
+  test('Smart typing never fires with the caret inside a "[[struct]]" block, even on an otherwise-convertible shape', () => {
+    const fk = makeFkModule();
+    const structText = '[[struct]]\n CH3\n   3/4\n[[/struct]]';
+    const el = fk.registerField('q', structText, 0, 0);
+    const caretInsideBlock = structText.indexOf('3/4') + 3; // right after "3/4", inside the block
+    fk.fkSmartTypingApplyAt(el, caretInsideBlock);
+    assert.strictEqual(el.value, structText, 'a fraction-shaped "3/4" inside a struct block must never be converted');
+  });
+
+  test('Smart typing still fires normally with the caret outside a "[[struct]]" block in the same field', () => {
+    const fk = makeFkModule();
+    const structText = '[[struct]]\n CH3\n[[/struct]]\n3/4 ';
+    const el = fk.registerField('q', structText, 0, 0);
+    // Right after "3/4", excluding the trailing-space trigger character itself -- the same
+    // convention fkSmartTypingOnInput's own caller already uses (see its "pos - 1" call).
+    const caretAfterBlock = structText.length - 1;
+    fk.fkSmartTypingApplyAt(el, caretAfterBlock);
+    assert.strictEqual(el.value, '[[struct]]\n CH3\n[[/struct]]\n(3 / 4) ', 'text outside the struct block must still convert as normal');
+  });
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -343,6 +343,63 @@ function ffNormalizeDegree(text, acc) {
   return text.replace(FF_DEGREE_RE, function (full, num) { acc.count++; return num + '\u00b0'; });
 }
 
+// ---------------- Structure-diagram blocks ("[[struct]]"/"[[/struct]]") ----------------
+// A structure drawing (a zigzag chain of atoms, reproduced with the same layout as the printed
+// drawing) is stored as a plain-text block between the literal marker lines "[[struct]]" and
+// "[[/struct]]" -- see server.py's own _ncert_struct_layout for how the formula-from-image
+// endpoint generates one (deterministic code, never free-hand model text, which is what keeps a
+// structure's bonds from drifting out from under their atoms). Everything inside is a precise
+// monospace character grid: no marker ("_{...}"/"^{...}"), no fraction, no formatting of any
+// kind is ever applied inside one by this module's own text-wide passes -- see
+// ffFindStructBlockSpans/ffSplitStructBlocks below, used by ffFormatText, ffTidyEquations,
+// ffConvertFractions and ffCheckSectionIssues to carve this region out completely, and
+// ffRenderRunsHtml/ffRenderStructBlockHtml for how it gets displayed (a dedicated per-character
+// fixed-width grid, immune to any particular font's own Unicode-subscript glyph metrics).
+// Every "[[struct]]...[[/struct]]" span's absolute [start, end) character range across the whole
+// (possibly multi-line) text -- used by ffCheckSectionIssues, to blanket-exclude anything it would
+// otherwise flag inside one (a bond's lone "/", a one-character atom-label line, the padding
+// spaces that keep columns aligned...), and by ffSplitStructBlocks below. An unclosed "[[struct]]"
+// (no matching "[[/struct]]" anywhere after it) still protects everything through the end of the
+// text -- the same permissive "never half-guess" choice ffParsePreview's own struct-block scan
+// makes, rather than leaving a malformed block's own content to be flagged as if it were ordinary
+// prose. Scanned manually (not a single regex) specifically so that unclosed case is natural to
+// express, rather than fighting a lazy-vs-greedy quantifier for it.
+function ffFindStructBlockSpans(text) {
+  var spans = [], searchFrom = 0, openIdx;
+  while ((openIdx = text.indexOf('[[struct]]', searchFrom)) !== -1) {
+    var closeIdx = text.indexOf('[[/struct]]', openIdx);
+    var end = closeIdx === -1 ? text.length : closeIdx + '[[/struct]]'.length;
+    spans.push([openIdx, end]);
+    searchFrom = end;
+  }
+  return spans;
+}
+
+// Splits `text` into alternating [outsideStruct, structBlock, outsideStruct, ...] -- same shape
+// as ffSplitMathSpans/ffSplitQuotedSpans below, just for this one additive block convention.
+function ffSplitStructBlocks(text) {
+  var spans = ffFindStructBlockSpans(text);
+  var parts = [], last = 0;
+  spans.forEach(function (sp) {
+    if (sp[0] > last) parts.push({ struct: false, text: text.slice(last, sp[0]) });
+    parts.push({ struct: true, text: text.slice(sp[0], sp[1]) });
+    last = sp[1];
+  });
+  if (last < text.length) parts.push({ struct: false, text: text.slice(last) });
+  return parts;
+}
+
+// True when `pos` (a textarea caret offset into the FULL field value `text`) sits inside a
+// "[[struct]]...[[/struct]]" span -- used by admin-ncert-content.html's own Smart typing trigger
+// (fkSmartTypingApplyAt) to skip the transform entirely while editing inside one, since Smart
+// typing's own transform function only ever sees a small cursor-local text window (by design, for
+// O(1) performance regardless of document length -- see ffSmartTypingTransform's own header) and
+// so has no way to know on its own whether that window sits inside a struct block; this check
+// needs the FULL field value instead, which only the caller has.
+function ffIsInsideStructBlock(text, pos) {
+  return ffFindStructBlockSpans(text).some(function (sp) { return pos >= sp[0] && pos < sp[1]; });
+}
+
 // Splits `text` into alternating [outsideMath, mathSpan, outsideMath, ...] on $...$/$$...$$
 // spans, same convention chat.html's own KaTeX passes use. Used so a page that renders chemistry
 // inside LaTeX math mode (PYQ/mock question text) never gets a literal Unicode subscript inserted
@@ -396,17 +453,20 @@ function ffFormatSegment(text) {
   return { text: out.join(''), count: acc.count };
 }
 
-// Public entry point: formats `text`, skipping any $...$/$$...$$ math span untouched. Returns
-// {text, count} -- count is how many tokens/notations actually changed (0 => "Nothing to format").
+// Public entry point: formats `text`, skipping any $...$/$$...$$ math span and any
+// "[[struct]]...[[/struct]]" block untouched. Returns {text, count} -- count is how many tokens/
+// notations actually changed (0 => "Nothing to format").
 function ffFormatText(text) {
   if (!text) return { text: text, count: 0 };
-  var parts = ffSplitMathSpans(text);
   var count = 0;
-  var out = parts.map(function (part) {
-    if (part.math) return part.text;
-    var r = ffFormatSegment(part.text);
-    count += r.count;
-    return r.text;
+  var out = ffSplitStructBlocks(text).map(function (sp) {
+    if (sp.struct) return sp.text;
+    return ffSplitMathSpans(sp.text).map(function (part) {
+      if (part.math) return part.text;
+      var r = ffFormatSegment(part.text);
+      count += r.count;
+      return r.text;
+    }).join('');
   }).join('');
   return { text: out, count: count };
 }
@@ -487,11 +547,29 @@ function ffLooksLikeFractionOperand(line) {
   return true;
 }
 
+// True for every line index from (and including) a "[[struct]]" marker line through (and
+// including) its matching "[[/struct]]" -- used only by ffConvertFractions below, which (unlike
+// every other struct-aware function here) works line-by-line rather than on the whole string, so
+// it needs this per-line form instead of ffFindStructBlockSpans' character-offset one. An
+// unclosed "[[struct]]" protects every line through the end of the text, the same permissive
+// "don't half-guess" choice ffParsePreview's own struct-block scan makes.
+function ffStructLineMask(lines) {
+  var mask = new Array(lines.length).fill(false), inStruct = false;
+  for (var i = 0; i < lines.length; i++) {
+    if (!inStruct && lines[i].trim() === '[[struct]]') inStruct = true;
+    mask[i] = inStruct;
+    if (inStruct && lines[i].trim() === '[[/struct]]') inStruct = false;
+  }
+  return mask;
+}
+
 function ffConvertFractions(text) {
   if (!text) return { text: text, count: 0 };
   var lines = text.split('\n');
+  var structMask = ffStructLineMask(lines);
   var out = [], count = 0, i = 0;
   while (i < lines.length) {
+    if (structMask[i]) { out.push(lines[i]); i++; continue; }
     // Pattern A: numerator / bar / denominator -- the clearest shape, a literal bar line between
     // two plausible operands.
     if (i + 2 < lines.length && FF_BAR_LINE_RE.test(lines[i + 1]) &&
@@ -638,14 +716,17 @@ function ffTidySegment(text, acc) {
 function ffTidyEquations(text) {
   if (!text) return { text: text, count: 0 };
   var acc = { count: 0 };
-  var mathParts = ffSplitMathSpans(text);
-  var out = mathParts.map(function (part) {
-    if (part.math) return part.text;
-    var quoteParts = ffSplitQuotedSpans(part.text);
-    return quoteParts.map(function (qp) {
-      if (qp.quoted) return qp.text;
-      var acParts = ffSplitArrowCondSpans(qp.text);
-      return acParts.map(function (ap) { return ap.arrowcond ? ap.text : ffTidySegment(ap.text, acc); }).join('');
+  var out = ffSplitStructBlocks(text).map(function (sp) {
+    if (sp.struct) return sp.text;
+    var mathParts = ffSplitMathSpans(sp.text);
+    return mathParts.map(function (part) {
+      if (part.math) return part.text;
+      var quoteParts = ffSplitQuotedSpans(part.text);
+      return quoteParts.map(function (qp) {
+        if (qp.quoted) return qp.text;
+        var acParts = ffSplitArrowCondSpans(qp.text);
+        return acParts.map(function (ap) { return ap.arrowcond ? ap.text : ffTidySegment(ap.text, acc); }).join('');
+      }).join('');
     }).join('');
   }).join('');
   out = out.replace(/^[ \t]+|[ \t]+$/g, ''); // trims stray horizontal whitespace at the very edges only -- never a newline, so paragraph breaks are untouched
@@ -750,6 +831,18 @@ function ffCheckSectionIssues(text) {
       issues.push({ type: 'lone_char_line', message: 'A single character stands alone on its own line', offset: offset, length: line.length });
     }
     offset += line.length + 1;
+  }
+
+  // A "[[struct]]...[[/struct]]" block's own content is a precise character grid, never ordinary
+  // prose or a formula -- every one of the checks above would misfire inside it (a bond's lone
+  // "/", a single-character atom label on its own line, the padding spaces holding columns
+  // aligned...), so anything found there is dropped as a single blanket post-filter rather than
+  // threading a struct-aware guard through each individual check.
+  var structSpans = ffFindStructBlockSpans(text);
+  if (structSpans.length) {
+    issues = issues.filter(function (iss) {
+      return !structSpans.some(function (sp) { return iss.offset >= sp[0] && iss.offset < sp[1]; });
+    });
   }
 
   issues.sort(function (a, b) { return a.offset - b.offset; });
@@ -1001,6 +1094,18 @@ function ffParsePreview(text) {
   var lines = (text || '').split('\n');
   var blocks = [], i = 0;
   while (i < lines.length) {
+    // A "[[struct]]"/"[[/struct]]" block (see ffSplitStructBlocks' own header) is an opaque,
+    // multi-line unit -- never split into 'line'/'fraction' runs the way ordinary text is, and
+    // never merged into a 'table' block even if one of its rows happens to contain " | ". The
+    // marker lines themselves are consumed here, never part of the block's own content.
+    if (lines[i].trim() === '[[struct]]') {
+      var structLines = [];
+      i++;
+      while (i < lines.length && lines[i].trim() !== '[[/struct]]') { structLines.push(lines[i]); i++; }
+      if (i < lines.length) i++; // consume the closing marker line too, if one was actually found
+      blocks.push({ type: 'struct', content: structLines.join('\n') });
+      continue;
+    }
     if (ffIsTableLine(lines[i])) {
       var rows = [];
       while (i < lines.length && ffIsTableLine(lines[i])) {
@@ -1014,6 +1119,30 @@ function ffParsePreview(text) {
     i++;
   }
   return blocks;
+}
+
+// Renders a "[[struct]]" block's own content (already stripped of its marker lines, see
+// ffParsePreview above) as HTML: one fixed-width "ch"-unit inline-block span per CHARACTER, so
+// alignment holds regardless of whatever a particular monospace font does with a Unicode
+// subscript digit's own glyph metrics -- every span is forced to the exact same box width via
+// CSS, with the glyph itself centered inside it, so a slanted bond and the atom cell it meets
+// line up by construction, not by hoping the font cooperates. A literal space character uses
+// "&nbsp;" rather than an ordinary escaped space, since a lone space text node inside an
+// inline-block span is the one thing a browser might otherwise collapse away. Never parses markers
+// or fractions inside -- a struct block's content is a precise character grid, nothing else (see
+// this module's own header on why), so `escapeFn` here only ever needs to HTML-escape, not call
+// ffRenderMarkersHtml.
+function ffRenderStructBlockHtml(content, escapeFn) {
+  var lines = (content == null ? '' : String(content)).split('\n');
+  var rowsHtml = lines.map(function (line) {
+    var charsHtml = '';
+    for (var i = 0; i < line.length; i++) {
+      var ch = line[i];
+      charsHtml += '<span class="ncert-struct-char">' + (ch === ' ' ? '&nbsp;' : escapeFn(ch)) + '</span>';
+    }
+    return '<div class="ncert-struct-row">' + (charsHtml || '<span class="ncert-struct-char">&nbsp;</span>') + '</div>';
+  });
+  return '<div class="ncert-struct-block">' + rowsHtml.join('') + '</div>';
 }
 
 // ---------------- Smart typing (trigger-based, cursor-local formatting) ----------------
@@ -1160,6 +1289,8 @@ var FormulaFormat = {
   previewLineRuns: ffPreviewLineRuns,
   renderMarkersHtml: ffRenderMarkersHtml,
   renderRunsHtml: ffRenderRunsHtml,
+  renderStructBlockHtml: ffRenderStructBlockHtml,
+  isInsideStructBlock: ffIsInsideStructBlock,
   smartTypingTransform: ffSmartTypingTransform,
   ARROWS: FF_ARROWS,
   SYMBOLS: FF_SYMBOLS,
@@ -1170,6 +1301,7 @@ var FormulaFormat = {
   _internal: {
     classifyToken: ffClassifyToken, parseFormulaBody: ffParseFormulaBody, splitMathSpans: ffSplitMathSpans,
     findMatchingParen: ffFindMatchingParen, topLevelSlashIndex: ffTopLevelSlashIndex, findStructuralSpans: ffFindStructuralSpans,
+    splitStructBlocks: ffSplitStructBlocks, findStructBlockSpans: ffFindStructBlockSpans,
   },
 };
 
