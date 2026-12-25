@@ -629,5 +629,162 @@ console.log('Subscript/superscript markers -- "_{...}"/"^{...}" additive plain-t
   test('an incomplete marker (missing closing brace) is still flagged', () => assert(types('x_{A unfinished').includes('raw_marker')));
 }
 
+console.log('Nested fractions -- "(num / (num2 / den2))", any depth, still a single detection core');
+{
+  test('parsePreview keeps a nested fraction\'s num/den as flat strings (the inner fraction is reparsed only at render time)', () => {
+    const blocks = FormulaFormat.parsePreview('(e / (e / m_{e}))');
+    assert.deepStrictEqual(blocks[0].runs, [
+      { type: 'fraction', num: 'e', den: '(e / m_{e})' },
+    ]);
+  });
+  test('a fraction nested in the numerator instead of the denominator', () => {
+    const blocks = FormulaFormat.parsePreview('((a / b) / c)');
+    assert.deepStrictEqual(blocks[0].runs, [{ type: 'fraction', num: '(a / b)', den: 'c' }]);
+  });
+  test('double nesting (three levels) still parses as one outer fraction', () => {
+    const blocks = FormulaFormat.parsePreview('(a / (b / (c / d)))');
+    assert.deepStrictEqual(blocks[0].runs, [{ type: 'fraction', num: 'a', den: '(b / (c / d))' }]);
+  });
+  test('two top-level slashes inside one group is not a recognized fraction (ambiguous, left as plain text)', () => {
+    const blocks = FormulaFormat.parsePreview('(a / b / c)');
+    assert.strictEqual(blocks[0].runs.some(r => r.type === 'fraction'), false);
+  });
+
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function leaf(s) { return FormulaFormat.renderMarkersHtml(s, esc); }
+  function renderLine(s) { return FormulaFormat.renderRunsHtml(FormulaFormat.previewLineRuns(s), leaf); }
+
+  test('renderRunsHtml renders a flat fraction exactly as before', () => {
+    assert.strictEqual(renderLine('(a / b)'),
+      '<span class="ncert-preview-frac"><span class="ncert-preview-frac-num">a</span><span class="ncert-preview-frac-den">b</span></span>');
+  });
+  test('renderRunsHtml renders a nested fraction stacked at both levels', () => {
+    assert.strictEqual(renderLine('(e / (e / m_{e}))'),
+      '<span class="ncert-preview-frac">' +
+      '<span class="ncert-preview-frac-num">e</span>' +
+      '<span class="ncert-preview-frac-den"><span class="ncert-preview-frac">' +
+      '<span class="ncert-preview-frac-num">e</span><span class="ncert-preview-frac-den">m<sub>e</sub></span>' +
+      '</span></span></span>');
+  });
+  test('a nested fraction round-trips: parse then render reproduces the same stacked structure for a 3-level nest', () => {
+    const html = renderLine('(a / (b / (c / d)))');
+    assert.strictEqual((html.match(/ncert-preview-frac-num/g) || []).length, 3);
+    assert.strictEqual((html.match(/ncert-preview-frac-den/g) || []).length, 3);
+  });
+
+  function types(s) { return FormulaFormat.checkSectionIssues(s).map(x => x.type); }
+  test('Chapter check: a nested fraction\'s two slashes are never flagged as lone', () =>
+    assert.deepStrictEqual(types('(e / (e / m_{e})) is the specific charge'), []));
+  test('Chapter check: a nested fraction with an empty outer numerator is still flagged', () =>
+    assert(types('see ( / (e / m_{e})) here').includes('empty_fraction_slot')));
+  test('Chapter check: an ambiguous two-slash group flags both slashes as lone', () =>
+    assert.strictEqual(types('(a / b / c)').filter(t => t === 'lone_slash').length, 2));
+}
+
+console.log('New equation types -- sqrt, vec, abs, Greek/comparison symbols');
+{
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function leaf(s) { return FormulaFormat.renderMarkersHtml(s, esc); }
+  function renderLine(s) { return FormulaFormat.renderRunsHtml(FormulaFormat.previewLineRuns(s), leaf); }
+  function types(s) { return FormulaFormat.checkSectionIssues(s).map(x => x.type); }
+
+  test('square root is recognized as its own run', () => {
+    const blocks = FormulaFormat.parsePreview('\u221A(b^2 - 4ac)');
+    assert.deepStrictEqual(blocks[0].runs, [{ type: 'sqrt', content: 'b^2 - 4ac' }]);
+  });
+  test('square root renders with a radical sign and an overlined body', () => {
+    assert.strictEqual(renderLine('\u221A(x)'),
+      '<span class="ncert-preview-sqrt"><span class="ncert-preview-sqrt-rad" aria-hidden="true">\u221A</span><span class="ncert-preview-sqrt-body">x</span></span>');
+  });
+  test('a fraction inside a sqrt still renders stacked (cross-nesting)', () => {
+    const html = renderLine('\u221A((a / b))');
+    assert(html.includes('ncert-preview-frac-num'));
+  });
+  test('vector is recognized as its own run and renders with the vec wrapper', () => {
+    const blocks = FormulaFormat.parsePreview('vec(F)');
+    assert.deepStrictEqual(blocks[0].runs, [{ type: 'vec', content: 'F' }]);
+    assert.strictEqual(renderLine('vec(F)'), '<span class="ncert-preview-vec">F</span>');
+  });
+  test('absolute value (tight pipes, no inner space) is recognized', () => {
+    const blocks = FormulaFormat.parsePreview('|a - b|');
+    assert.deepStrictEqual(blocks[0].runs, [{ type: 'abs', content: 'a - b' }]);
+  });
+  test('absolute value never collides with the " | " table-row convention (a real table row is still a table block, never line-level abs scanning)', () => {
+    const blocks = FormulaFormat.parsePreview('Col1 | Col2');
+    assert.strictEqual(blocks[0].type, 'table');
+  });
+  test('a pipe with a space right after it is never read as absolute value', () => {
+    const blocks = FormulaFormat.parsePreview('5| 6 roughly');
+    assert.strictEqual(blocks[0].runs.some(r => r.type === 'abs'), false);
+  });
+  test('proportional-to and not-equal symbols are available for the Formula keyboard', () => {
+    assert(FormulaFormat.SYMBOLS.includes('\u221d'));
+    assert(FormulaFormat.SYMBOLS.includes('\u2260'));
+  });
+  test('ffFormatText still correctly subscripts a real formula written under a sqrt', () =>
+    assert.strictEqual(fmt('\u221A(CaCO3)'), '\u221A(CaCO\u2083)'));
+  test('ffFormatText leaves "vec(F)" alone -- lowercase "vec" never matches the element-symbol grammar', () =>
+    assert.strictEqual(fmt('vec(F)'), 'vec(F)'));
+  test('Chapter check never flags a sqrt/vec/abs span\'s own characters as lone slashes or unbalanced brackets', () =>
+    assert.deepStrictEqual(types('\u221A(a/b) and vec(F) and |a/b|'), []));
+}
+
+console.log('Reaction condition above/below the arrow -- "\u2192{above}" / "\u2192{above; below}"');
+{
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function leaf(s) { return FormulaFormat.renderMarkersHtml(s, esc); }
+  function renderLine(s) { return FormulaFormat.renderRunsHtml(FormulaFormat.previewLineRuns(s), leaf); }
+  function types(s) { return FormulaFormat.checkSectionIssues(s).map(x => x.type); }
+
+  test('condition above the arrow only', () => {
+    const blocks = FormulaFormat.parsePreview('A \u2192{Pt, 300 \u00b0C} B');
+    assert.deepStrictEqual(blocks[0].runs, [
+      { type: 'text', value: 'A ' },
+      { type: 'arrowcond', arrow: '\u2192', above: 'Pt, 300 \u00b0C', below: null },
+      { type: 'text', value: ' B' },
+    ]);
+  });
+  test('condition above AND below the arrow, split on ";"', () => {
+    const blocks = FormulaFormat.parsePreview('A \u2192{Ni; 573 K} B');
+    assert.deepStrictEqual(blocks[0].runs[1], { type: 'arrowcond', arrow: '\u2192', above: 'Ni', below: '573 K' });
+  });
+  test('works after the equilibrium arrow too', () => {
+    const blocks = FormulaFormat.parsePreview('A \u21cc{catalyst} B');
+    assert.strictEqual(blocks[0].runs[1].type, 'arrowcond');
+  });
+  test('one optional space between the arrow and "{" is tolerated', () => {
+    const blocks = FormulaFormat.parsePreview('A \u2192 {Pt} B');
+    assert.strictEqual(blocks[0].runs[1].type, 'arrowcond');
+  });
+  test('renders the above text stacked above the arrow glyph', () => {
+    assert.strictEqual(renderLine('\u2192{Pt}'),
+      '<span class="ncert-preview-arrowcond"><span class="ncert-preview-arrow-above">Pt</span><span class="ncert-preview-arrow-glyph">\u2192</span></span>');
+  });
+  test('renders both above and below when both are given', () => {
+    const html = renderLine('\u2192{Ni; 573 K}');
+    assert(html.includes('ncert-preview-arrow-above'));
+    assert(html.includes('ncert-preview-arrow-below'));
+  });
+  test('never collides with the " | " table convention or the fraction/concentration-bracket conventions', () => {
+    // A reaction line with a condition, and a wholly separate table elsewhere, must each parse as
+    // their own thing -- the ";" separator was chosen specifically to avoid this.
+    const blocks = FormulaFormat.parsePreview('A \u2192{Pt; 300 \u00b0C} B\nCol1 | Col2');
+    assert.strictEqual(blocks[0].type, 'line');
+    assert.strictEqual(blocks[1].type, 'table');
+  });
+  test('"->{" (ASCII arrow) becomes the real marker once Smart typing\'s own arrow conversion runs first', () =>
+    assert.strictEqual(FormulaFormat.formatText('A ->{Pt, 300 C} B').text.includes('\u2192{Pt, 300'), true));
+  test('ffFormatText still subscripts a real catalyst formula inside the marker', () =>
+    assert.strictEqual(fmt('\u2192{MnO2} B'), '\u2192{MnO\u2082} B'));
+  test('Chapter check flags an arrow-condition marker with no closing "}"', () =>
+    assert(types('A \u2192{Pt, 300 C unfinished').includes('unclosed_arrow_marker')));
+  test('Chapter check: a well-formed arrow-condition marker has no issues', () =>
+    assert.deepStrictEqual(types('A \u2192{Pt, 300 \u00b0C} B'), []));
+  test('ffTidyEquations leaves an already-tight "\u2192{...}" marker completely untouched (carved out like a quoted span)', () =>
+    assert.strictEqual(FormulaFormat.tidyEquations('A \u2192{Pt} B').text, 'A \u2192{Pt} B'));
+  test('ffTidyEquations still spaces an ordinary bare arrow with no marker after it', () =>
+    assert.strictEqual(FormulaFormat.tidyEquations('A\u2192B').text, 'A \u2192 B'));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

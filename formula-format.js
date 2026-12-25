@@ -428,7 +428,7 @@ function ffToggleSub(text) { return ffToggleScript(text, FF_SUB_DIGIT_MAP, FF_SU
 function ffToggleSup(text) { return ffToggleScript(text, FF_SUP_DIGIT_MAP, FF_SUP_REV_MAP); }
 
 var FF_ARROWS = ['\u2192', '\u2190', '\u2194', '\u21cc', '\u21c4', '\u2191', '\u2193'];
-var FF_SYMBOLS = ['\u00b0', '\u00b1', '\u00d7', '\u00f7', '\u2212', '\u00b7', '\u2264', '\u2265', '\u2248', '\u221e', '\u03bc', '\u00c5', '\u2030', '\u03b1', '\u03b2', '\u03b3', '\u03b4', '\u03c3', '\u03c0', '\u0394'];
+var FF_SYMBOLS = ['\u00b0', '\u00b1', '\u00d7', '\u00f7', '\u2212', '\u00b7', '\u2264', '\u2265', '\u2248', '\u2260', '\u221d', '\u221e', '\u03bc', '\u00c5', '\u2030', '\u03b1', '\u03b2', '\u03b3', '\u03b4', '\u03c3', '\u03c0', '\u0394'];
 
 // Paste cleanup -- the same rules as ncert_clean_manual.py's normalize_text() (commit 9f210e3):
 // CRLF/CR -> LF, NFC composition, ligature expansion, invisible-mark removal, horizontal
@@ -588,6 +588,26 @@ function ffSplitQuotedSpans(text) {
   return parts;
 }
 
+// A reaction-condition marker ("\u2192{...}"/"\u21cc{...}", see ffScanLineStructures' own comment
+// for the full convention) is carved out and left completely untouched by ffTidySegment below --
+// same reasoning as the quoted-span carve-out just above: this general-purpose operator-spacing
+// pass would otherwise insert its usual " \u2192 " around the bare arrow character, which pushes a
+// space in between the arrow and "{" that was never there, defeating the point of a canonical,
+// tight stored shape (the preview parser already tolerates that stray space if it happens some
+// other way, but there is no reason to let this pass be the one that introduces it).
+var FF_ARROW_COND_SPAN_RE = /[\u2192\u21cc][ \t]?\{[^{}\n]*\}/g;
+function ffSplitArrowCondSpans(text) {
+  var re = new RegExp(FF_ARROW_COND_SPAN_RE.source, 'g');
+  var parts = [], last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parts.push({ arrowcond: false, text: text.slice(last, m.index) });
+    parts.push({ arrowcond: true, text: m[0] });
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) parts.push({ arrowcond: false, text: text.slice(last) });
+  return parts;
+}
+
 function ffTidySegment(text, acc) {
   text = ffNormalizeSciNotation(text, acc);
 
@@ -622,7 +642,11 @@ function ffTidyEquations(text) {
   var out = mathParts.map(function (part) {
     if (part.math) return part.text;
     var quoteParts = ffSplitQuotedSpans(part.text);
-    return quoteParts.map(function (qp) { return qp.quoted ? qp.text : ffTidySegment(qp.text, acc); }).join('');
+    return quoteParts.map(function (qp) {
+      if (qp.quoted) return qp.text;
+      var acParts = ffSplitArrowCondSpans(qp.text);
+      return acParts.map(function (ap) { return ap.arrowcond ? ap.text : ffTidySegment(ap.text, acc); }).join('');
+    }).join('');
   }).join('');
   out = out.replace(/^[ \t]+|[ \t]+$/g, ''); // trims stray horizontal whitespace at the very edges only -- never a newline, so paragraph breaks are untouched
   return { text: out, count: acc.count };
@@ -655,22 +679,44 @@ function ffCheckSectionIssues(text) {
     issues.push({ type: 'unbalanced_brackets', message: 'Unmatched opening bracket "("', offset: idx, length: 1 });
   });
 
-  // A fraction-shaped span (a non-nested "(.../...)" group) is the only legitimate home for a
-  // "/" in this editor's stored format -- any other "/" is flagged as a lone slash.
-  var fractionSpans = [];
-  var fracRe = /\([^()\n]*\/[^()\n]*\)/g, fm;
-  while ((fm = fracRe.exec(text))) fractionSpans.push([fm.index, fm.index + fm[0].length]);
+  // A recognized structural span (a fraction -- at any nesting depth, see ffScanLineStructures --
+  // or a sqrt/vec/abs span) is the only legitimate home for a "/" in this editor's stored format;
+  // any other "/" is flagged as a lone slash. Using the real span list here (instead of a
+  // non-nesting-aware regex) is what keeps a valid nested fraction like "(e / (e / m_{e}))" from
+  // ever false-flagging either of its two slashes.
+  var structuralSpans = ffFindStructuralSpans(text);
+  function ffInsideStructuralSpan(pos) {
+    return structuralSpans.some(function (span) { return pos >= span[0] && pos < span[1]; });
+  }
   var slashRe = /\//g, sm;
   while ((sm = slashRe.exec(text))) {
-    var inFrac = fractionSpans.some(function (span) { return sm.index >= span[0] && sm.index < span[1]; });
-    if (!inFrac) issues.push({ type: 'lone_slash', message: 'A "/" here is not inside a fraction', offset: sm.index, length: 1 });
+    if (!ffInsideStructuralSpan(sm.index)) issues.push({ type: 'lone_slash', message: 'A "/" here is not inside a fraction', offset: sm.index, length: 1 });
   }
 
-  // Empty fraction slot: a fraction-shaped group where either side is blank once trimmed.
-  var emptyFracRe = /\(([^()\n]*)\/([^()\n]*)\)/g, efm;
-  while ((efm = emptyFracRe.exec(text))) {
-    if (!efm[1].trim() || !efm[2].trim()) {
-      issues.push({ type: 'empty_fraction_slot', message: 'This fraction has an empty slot', offset: efm.index, length: efm[0].length });
+  // Empty fraction slot: a fraction span (any nesting depth) where either side is blank once
+  // trimmed -- found via the same structural scan, so "( / (e / m_{e}))" catches the outer empty
+  // numerator without needing to special-case nesting.
+  var lines0 = text.split('\n'), lineOffset = 0;
+  for (var li0 = 0; li0 < lines0.length; li0++) {
+    (function (line, offset) {
+      ffScanLineStructures(line, function (run, start, end) {
+        if (run.type === 'fraction' && (!run.num || !run.den)) {
+          issues.push({ type: 'empty_fraction_slot', message: 'This fraction has an empty slot', offset: offset + start, length: end - start });
+        }
+      });
+    })(lines0[li0], lineOffset);
+    lineOffset += lines0[li0].length + 1;
+  }
+
+  // An arrow-condition marker with no closing "}" before the line ends -- the same "leftover,
+  // unfilled marker" idea as the raw_marker check just below, for the newer "\u2192{...}" shape.
+  var arrowOpenRe = /[\u2192\u21cc][ \t]?\{/g, aom;
+  while ((aom = arrowOpenRe.exec(text))) {
+    var braceAt = aom.index + aom[0].length - 1;
+    var nextClose = text.indexOf('}', braceAt);
+    var nextNl = text.indexOf('\n', braceAt);
+    if (nextClose === -1 || (nextNl !== -1 && nextClose > nextNl)) {
+      issues.push({ type: 'unclosed_arrow_marker', message: 'Reaction condition marker has no closing "}"', offset: aom.index, length: aom[0].length });
     }
   }
 
@@ -750,26 +796,201 @@ function ffRenderMarkersHtml(text, escapeFn) {
 // ---------------- Live preview parsing ----------------
 // Pure, DOM-free parse of one section's text into display blocks: a run of consecutive lines
 // containing " | " becomes a 'table' block (rows of trimmed cells); every other line becomes a
-// 'line' block broken into plain-text runs and 'fraction' runs for each "(a / b)"-shaped span.
-// Returns structured data only, never HTML -- the caller (admin-ncert-content.html, which already
-// owns escapeHtml) builds the escaped markup, keeping this module's existing "plain text only,
-// never HTML" contract intact. Detection here is deliberately more lenient than
-// ffCheckSectionIssues/ffConvertFractions (optional spaces around the slash, since this is
-// read-only display and can never alter the stored text) -- it is fine to show a fraction visual
-// slightly before the admin has finished typing the canonical "(a / b)" spacing. A fraction's own
-// num/den text can itself contain a "_{...}"/"^{...}" marker (e.g. "(n_{A} / n_{A} + n_{B})") --
-// ffRenderMarkersHtml, not this function, is what turns that into real sub/superscript HTML.
-function ffPreviewLineRuns(line) {
-  var runs = [];
-  var re = /\([ \t]*([^()\n/]+?)[ \t]*\/[ \t]*([^()\n/]+?)[ \t]*\)/g;
-  var last = 0, m;
-  while ((m = re.exec(line))) {
-    if (m.index > last) runs.push({ type: 'text', value: line.slice(last, m.index) });
-    runs.push({ type: 'fraction', num: m[1], den: m[2] });
-    last = m.index + m[0].length;
+// 'line' block broken into plain-text runs and one run per recognized structural span ('fraction',
+// 'sqrt', 'vec', 'abs', 'arrowcond' -- see each shape's own comment below). Returns structured data
+// only, never HTML -- the caller (admin-ncert-content.html, which already owns escapeHtml) builds
+// the escaped markup via ffRenderRunsHtml below, keeping this module's existing "plain text only,
+// never HTML" contract intact (ffRenderMarkersHtml is the one pre-existing, deliberate exception;
+// ffRenderRunsHtml is the other, for the same reason -- see its own comment). Detection here is
+// deliberately more lenient than ffCheckSectionIssues/ffConvertFractions (optional spaces around a
+// fraction's slash, since this is read-only display and can never alter the stored text) -- it is
+// fine to show a fraction visual slightly before the admin has finished typing the canonical
+// "(a / b)" spacing. A run's own text (a fraction's num/den, a sqrt/vec's content) can itself
+// contain a "_{...}"/"^{...}" marker, or even another structural span nested inside it (e.g. a
+// fraction inside a fraction's own denominator, "(e / (e / m_{e}))") -- always stored as the exact
+// substring, never pre-parsed here; ffRenderRunsHtml below re-parses each one, recursively, only at
+// render time, which is what makes every shape (fraction/sqrt/vec/abs/arrowcond) nest inside any
+// other for free, with no special-casing anywhere.
+//
+// Stored plain-text conventions this function (and ffCheckSectionIssues, kept in step with it)
+// recognizes, every one additive and never colliding with an existing convention:
+//  - Fraction (existing, now nesting-aware): "(num / den)". num or den may itself be a
+//    parenthesized fraction, e.g. "(e / (e / m_{e}))" -- matched via real bracket-depth counting,
+//    not a fixed-depth regex, so nesting to any depth works, and still requires exactly ONE
+//    slash at the group's own top level (ignoring further-nested parens inside it) to be
+//    recognized as a fraction at all -- the same "one unambiguous cue" philosophy as every other
+//    rule in this file.
+//  - Square root: "\u221A(expression)" -- a literal radical sign immediately followed by a
+//    parenthesized group, exactly as NEET content already writes it by hand.
+//  - Vector: "vec(expression)" -- deliberately plain ASCII, not a combining character (see this
+//    file's own header: no private-use or combining forms, for reliable cross-platform rendering).
+//  - Absolute value: "|expression|" -- the two "|" must each have no whitespace touching them on
+//    the inside (no space right after the opening one or right before the closing one). That gap
+//    is what keeps this from ever colliding with ffIsTableLine's own " | " (space-pipe-space)
+//    table-row convention below: a real table separator always has a space on both sides, an abs
+//    value never does.
+//  - Reaction condition above/below a reaction arrow: "\u2192{above text}" shows "above text"
+//    stacked above the arrow; "\u2192{above text; below text}" (a single literal ";" splits the
+//    two slots) shows one above and one below. Works after \u2192 or \u21cc (the two "reaction"
+//    arrows; \u2191/\u2193 are gas/precipitate markers, not reaction direction, so excluded on
+//    purpose). A single optional space between the arrow and "{" is tolerated (ffTidyEquations'
+//    own operator-spacing pass can legitimately insert exactly one there) but not required.
+//    Deliberately NOT the task's own first-suggested "|" split for the two slots -- that collides
+//    head-on with the " | " table convention the moment a line has both (a reaction with a
+//    condition AND, elsewhere, an actual table row would misparse); ";" collides with nothing.
+var FF_ARROW_COND_ARROWS = { '\u2192': 1, '\u21cc': 1 };
+
+// Index just past the ')' matching the '(' at text[openIdx], or -1 if it never balances.
+function ffFindMatchingParen(text, openIdx) {
+  var depth = 0;
+  for (var i = openIdx; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')') { depth--; if (depth === 0) return i; }
   }
+  return -1;
+}
+
+// The index of the one and only '/' sitting at paren-depth 0 within `inner` (which itself carries
+// no wrapping parens of its own), or -1 if there is zero or more than one -- the latter is treated
+// as "not a fraction" here (a further-nested paren's own internal slash, at depth > 0, never
+// counts), same single-unambiguous-cue philosophy as the rest of this file.
+function ffTopLevelSlashIndex(inner) {
+  var depth = 0, idx = -1, count = 0;
+  for (var i = 0; i < inner.length; i++) {
+    var c = inner[i];
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    else if (c === '/' && depth === 0) { idx = i; count++; }
+  }
+  return count === 1 ? idx : -1;
+}
+
+// One shared scan, used by both ffPreviewLineRuns (builds the display run list) and
+// ffFindStructuralSpans (just needs the character ranges, for the Chapter check) -- `onMatch(run,
+// start, end)` fires once per recognized structural span, in left-to-right order, with `run` the
+// exact object ffPreviewLineRuns would emit for it. Never crosses a line boundary (the caller
+// always passes one line at a time), matching every other fraction rule in this file.
+function ffScanLineStructures(line, onMatch) {
+  var i = 0, n = line.length;
+  while (i < n) {
+    var ch = line[i];
+    if (ch === '\u221A' && line[i + 1] === '(') {
+      var closeS = ffFindMatchingParen(line, i + 1);
+      if (closeS !== -1) {
+        onMatch({ type: 'sqrt', content: line.slice(i + 2, closeS) }, i, closeS + 1);
+        i = closeS + 1; continue;
+      }
+    }
+    if (line.slice(i, i + 4) === 'vec(') {
+      var closeV = ffFindMatchingParen(line, i + 3);
+      if (closeV !== -1) {
+        onMatch({ type: 'vec', content: line.slice(i + 4, closeV) }, i, closeV + 1);
+        i = closeV + 1; continue;
+      }
+    }
+    if (FF_ARROW_COND_ARROWS[ch]) {
+      var braceIdx = -1;
+      if (line[i + 1] === '{') braceIdx = i + 1;
+      else if (line[i + 1] === ' ' && line[i + 2] === '{') braceIdx = i + 2;
+      if (braceIdx !== -1) {
+        var closeB = line.indexOf('}', braceIdx);
+        if (closeB !== -1) {
+          var condInner = line.slice(braceIdx + 1, closeB);
+          var semi = condInner.indexOf(';');
+          var above = (semi !== -1 ? condInner.slice(0, semi) : condInner).trim();
+          var below = semi !== -1 ? condInner.slice(semi + 1).trim() : null;
+          onMatch({ type: 'arrowcond', arrow: ch, above: above || null, below: below || null }, i, closeB + 1);
+          i = closeB + 1; continue;
+        }
+      }
+    }
+    if (ch === '(') {
+      var closeF = ffFindMatchingParen(line, i);
+      if (closeF !== -1) {
+        var inner2 = line.slice(i + 1, closeF);
+        var slashIdx = ffTopLevelSlashIndex(inner2);
+        if (slashIdx !== -1) {
+          onMatch({ type: 'fraction', num: inner2.slice(0, slashIdx).trim(), den: inner2.slice(slashIdx + 1).trim() }, i, closeF + 1);
+          i = closeF + 1; continue;
+        }
+      }
+      i++; continue; // not fraction-shaped -- a literal '(' character, scan on into its own content
+    }
+    if (ch === '|' && line[i + 1] !== ' ' && line[i + 1] !== undefined) {
+      var j = i + 1;
+      while (j < n && line[j] !== '|') j++;
+      if (j < n && line[j - 1] !== ' ' && j > i + 1) {
+        onMatch({ type: 'abs', content: line.slice(i + 1, j) }, i, j + 1);
+        i = j + 1; continue;
+      }
+    }
+    i++;
+  }
+}
+
+function ffPreviewLineRuns(line) {
+  var runs = [], last = 0;
+  ffScanLineStructures(line, function (run, start, end) {
+    if (start > last) runs.push({ type: 'text', value: line.slice(last, start) });
+    runs.push(run);
+    last = end;
+  });
   if (last < line.length || runs.length === 0) runs.push({ type: 'text', value: line.slice(last) });
   return runs;
+}
+
+// Every recognized structural span across the whole (possibly multi-line) `text`, as absolute
+// [start, end) character ranges -- used only by ffCheckSectionIssues, to tell a slash/bracket that
+// is legitimately part of a fraction/sqrt/vec/abs span (at any nesting depth) from one that is not,
+// without duplicating ffScanLineStructures' own detection rules.
+function ffFindStructuralSpans(text) {
+  var spans = [], lines = text.split('\n'), offset = 0;
+  for (var li = 0; li < lines.length; li++) {
+    var line = lines[li];
+    ffScanLineStructures(line, function (run, start, end) { spans.push([offset + start, offset + end]); });
+    offset += line.length + 1;
+  }
+  return spans;
+}
+
+// Recursively renders `runs` (ffPreviewLineRuns' own output) to HTML. `leafFn(text)` converts one
+// leaf text string to HTML -- the caller's own combination of escaping and whatever else it wants
+// at the leaf level (admin-ncert-content.html's live preview passes a plain
+// "FormulaFormat.renderMarkersHtml(t, escapeHtml)"; the formula-from-image dialog passes its own
+// fkImgEscapeWithUncertain, which additionally highlights "[?...?]" spans) -- everything else
+// (which span gets which wrapping markup, and the recursion that makes nesting work) lives here
+// once, never duplicated across the 3 call sites that need it. A fraction's num/den, and a sqrt/
+// vec/abs's own content, are always stored as plain strings (see ffPreviewLineRuns' own comment on
+// why) -- re-running ffPreviewLineRuns on each of those strings right here, at render time, is
+// exactly what makes any shape nest inside any other to any depth, with nothing extra to maintain.
+function ffRenderRunsHtml(runs, leafFn) {
+  return runs.map(function (run) {
+    if (run.type === 'text') return leafFn(run.value);
+    if (run.type === 'fraction') {
+      return '<span class="ncert-preview-frac">' +
+        '<span class="ncert-preview-frac-num">' + ffRenderRunsHtml(ffPreviewLineRuns(run.num), leafFn) + '</span>' +
+        '<span class="ncert-preview-frac-den">' + ffRenderRunsHtml(ffPreviewLineRuns(run.den), leafFn) + '</span>' +
+        '</span>';
+    }
+    if (run.type === 'sqrt') {
+      return '<span class="ncert-preview-sqrt"><span class="ncert-preview-sqrt-rad" aria-hidden="true">\u221A</span>' +
+        '<span class="ncert-preview-sqrt-body">' + ffRenderRunsHtml(ffPreviewLineRuns(run.content), leafFn) + '</span></span>';
+    }
+    if (run.type === 'vec') {
+      return '<span class="ncert-preview-vec">' + ffRenderRunsHtml(ffPreviewLineRuns(run.content), leafFn) + '</span>';
+    }
+    if (run.type === 'abs') {
+      return '<span class="ncert-preview-abs">' + ffRenderRunsHtml(ffPreviewLineRuns(run.content), leafFn) + '</span>';
+    }
+    if (run.type === 'arrowcond') {
+      var html = '';
+      if (run.above) html += '<span class="ncert-preview-arrow-above">' + ffRenderRunsHtml(ffPreviewLineRuns(run.above), leafFn) + '</span>';
+      html += '<span class="ncert-preview-arrow-glyph">' + leafFn(run.arrow) + '</span>';
+      if (run.below) html += '<span class="ncert-preview-arrow-below">' + ffRenderRunsHtml(ffPreviewLineRuns(run.below), leafFn) + '</span>';
+      return '<span class="ncert-preview-arrowcond">' + html + '</span>';
+    }
+    return '';
+  }).join('');
 }
 
 function ffIsTableLine(line) {
@@ -936,7 +1157,9 @@ var FormulaFormat = {
   tidyEquations: ffTidyEquations,
   checkSectionIssues: ffCheckSectionIssues,
   parsePreview: ffParsePreview,
+  previewLineRuns: ffPreviewLineRuns,
   renderMarkersHtml: ffRenderMarkersHtml,
+  renderRunsHtml: ffRenderRunsHtml,
   smartTypingTransform: ffSmartTypingTransform,
   ARROWS: FF_ARROWS,
   SYMBOLS: FF_SYMBOLS,
@@ -944,7 +1167,10 @@ var FormulaFormat = {
   SUP_DIGIT_MAP: FF_SUP_DIGIT_MAP,
   ELEMENTS: FF_ELEMENTS,
   // exposed for tests only
-  _internal: { classifyToken: ffClassifyToken, parseFormulaBody: ffParseFormulaBody, splitMathSpans: ffSplitMathSpans },
+  _internal: {
+    classifyToken: ffClassifyToken, parseFormulaBody: ffParseFormulaBody, splitMathSpans: ffSplitMathSpans,
+    findMatchingParen: ffFindMatchingParen, topLevelSlashIndex: ffTopLevelSlashIndex, findStructuralSpans: ffFindStructuralSpans,
+  },
 };
 
 if (typeof module !== 'undefined' && module.exports) module.exports = FormulaFormat;

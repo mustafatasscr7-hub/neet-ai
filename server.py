@@ -21000,24 +21000,159 @@ async def admin_ncert_content_verify_mark_ok(request: Request, _: None = Depends
 # transcribed text is ever logged beyond their lengths (see the one print below).
 MAX_NCERT_FORMULA_IMAGE_BYTES = 2 * 1024 * 1024
 
+# gemini-3.5-flash-lite (every other call in this file) is tuned for throughput at high volume;
+# this endpoint's own volume is the opposite -- a handful of admin pastes a day -- so it is worth
+# spending on the strongest Gemini vision model this project's provider setup already talks to,
+# gemini-3.5-pro, instead. Costed and logged exactly like every other Gemini call (see
+# log_provider_usage below); GEMINI_PRO_RATE is this project's own estimate for the pro tier (the
+# existing GEMINI_FLASH_LITE_RATE table only ever covers flash-lite) -- at this endpoint's volume,
+# precision here has no real budget impact.
+NCERT_FORMULA_IMAGE_MODEL = "gemini-3.5-pro"
+GEMINI_PRO_RATE = {"input": 1.25, "output": 10.00}  # USD per 1M tokens, approximate
+
+
+def _gemini_pro_cost(input_tokens: int, output_tokens: int) -> float:
+    return (input_tokens * GEMINI_PRO_RATE["input"] + output_tokens * GEMINI_PRO_RATE["output"]) / 1_000_000
+
+
 # Wraps exactly one uncertain span in the model's own output -- see the prompt below for why this
 # convention exists (never guess silently) and admin-ncert-content.html's own dialog for how the
 # spans this finds get highlighted and used to gate the Insert button.
 _NCERT_FORMULA_UNCERTAIN_RE = re.compile(r"\[\?(.*?)\?\]", re.S)
 
-_NCERT_FORMULA_IMAGE_PROMPT = """Transcribe the mathematical or chemical equation/formula shown in this image EXACTLY as written. Do not solve it, do not simplify it, do not evaluate it, do not explain it, do not add any commentary of your own -- only transcribe what is actually printed in the image.
+# The model's own self-reported counts, on the final line of its response -- see the prompt's own
+# "COUNTS:" instruction. Parsed out before anything else touches the text (the admin never sees
+# this line at all), then compared against what the server itself counts in the transcription --
+# see _ncert_formula_completeness_check below for why this line exists.
+_NCERT_FORMULA_COUNTS_RE = re.compile(r"\n?COUNTS:\s*equals\s*=\s*(\d+)\s+fractions\s*=\s*(\d+)\s+arrows\s*=\s*(\d+)\s*$", re.I)
+
+# A figure/diagram image never gets transcribed as text at all (see the prompt's own "FIGURE:"
+# instruction) -- this is the sentinel that tells the two apart. Reason text kept short on
+# purpose (shown verbatim in the dialog).
+_NCERT_FORMULA_FIGURE_RE = re.compile(r"^\s*FIGURE:\s*(.*)$", re.I | re.S)
+
+_NCERT_FORMULA_IMAGE_PROMPT = """You are looking at one cropped image from an NCERT textbook page. First decide what kind of image this is.
+
+If the image is MAINLY a structure drawing, molecular/organic structure diagram, apparatus sketch, circuit diagram, graph/plot, photograph, or a reaction mechanism shown with curved arrows (not a typed-looking equation) -- i.e. something that cannot be faithfully typed as text at all -- respond with ONLY this single line and nothing else:
+FIGURE: <one short plain-English reason, e.g. "This is a structure diagram, it cannot be typed as text.">
+Do this even if a short text label or caption appears under or beside the drawing -- only transcribe that label on its own if the ENTIRE image is that text with no drawing at all.
+
+Otherwise, transcribe the mathematical or chemical equation/formula/reaction shown EXACTLY as written, left to right, top to bottom. Go term by term: every number, every variable, every "=" sign, every operator, every fraction, every arrow -- nothing skipped, nothing added, nothing solved, nothing simplified, nothing explained. Do not evaluate it. Do not add any commentary of your own.
 
 Use exactly this stored plain-text format -- the same one this content editor already stores and renders:
-- A fraction is written as "(numerator / denominator)" -- exactly one space on each side of the slash, and never a nested slash inside either side. If a numerator or denominator has more than one term (e.g. a sum), write every term as ordinary plain text inside that same slot, e.g. "(n_{A} / n_{A} + n_{B})".
-- For a subscript or superscript that is a single digit (0-9) or a bare + or - sign, use the real Unicode subscript/superscript character (e.g. "H2O" is written "H\u2082O", "Ca2+" is written "Ca\u00b2\u207a") -- never the marker below for these. For anything else that needs a subscript or superscript (a capital letter, a word, anything with no Unicode subscript/superscript form), use the plain-text marker "_{...}" for a subscript and "^{...}" for a superscript, e.g. "n_{A}", "x^{B}".
+- A fraction is "(numerator / denominator)" -- exactly one space on each side of the slash. A numerator or denominator that is itself another fraction is simply wrapped the same way, nested as deep as the image actually shows, e.g. "(e / (e / m_{e}))" for a fraction inside a fraction -- never drop or flatten an inner fraction, and never substitute a different term for one you could not read (if a part is unreadable, mark that exact part "[?...?]" per the rule below instead of omitting it). If a numerator or denominator has more than one term (e.g. a sum), write every term as ordinary plain text inside that same slot, e.g. "(n_{A} / n_{A} + n_{B})".
+- For a subscript or superscript that is a single digit (0-9) or a bare + or - sign, use the real Unicode subscript/superscript character (e.g. "H2O" is written "H\u2082O", "Ca2+" is written "Ca\u00b2\u207a") -- never the marker below for these. For anything else that needs a subscript or superscript (a capital letter, a word, a multi-character exponent, anything with no Unicode subscript/superscript form), use the plain-text marker "_{...}" for a subscript and "^{...}" for a superscript, e.g. "n_{A}", "x^{B}", "kg^{-1}".
 - A leading "=" sign, or any other short label that appears before a fraction in the image (a variable, a word), is kept as ordinary text immediately before the fraction, exactly as shown.
+- Chemical reactions and equations: coefficients and state symbols "(s)" "(l)" "(g)" "(aq)" are kept as plain text exactly as shown; ionic charges use the same subscript/superscript rules above (e.g. "Ca\u00b2\u207a", "SO\u2084\u00b2\u207b"); condensed organic formulas (e.g. "CH\u2083CH\u2082OH") are written out left to right exactly as printed; concentrations in square brackets are kept as "[A]" exactly as shown (never confused with the "_{...}"/"^{...}" markers, which always use curly braces); isotopes/nuclear notation use the same left sub/superscript convention this editor already supports (e.g. mass number as a leading superscript, atomic number as a leading subscript, immediately before the element symbol).
+- Reaction/equilibrium arrows are the real Unicode character: "\u2192" for a one-way reaction, "\u21cc" for equilibrium, "\u2191"/"\u2193" for a gas/precipitate marker, never the raw ASCII "->"/"<=>"/"up"/"down". A condition written above or below the arrow in the image (a catalyst, temperature, pressure, time) is written as "\u2192{above text}" immediately after the arrow character for a condition shown only above it, or "\u2192{above text; below text}" (a literal ";" separates the two) when the image shows one above AND one below -- e.g. "\u2192{Pt, 300 \u00b0C}" or "\u2192{Ni; 573 K}". Never put a condition anywhere else, and never invent one that is not actually shown.
+- A heat symbol (delta used for heating) is the real character "\u0394", exactly where it appears (e.g. above an arrow, which uses the arrow-condition marker above: "\u2192{\u0394}").
+- A square root is "\u221A(expression)" -- the radical sign immediately followed by the full expression in one parenthesized group, nested fractions/markers inside it written exactly as they would be anywhere else.
+- A summation or integral is the real character "\u03a3" or "\u222b" with its lower and upper limits written using the SAME "_{...}"/"^{...}" markers as any other subscript/superscript, immediately after the symbol, e.g. "\u03a3_{i=1}^{n}", "\u222b_{0}^{\u221e}".
+- A vector (an arrow or bar drawn over a letter) is written "vec(letter)", e.g. "vec(F)" for a force vector -- never a combining accent character.
+- Absolute value bars are a plain "|" immediately against the expression with no space touching either bar, e.g. "|x - 3|" -- never a space right after the opening bar or right before the closing one (that exact shape is reserved for this editor's table-row convention elsewhere and must stay distinct).
+- Other mathematical symbols are the real Unicode character, never an ASCII approximation: "\u2248" (approximately), "\u2260" (not equal), "\u2264"/"\u2265" (less/greater-or-equal), "\u221d" (proportional to), "\u221e" (infinity), "\u00b1" (plus-minus), "\u00d7" (multiply), "\u00f7" (divide), "\u00b0" (degree). Greek letters are the real Greek character (\u03b1, \u03b2, \u03b3, \u03c0, \u03c3, etc.), never spelled out in Latin letters.
+- A table or multi-column layout is written as one line per row, cells separated by " | " (a space, a pipe, a space) -- the exact same convention this editor already uses, and never used for anything else (an absolute-value bar never has a space touching it, so the two never collide).
 - Every word stays a normal word -- never translate, abbreviate, or expand it.
-- Exactly one line of text for each visually distinct line in the image -- never merge two displayed lines into one, never split one displayed line into two.
-- An arrow or symbol (reaction arrows, x used as multiply, a degree sign, +/- etc.) is written as the real character this convention already uses for it (e.g. "\u2192" not "->", "\u00d7" not "x", "\u00b0" not "deg") -- never the raw ASCII trigger.
+- Exactly one line of text for each visually distinct line/row in the image -- never merge two displayed lines into one, never split one displayed line into two. A multi-step reaction scheme (several reactions, or reagent steps) is one line per displayed line, in order.
 
-If any single part of the image is blurry, ambiguous, cut off, or you are not genuinely certain of it, wrap ONLY that part in "[?" and "?]", for example "[?NAD?]" if you cannot be fully sure a word is "NAD". Never guess silently and present a guess as certain -- when in doubt, mark it. Leave every part you ARE certain of outside the brackets, written normally.
+If any single part of the image is blurry, ambiguous, cut off, or you are not genuinely certain of it, wrap ONLY that part in "[?" and "?]", for example "[?NAD?]" if you cannot be fully sure a word is "NAD". Never guess silently and present a guess as certain -- when in doubt, mark it. Leave every part you ARE certain of outside the brackets, written normally. If something cannot be represented in plain text at all by any rule above, mark that part "[?...?]" with a short reason instead of guessing a stand-in.
 
-Return ONLY the transcribed text, nothing else -- no preamble, no markdown code fences, no explanation of what you did."""
+Return ONLY the transcribed text (or the single "FIGURE:" line), nothing else -- no preamble, no markdown code fences, no explanation of what you did. UNLESS you returned a "FIGURE:" line, end your response with exactly one more line, on its own, with no other text after it:
+COUNTS: equals=<N> fractions=<M> arrows=<K>
+where N is how many "=" signs you can see in the image, M is how many fraction bars/divisions you can see (count a fraction nested inside another fraction as 2), and K is how many reaction/equilibrium arrows you can see. Count what is actually in the IMAGE, not what you ended up typing."""
+
+# A second, independent pass over the exact same image: same model, same prompt, a different
+# sampling temperature (see the two generate_content calls below) -- cheap insurance against a
+# single bad read silently reaching the admin, per this feature's own "never guess silently" rule.
+# Two calls run concurrently, not in series, so this never doubles real wall-clock latency.
+_NCERT_FORMULA_READ_TEMPERATURES = (0.0, 0.4)
+
+
+def _ncert_formula_strip_counts(text: str):
+    """Splits the model's own trailing "COUNTS: equals=N fractions=M arrows=K" line off `text`,
+    returning (transcription_without_counts_line, (N, M, K) or None if the line was missing/
+    malformed -- a missing/malformed line is just treated as "no self-reported counts", not an
+    error, since a transcription is still useful without it."""
+    m = _NCERT_FORMULA_COUNTS_RE.search(text)
+    if not m:
+        return text.strip(), None
+    body = text[: m.start()].rstrip()
+    return body, (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _ncert_formula_actual_counts(text: str):
+    """The server's own count of "=" signs, fraction bars (every recognized "(... / ...)" span,
+    including a nested one counted once for its own slash plus once for each nested fraction
+    inside it -- matching the model's own "count a nested fraction as 2" instruction), and
+    reaction/equilibrium arrows, in the FINAL (already [?...?]-marked) transcription text --
+    compared against the model's own self-reported counts by _ncert_formula_completeness_check."""
+    equals = text.count("=")
+    arrows = len(re.findall(r"[\u2192\u21cc]", text))
+    fractions = 0
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "/" and depth > 0:
+            fractions += 1
+    return equals, fractions, arrows
+
+
+def _ncert_formula_completeness_check(text: str, reported_counts) -> bool:
+    """True if `text`'s own actual counts disagree with what the model reported seeing in the
+    image for this same read -- see the prompt's own "COUNTS:" instruction for where
+    `reported_counts` comes from. A missing self-report (None) is never treated as a mismatch --
+    there's nothing to disagree with."""
+    if reported_counts is None:
+        return False
+    return _ncert_formula_actual_counts(text) != tuple(reported_counts)
+
+
+def _ncert_formula_mark_differences(primary: str, secondary: str) -> str:
+    """Word-level diff between the two independent reads of the same image: returns `primary`
+    with every span that differs from `secondary` wrapped in "[?...?]" (same convention the model
+    itself uses for its own uncertain spots -- the two reads disagreeing is just another form of
+    "not genuinely certain"). A span already fully wrapped in "[?...?]" (the model's own) is left
+    exactly as-is rather than double-wrapped. Whitespace-only differences are never wrapped (not a
+    meaningful disagreement). Pure stdlib, deterministic, no model call."""
+    import difflib
+    tokens_a = re.findall(r"\S+|\s+", primary)
+    tokens_b = re.findall(r"\S+|\s+", secondary)
+    out = []
+    for tag, i1, i2, _j1, _j2 in difflib.SequenceMatcher(a=tokens_a, b=tokens_b, autojunk=False).get_opcodes():
+        chunk = "".join(tokens_a[i1:i2])
+        if tag == "equal" or not chunk.strip():
+            out.append(chunk)
+        elif re.fullmatch(r"\[\?.*\?\]", chunk.strip(), re.S):
+            out.append(chunk)
+        else:
+            out.append(f"[?{chunk.strip()}?]")
+    return "".join(out)
+
+
+async def _ncert_formula_one_read(file_bytes: bytes, media_type: str, temperature: float):
+    """One independent Gemini read of the image. Returns (figure_reason_or_None, text,
+    reported_counts, usage) -- figure_reason is set (and every other field is None/empty) when
+    this read says the image is a figure, not a formula."""
+    contents = [genai_types.Content(role="user", parts=[
+        genai_types.Part.from_bytes(data=file_bytes, mime_type=media_type),
+        genai_types.Part.from_text(text=_NCERT_FORMULA_IMAGE_PROMPT),
+    ])]
+    config = genai_types.GenerateContentConfig(max_output_tokens=900, temperature=temperature)
+    resp = await asyncio.wait_for(
+        gemini_client.aio.models.generate_content(model=NCERT_FORMULA_IMAGE_MODEL, contents=contents, config=config),
+        timeout=30,
+    )
+    raw = (resp.text or "").strip()
+    usage = resp.usage_metadata
+    fm = _NCERT_FORMULA_FIGURE_RE.match(raw)
+    if fm:
+        return fm.group(1).strip() or "This looks like a diagram or structure drawing, not a formula -- it cannot be typed as text.", None, None, usage
+    text, counts = _ncert_formula_strip_counts(raw)
+    return None, text, counts, usage
+
 
 @app.post("/admin/ncert-formula-from-image")
 async def admin_ncert_formula_from_image(request: Request, _: None = Depends(verify_admin), __: None = Depends(rate_limit(20, 300, by="ip"))):
@@ -21046,16 +21181,10 @@ async def admin_ncert_formula_from_image(request: Request, _: None = Depends(ver
     if ext not in ("png", "jpg"):
         return {"error": "Only PNG or JPEG images can be used."}
 
-    contents = [genai_types.Content(role="user", parts=[
-        genai_types.Part.from_bytes(data=file_bytes, mime_type=media_type),
-        genai_types.Part.from_text(text=_NCERT_FORMULA_IMAGE_PROMPT),
-    ])]
-    config = genai_types.GenerateContentConfig(max_output_tokens=600)
     try:
-        resp = await asyncio.wait_for(
-            gemini_client.aio.models.generate_content(model="gemini-3.5-flash-lite", contents=contents, config=config),
-            timeout=25,
-        )
+        results = await asyncio.gather(*(
+            _ncert_formula_one_read(file_bytes, media_type, t) for t in _NCERT_FORMULA_READ_TEMPERATURES
+        ))
     except asyncio.TimeoutError:
         print(f"NCERT FORMULA FROM IMAGE: timed out, image_bytes={len(image_bytes)}", flush=True)
         return {"error": "Timed out reading this image. Try again."}
@@ -21063,20 +21192,42 @@ async def admin_ncert_formula_from_image(request: Request, _: None = Depends(ver
         print(f"NCERT FORMULA FROM IMAGE ERROR: {e}", flush=True)
         return {"error": "Something went wrong reading this image. Try again."}
 
-    text = (resp.text or "").strip()
-    usage = resp.usage_metadata
-    if usage:
-        cost = _gemini_cost(usage.prompt_token_count or 0, 0, usage.candidates_token_count or 0)
-        asyncio.create_task(log_provider_usage(
-            "gemini-3.5-flash-lite", False, usage.prompt_token_count or 0, usage.candidates_token_count or 0,
-            cost, "/admin/ncert-formula-from-image",
-        ))
-    print(f"NCERT FORMULA FROM IMAGE: image_bytes={len(image_bytes)} output_chars={len(text)}", flush=True)
+    total_output_chars = 0
+    for figure_reason, text, _counts, usage in results:
+        total_output_chars += len(text or figure_reason or "")
+        if usage:
+            cost = _gemini_pro_cost(usage.prompt_token_count or 0, usage.candidates_token_count or 0)
+            asyncio.create_task(log_provider_usage(
+                NCERT_FORMULA_IMAGE_MODEL, False, usage.prompt_token_count or 0, usage.candidates_token_count or 0,
+                cost, "/admin/ncert-formula-from-image",
+            ))
+    print(f"NCERT FORMULA FROM IMAGE: image_bytes={len(image_bytes)} output_chars={total_output_chars} reads={len(results)}", flush=True)
 
-    if not text:
+    primary_figure, primary_text, primary_counts, _ = results[0]
+    secondary_figure, secondary_text, secondary_counts, _ = results[1]
+
+    # Never guess text for a figure -- if EITHER independent read says this is a figure/diagram,
+    # trust that read over the other one's attempt to transcribe it (a false "figure" verdict
+    # just means the admin retries or types it by hand; a false transcription of an actual
+    # diagram is the exact bug this whole feature exists to avoid).
+    if primary_figure or secondary_figure:
+        return {"kind": "figure", "reason": primary_figure or secondary_figure}
+
+    if not primary_text and not secondary_text:
         return {"error": "Could not read this image. Try a clearer screenshot."}
-    uncertain = _NCERT_FORMULA_UNCERTAIN_RE.findall(text)
-    return {"text": text, "uncertain": uncertain}
+    if not primary_text:
+        primary_text = secondary_text
+    elif not secondary_text:
+        secondary_text = primary_text
+
+    merged_text = _ncert_formula_mark_differences(primary_text, secondary_text)
+    uncertain = _NCERT_FORMULA_UNCERTAIN_RE.findall(merged_text)
+
+    completeness_warning = None
+    if _ncert_formula_completeness_check(primary_text, primary_counts) or _ncert_formula_completeness_check(secondary_text, secondary_counts):
+        completeness_warning = "Check that nothing is missing"
+
+    return {"kind": "text", "text": merged_text, "uncertain": uncertain, "completeness_warning": completeness_warning}
 
 @app.post("/admin/ncert-content/preview")
 async def admin_ncert_content_preview(request: Request, _: None = Depends(verify_admin), __: None = Depends(rate_limit(10, 300, by="ip"))):

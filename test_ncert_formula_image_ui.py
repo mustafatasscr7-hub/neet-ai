@@ -193,6 +193,20 @@ def main():
                     return diff;
                 }""", html2)
                 check(f"bar-vs-adjacent-text alignment is pixel-exact for: {text!r}", result is not None and result < 0.5, result)
+
+            print("\n# Part 1: nested fractions, sqrt, vec, abs and reaction-condition arrows all render as real stacked markup in a live browser")
+            nested_html = page.evaluate("(t) => renderPreviewBlocksHtml(t)", "(e / (e / m_{e}))")
+            check("a nested fraction renders two stacked num/den pairs", nested_html.count('ncert-preview-frac-num') == 2 and nested_html.count('ncert-preview-frac-den') == 2, nested_html)
+            sqrt_html = page.evaluate("(t) => renderPreviewBlocksHtml(t)", "\u221A(b^2 - 4ac)")
+            check("a square root renders the radical + overlined body markup", 'ncert-preview-sqrt-rad' in sqrt_html and 'ncert-preview-sqrt-body' in sqrt_html, sqrt_html)
+            vec_html = page.evaluate("(t) => renderPreviewBlocksHtml(t)", "vec(F) = m vec(a)")
+            check("a vector renders the vec wrapper twice", vec_html.count('ncert-preview-vec') == 2, vec_html)
+            abs_html = page.evaluate("(t) => renderPreviewBlocksHtml(t)", "|x - 3| = 5")
+            check("absolute value renders its own span", 'ncert-preview-abs' in abs_html, abs_html)
+            arrowcond_html = page.evaluate("(t) => renderPreviewBlocksHtml(t)", "N\u2082 + 3H\u2082 \u2192{Fe, 723 K} 2NH\u2083")
+            check("a reaction condition renders stacked above the arrow", 'ncert-preview-arrow-above' in arrowcond_html and 'ncert-preview-arrow-glyph' in arrowcond_html, arrowcond_html)
+            check("Chapter check raises no issue for any of these new shapes together", page.evaluate(
+                "FormulaFormat.checkSectionIssues('(e / (e / m_{e})) and \\u221A(x) and vec(F) and |x| and A \\u2192{Pt, 300 \\u00b0C} B').length") == 0)
             page.close()
 
             print("\n# Part 2: a normal text paste is completely unaffected by the new image check")
@@ -318,6 +332,48 @@ def main():
             page8.evaluate("fkImgCancel()")
             check("Cancel leaves the section box exactly as Insert left it", page8.evaluate("document.getElementById('fkTestSection').value") == "before (a / b)AFTER")
             page8.close()
+
+            print("\n# Part 3: a figure/diagram image never invents text -- shows the server's reason, disables Insert, keeps Cancel")
+            page9 = new_page()
+            page9.evaluate(INJECT_TEST_TEXTAREA)
+            page9.evaluate("document.getElementById('fkTestSection').value = 'untouched by a figure result'")
+            page9.evaluate(MOCK_FORMULA_ENDPOINT, {"status": 200, "body": {"kind": "figure", "reason": "This is a structure diagram, it cannot be typed as text."}})
+            page9.evaluate(DISPATCH_IMAGE_PASTE, png_data_url)
+            page9.wait_for_function("document.getElementById('fkImgNotice').style.display !== 'none'", timeout=5000)
+            check("the figure reason is shown in the notice", "structure diagram" in page9.evaluate("document.getElementById('fkImgNotice').textContent"))
+            check("no text was invented into the box", page9.evaluate("document.getElementById('fkImgTextInput').value") == "")
+            check("Insert is disabled for a figure result", page9.evaluate("document.getElementById('fkImgInsertBtn').disabled"))
+            page9.evaluate("fkImgCancel()")
+            check("Cancel still works (the overlay closes)", not page9.evaluate("document.getElementById('fkImgOverlay').classList.contains('open')"))
+            check("the original section text was never touched", page9.evaluate("document.getElementById('fkTestSection').value") == "untouched by a figure result")
+            page9.close()
+
+            print("\n# Part 3: a completeness warning blocks Insert the same way an [?...?] span does")
+            page10 = new_page()
+            page10.evaluate(INJECT_TEST_TEXTAREA)
+            page10.evaluate(MOCK_FORMULA_ENDPOINT, {"status": 200, "body": {
+                "kind": "text", "text": "(a / b)", "uncertain": [],
+                "completeness_warning": "Check that nothing is missing",
+            }})
+            page10.evaluate(DISPATCH_IMAGE_PASTE, png_data_url)
+            page10.wait_for_function("document.getElementById('fkImgTextInput').value.length > 0 && !document.getElementById('fkImgTextInput').disabled", timeout=5000)
+            check("the completeness warning is shown", "nothing is missing" in page10.evaluate("document.getElementById('fkImgNotice').textContent"))
+            check("Insert is disabled despite there being no [?...?] span", page10.evaluate("document.getElementById('fkImgInsertBtn').disabled"))
+            page10.evaluate("() => { document.getElementById('fkImgInsertAnyway').checked = true; fkImgUpdateInsertState(); }")
+            check("ticking 'Insert anyway' re-enables Insert for a completeness warning too", not page10.evaluate("document.getElementById('fkImgInsertBtn').disabled"))
+            page10.evaluate("fkImgCancel()")
+            page10.close()
+
+            print("\n# Part 3: an older/minimal response shape with no 'kind' field at all still works (defaults to text)")
+            page11 = new_page()
+            page11.evaluate(INJECT_TEST_TEXTAREA)
+            page11.evaluate(MOCK_FORMULA_ENDPOINT, {"status": 200, "body": {"text": "(a / b)", "uncertain": []}})
+            page11.evaluate(DISPATCH_IMAGE_PASTE, png_data_url)
+            page11.wait_for_function("document.getElementById('fkImgTextInput').value.length > 0 && !document.getElementById('fkImgTextInput').disabled", timeout=5000)
+            check("no 'kind' field is treated as a normal text result, not a figure", page11.evaluate("document.getElementById('fkImgTextInput').value") == "(a / b)")
+            check("Insert is enabled", not page11.evaluate("document.getElementById('fkImgInsertBtn').disabled"))
+            page11.evaluate("fkImgCancel()")
+            page11.close()
 
             browser.close()
     finally:
