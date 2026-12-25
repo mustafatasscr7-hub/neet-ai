@@ -21000,19 +21000,178 @@ async def admin_ncert_content_verify_mark_ok(request: Request, _: None = Depends
 # transcribed text is ever logged beyond their lengths (see the one print below).
 MAX_NCERT_FORMULA_IMAGE_BYTES = 2 * 1024 * 1024
 
-# gemini-3.5-flash-lite (every other call in this file) is tuned for throughput at high volume;
-# this endpoint's own volume is the opposite -- a handful of admin pastes a day -- so it is worth
-# spending on the strongest Gemini vision model this project's provider setup already talks to,
-# gemini-3.5-pro, instead. Costed and logged exactly like every other Gemini call (see
-# log_provider_usage below); GEMINI_PRO_RATE is this project's own estimate for the pro tier (the
-# existing GEMINI_FLASH_LITE_RATE table only ever covers flash-lite) -- at this endpoint's volume,
-# precision here has no real budget impact.
-NCERT_FORMULA_IMAGE_MODEL = "gemini-3.5-pro"
-GEMINI_PRO_RATE = {"input": 1.25, "output": 10.00}  # USD per 1M tokens, approximate
+# "gemini-3.5-pro" (this endpoint's previous model id) does not exist -- confirmed live in
+# production: every request failed with "404 NOT_FOUND ... models/gemini-3.5-pro is not found for
+# API version v1beta, or is not supported for generateContent". Replaced with two real, current
+# Gemini model ids, each configurable so a future model-id change never needs a code deploy again.
+# Defaults are the two the task names for the two independent reads -- see
+# _NCERT_FORMULA_IMAGE_PROMPT's own two-reads comment for why they're deliberately different
+# models, not just different temperatures, now that more than one real model id is available.
+NCERT_FORMULA_MODEL_PRIMARY = os.getenv("NCERT_FORMULA_MODEL_PRIMARY") or "gemini-3.6-flash"
+NCERT_FORMULA_MODEL_SECONDARY = os.getenv("NCERT_FORMULA_MODEL_SECONDARY") or "gemini-3.5-flash"
+
+# Fixed fallback order -- tried, in this order, whenever a model 404s or turns out unsupported
+# (see _ncert_formula_is_model_not_found_error), independently of which two the env vars above
+# name as the preferred starting point for each read. Deliberately NOT configurable (unlike the
+# two env vars above) -- this is a correctness-critical ordering, not a preference.
+NCERT_FORMULA_MODEL_FALLBACK_CHAIN = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+
+# Published Gemini API (ai.google.dev; NOT the separate Vertex AI pricing surface, which this
+# project's google.genai.Client(api_key=...) never talks to) per-1M-token rates for every model
+# this endpoint can actually end up calling. gemini-3.5-flash-lite reuses the EXISTING
+# GEMINI_FLASH_LITE_RATE table above (the same model every other high-volume call in this file
+# already uses) rather than a second, possibly-drifting copy of the same two numbers. The
+# gemini-3.6-flash/gemini-3.5-flash figures were looked up directly (not estimated) on 2026-12-25;
+# if either model's real rate ever turns out different, only this one table needs updating.
+NCERT_FORMULA_MODEL_RATES = {
+    "gemini-3.6-flash": {"input": 1.50, "output": 7.50},
+    "gemini-3.5-flash": {"input": 1.50, "output": 9.00},
+    "gemini-3.5-flash-lite": GEMINI_FLASH_LITE_RATE,
+}
 
 
-def _gemini_pro_cost(input_tokens: int, output_tokens: int) -> float:
-    return (input_tokens * GEMINI_PRO_RATE["input"] + output_tokens * GEMINI_PRO_RATE["output"]) / 1_000_000
+def _ncert_formula_model_cost(model: str, input_tokens: int, output_tokens: int) -> float:
+    # Falls back to the cheapest known rate rather than raising, for a model id that reached here
+    # (self-reported by a successful call) but was somehow never added to the table above --
+    # under-costing by a few cents is a far smaller problem than a 500 on an otherwise-successful
+    # read.
+    rate = NCERT_FORMULA_MODEL_RATES.get(model) or NCERT_FORMULA_MODEL_RATES["gemini-3.5-flash-lite"]
+    return (input_tokens * rate["input"] + output_tokens * rate["output"]) / 1_000_000
+
+
+class NcertFormulaAllModelsUnavailableError(Exception):
+    """Every candidate model (the preferred one plus the rest of
+    NCERT_FORMULA_MODEL_FALLBACK_CHAIN) came back 404/unsupported for this one read -- see
+    _ncert_formula_call_with_fallback. Caught once, at the top of the endpoint, to return "The
+    image reader model is unavailable, try again later." instead of a generic error."""
+
+
+def _ncert_formula_is_model_not_found_error(exc: Exception) -> bool:
+    """True for a 404 NOT_FOUND / "not supported for generateContent" error -- the fallback-
+    chain trigger. Checked on the real google-genai SDK error's own .code/.status attributes
+    first (set by google.genai.errors.APIError), falling back to a plain string match so a fake
+    test double (never a real APIError instance, per this endpoint's own no-real-network-calls
+    test policy) still matches on message text alone."""
+    code = getattr(exc, "code", None)
+    status = (getattr(exc, "status", None) or "").upper()
+    if code == 404 or status == "NOT_FOUND":
+        return True
+    msg = str(exc).upper()
+    return "404" in msg or "NOT_FOUND" in msg or "IS NOT SUPPORTED" in msg
+
+
+def _ncert_formula_is_rate_limit_error(exc: Exception) -> bool:
+    """True for a 429 RESOURCE_EXHAUSTED error -- never a reason to advance the fallback chain
+    (every model is equally rate-limited at once if this is the provider's own global/per-key
+    limit), just a reason to tell the admin to wait instead of guessing at the cause."""
+    code = getattr(exc, "code", None)
+    status = (getattr(exc, "status", None) or "").upper()
+    if code == 429 or status == "RESOURCE_EXHAUSTED":
+        return True
+    msg = str(exc).upper()
+    return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "RATE LIMIT" in msg or "QUOTA" in msg
+
+
+# ---------------- Available-model cache + fallback/known-bad state ----------------
+# A model id confirmed 404/unsupported THIS PROCESS is never retried again -- cheap, and exactly
+# what keeps the "log it once per process" requirement true for free (nothing else needs its own
+# dedup bookkeeping for that half of the task).
+_NCERT_FORMULA_KNOWN_BAD_MODELS: set = set()
+
+# A model id confirmed WORKING this process is logged exactly once (the first time it answers),
+# never once per successful request -- the success-side counterpart to
+# _NCERT_FORMULA_KNOWN_BAD_MODELS/_ncert_formula_report_model_unavailable's own "once per
+# process" treatment of a failure.
+_NCERT_FORMULA_CONFIRMED_WORKING_MODELS: set = set()
+
+# One ModelService.ListModels call, cached for a few hours, used to skip an id this API key
+# genuinely cannot call generateContent on before ever spending a real request on it. `ids` stays
+# None (never an empty set) when the list call itself hasn't succeeded yet or last failed --
+# every candidate is then tried directly instead of pre-filtered, so a transient ListModels outage
+# never blocks the feature itself.
+_NCERT_FORMULA_AVAILABLE_MODELS_CACHE = {"ids": None, "fetched_at": 0.0}
+_NCERT_FORMULA_AVAILABLE_MODELS_TTL_SECONDS = 6 * 3600
+
+# Sentry gets at most one event per model id per cooldown window -- a burst of requests all
+# hitting the same already-known-bad model in the same minute (before _NCERT_FORMULA_KNOWN_BAD_MODELS
+# has even had a chance to stop them, or while it's legitimately being retried next process) must
+# never flood Sentry with duplicate events for the one real underlying problem.
+_NCERT_FORMULA_SENTRY_LAST_SENT: dict = {}
+_NCERT_FORMULA_SENTRY_COOLDOWN_SECONDS = 3600
+
+
+async def _ncert_formula_available_model_ids():
+    """The set of short model ids (e.g. "gemini-3.6-flash", never the full "models/..." resource
+    name) this API key can currently call generateContent on, or None if the ListModels call
+    itself failed/hasn't completed -- see the cache's own comment for what None means to the
+    caller. A model with no supported_actions info at all is kept (not excluded) -- absence of
+    that metadata is not evidence it lacks generateContent, and the real per-call 404 is still
+    the authoritative signal either way (this is purely a cheap pre-filter, never the only check)."""
+    now = time.time()
+    cached = _NCERT_FORMULA_AVAILABLE_MODELS_CACHE
+    if cached["ids"] is not None and now - cached["fetched_at"] < _NCERT_FORMULA_AVAILABLE_MODELS_TTL_SECONDS:
+        return cached["ids"]
+    try:
+        ids = set()
+        pager = await gemini_client.aio.models.list(config={"page_size": 200})
+        async for m in pager:
+            actions = getattr(m, "supported_actions", None)
+            if actions and "generateContent" not in actions:
+                continue
+            short = (getattr(m, "name", "") or "").rsplit("/", 1)[-1]
+            if short:
+                ids.add(short)
+        cached["ids"] = ids
+        cached["fetched_at"] = now
+        return ids
+    except Exception as e:
+        print(f"NCERT FORMULA FROM IMAGE: ListModels failed, trying model ids directly instead: {e}", flush=True)
+        return None
+
+
+def _ncert_formula_report_model_unavailable(model: str, exc: Exception):
+    """Logs (the model id and the error's own short text, never anything about the image) and
+    reports to Sentry as a handled event -- rate limited, see
+    _NCERT_FORMULA_SENTRY_COOLDOWN_SECONDS/_NCERT_FORMULA_SENTRY_LAST_SENT above."""
+    print(f"NCERT FORMULA FROM IMAGE: model '{model}' not found/unsupported: {exc}", flush=True)
+    now = time.monotonic()
+    last = _NCERT_FORMULA_SENTRY_LAST_SENT.get(model, 0.0)
+    if now - last >= _NCERT_FORMULA_SENTRY_COOLDOWN_SECONDS:
+        _NCERT_FORMULA_SENTRY_LAST_SENT[model] = now
+        sentry_sdk.capture_exception(exc)
+
+
+async def _ncert_formula_usable_models() -> list:
+    """Every model in NCERT_FORMULA_MODEL_FALLBACK_CHAIN that isn't already known bad this
+    process and (if the available-models list loaded) is actually callable -- used only to decide
+    UP FRONT whether more than one real model currently exists to split the two reads across (see
+    admin_ncert_formula_from_image's own "single_model_mode" branch), never to pick a specific
+    read's own candidate order (that's _ncert_formula_candidates, below)."""
+    available = await _ncert_formula_available_model_ids()
+    return [m for m in NCERT_FORMULA_MODEL_FALLBACK_CHAIN
+            if m not in _NCERT_FORMULA_KNOWN_BAD_MODELS and (available is None or m in available)]
+
+
+async def _ncert_formula_candidates(preferred: str, exclude: Optional[str] = None) -> list:
+    """Ordered model ids to try for ONE read: `preferred` first, then the rest of
+    NCERT_FORMULA_MODEL_FALLBACK_CHAIN, skipping anything already known bad this process, anything
+    the cached available-models list affirmatively says can't generateContent, and (for the second
+    read, so the two reads come from different models whenever more than one is genuinely usable)
+    whatever model `exclude` names."""
+    available = await _ncert_formula_available_model_ids()
+    chain, seen, out = [preferred] + [m for m in NCERT_FORMULA_MODEL_FALLBACK_CHAIN if m != preferred], set(), []
+    for m in chain:
+        if m in seen:
+            continue
+        seen.add(m)
+        if m in _NCERT_FORMULA_KNOWN_BAD_MODELS:
+            continue
+        if available is not None and m not in available:
+            continue
+        if exclude is not None and m == exclude:
+            continue
+        out.append(m)
+    return out
 
 
 # Wraps exactly one uncertain span in the model's own output -- see the prompt below for why this
@@ -21095,11 +21254,24 @@ Return ONLY the transcribed text, or the single "FIGURE:"/"RING:" line, or the "
 COUNTS: equals=<N> fractions=<M> arrows=<K> lines=<L> atoms=<P> bonds=<Q>
 N/M/K are how many "=" signs, fraction bars/divisions (count a fraction nested inside another fraction as 2), and reaction/equilibrium arrows you can see in the image -- use 0 0 0 for a STRUCT or RING response, since those don't apply. L is how many separate visually-distinct lines/rows the image shows (the same count the "one line of text per visually distinct line" rule above refers to) -- use 0 for a RING response, since there is no line-by-line text being produced there. P/Q are how many atoms and bonds you can see in the image -- use 0 0 for a plain equation/reaction or a RING response, since those don't apply either. Count what is actually in the IMAGE, not what you ended up typing."""
 
-# A second, independent pass over the exact same image: same model, same prompt, a different
-# sampling temperature (see the two generate_content calls below) -- cheap insurance against a
-# single bad read silently reaching the admin, per this feature's own "never guess silently" rule.
-# Two calls run concurrently, not in series, so this never doubles real wall-clock latency.
+# A second, independent pass over the exact same image -- cheap insurance against a single bad
+# read silently reaching the admin, per this feature's own "never guess silently" rule. Normally
+# two different MODELS (NCERT_FORMULA_MODEL_PRIMARY/SECONDARY), each also at a different sampling
+# temperature for good measure; if only one real model is currently available (every other
+# candidate in NCERT_FORMULA_MODEL_FALLBACK_CHAIN is known bad -- see
+# admin_ncert_formula_from_image's own "single_model_mode" branch), both reads fall back to that
+# one model, with _NCERT_FORMULA_IMAGE_PROMPT_ALT_PREFIX giving the second one genuinely different
+# wording instead, and the response tells the admin the two reads shared a model. Two calls run
+# concurrently, not in series, so this never doubles real wall-clock latency.
 _NCERT_FORMULA_READ_TEMPERATURES = (0.0, 0.4)
+# Prepended to the second read's prompt ONLY in single_model_mode -- same substantive
+# instructions (one source of truth), genuinely different wording, so "different prompt wording"
+# is still true even when a different model isn't available to provide the other half of that
+# independence on its own.
+_NCERT_FORMULA_IMAGE_PROMPT_ALT_PREFIX = (
+    "This is a second, independent look at the same image -- read it again from scratch, "
+    "character by character, without assuming anything from an earlier attempt.\n\n"
+)
 
 
 def _ncert_formula_strip_counts(text: str):
@@ -21411,29 +21583,66 @@ def _ncert_formula_mark_differences(primary: str, secondary: str) -> str:
     return "".join(out)
 
 
-async def _ncert_formula_one_read(file_bytes: bytes, media_type: str, temperature: float) -> dict:
-    """One independent Gemini read of the image. Always returns a dict with a "kind" key:
-    "figure" (+ reason), "struct" (+ structures, reported_counts), "ring" (+ ring_info), or
-    "text" (+ text, reported_counts) -- "usage" is always included. A "STRUCT:" response whose
-    JSON doesn't even parse, or has no structures, is folded into "ring" with an empty ring_info
-    (the same conservative "can't trust this, don't guess" path a real ring gets) rather than
-    raised as an error -- see admin_ncert_formula_from_image for how a "ring" kind is rendered."""
-    contents = [genai_types.Content(role="user", parts=[
-        genai_types.Part.from_bytes(data=file_bytes, mime_type=media_type),
-        genai_types.Part.from_text(text=_NCERT_FORMULA_IMAGE_PROMPT),
-    ])]
-    config = genai_types.GenerateContentConfig(max_output_tokens=1400, temperature=temperature)
-    resp = await asyncio.wait_for(
-        gemini_client.aio.models.generate_content(model=NCERT_FORMULA_IMAGE_MODEL, contents=contents, config=config),
-        timeout=30,
-    )
+async def _ncert_formula_call_with_fallback(file_bytes: bytes, media_type: str, temperature: float,
+                                              prompt: str, preferred: str, exclude: Optional[str]):
+    """Calls generate_content, advancing through _ncert_formula_candidates(preferred, exclude) on
+    a model-not-found/unsupported error (see _ncert_formula_is_model_not_found_error) -- never on
+    a timeout or a rate limit, neither of which is a reason to model-hop. Returns (model_used,
+    resp). Raises NcertFormulaAllModelsUnavailableError once every candidate has 404'd/been
+    rejected, or re-raises the original exception for anything else."""
+    candidates = await _ncert_formula_candidates(preferred, exclude=exclude)
+    if not candidates:
+        # Every real candidate is either excluded (the other read already claimed it) or already
+        # known bad -- try the preferred one anyway rather than failing with no attempt at all;
+        # its own error (if it's still broken) is what the caller actually needs to see/log.
+        candidates = [preferred]
+    last_exc = None
+    for model in candidates:
+        contents = [genai_types.Content(role="user", parts=[
+            genai_types.Part.from_bytes(data=file_bytes, mime_type=media_type),
+            genai_types.Part.from_text(text=prompt),
+        ])]
+        config = genai_types.GenerateContentConfig(max_output_tokens=1400, temperature=temperature)
+        try:
+            resp = await asyncio.wait_for(
+                gemini_client.aio.models.generate_content(model=model, contents=contents, config=config),
+                timeout=30,
+            )
+            if model not in _NCERT_FORMULA_CONFIRMED_WORKING_MODELS:
+                _NCERT_FORMULA_CONFIRMED_WORKING_MODELS.add(model)
+                print(f"NCERT FORMULA FROM IMAGE: model '{model}' confirmed working", flush=True)
+            return model, resp
+        except asyncio.TimeoutError:
+            raise
+        except Exception as e:
+            if _ncert_formula_is_model_not_found_error(e):
+                _NCERT_FORMULA_KNOWN_BAD_MODELS.add(model)
+                _ncert_formula_report_model_unavailable(model, e)
+                last_exc = e
+                continue
+            raise
+    raise NcertFormulaAllModelsUnavailableError(str(last_exc) if last_exc else "no candidate model available")
+
+
+async def _ncert_formula_one_read(file_bytes: bytes, media_type: str, temperature: float,
+                                   prompt: str, preferred: str, exclude: Optional[str] = None) -> dict:
+    """One independent Gemini read of the image, via the model-fallback chain (see
+    _ncert_formula_call_with_fallback). Always returns a dict with a "kind" key: "figure" (+
+    reason), "struct" (+ structures, reported_counts), "ring" (+ ring_info), or "text" (+ text,
+    reported_counts) -- "usage" and "model" (whichever one actually answered) are always included.
+    A "STRUCT:" response whose JSON doesn't even parse, or has no structures, is folded into
+    "ring" with an empty ring_info (the same conservative "can't trust this, don't guess" path a
+    real ring gets) rather than raised as an error -- see admin_ncert_formula_from_image for how a
+    "ring" kind is rendered. Propagates NcertFormulaAllModelsUnavailableError/TimeoutError/any
+    other exception from _ncert_formula_call_with_fallback unchanged."""
+    model, resp = await _ncert_formula_call_with_fallback(file_bytes, media_type, temperature, prompt, preferred, exclude)
     raw = (resp.text or "").strip()
     usage = resp.usage_metadata
 
     fm = _NCERT_FORMULA_FIGURE_RE.match(raw)
     if fm:
         reason = fm.group(1).strip() or "This looks like a diagram or structure drawing, not a formula -- it cannot be typed as text."
-        return {"kind": "figure", "reason": reason, "usage": usage}
+        return {"kind": "figure", "reason": reason, "usage": usage, "model": model}
 
     sm = _NCERT_FORMULA_STRUCT_RE.match(raw)
     if sm:
@@ -21444,8 +21653,8 @@ async def _ncert_formula_one_read(file_bytes: bytes, media_type: str, temperatur
             if not structures:
                 raise ValueError("empty structures list")
         except Exception:
-            return {"kind": "ring", "ring_info": {}, "usage": usage}
-        return {"kind": "struct", "structures": structures, "reported_counts": counts, "usage": usage}
+            return {"kind": "ring", "ring_info": {}, "usage": usage, "model": model}
+        return {"kind": "struct", "structures": structures, "reported_counts": counts, "usage": usage, "model": model}
 
     rm = _NCERT_FORMULA_RING_RE.match(raw)
     if rm:
@@ -21454,10 +21663,10 @@ async def _ncert_formula_one_read(file_bytes: bytes, media_type: str, temperatur
             ring_info = json.loads(_ncert_formula_strip_fences(rest))
         except Exception:
             ring_info = {}
-        return {"kind": "ring", "ring_info": ring_info, "usage": usage}
+        return {"kind": "ring", "ring_info": ring_info, "usage": usage, "model": model}
 
     text, counts = _ncert_formula_strip_counts(raw)
-    return {"kind": "text", "text": text, "reported_counts": counts, "usage": usage}
+    return {"kind": "text", "text": text, "reported_counts": counts, "usage": usage, "model": model}
 
 
 @app.post("/admin/ncert-formula-from-image")
@@ -21487,14 +21696,38 @@ async def admin_ncert_formula_from_image(request: Request, _: None = Depends(ver
     if ext not in ("png", "jpg"):
         return {"error": "Only PNG or JPEG images can be used."}
 
+    # Decided up front (cheap -- cache/set lookups only, no network call beyond whatever
+    # _ncert_formula_available_model_ids already did) so the SAME-model fallback can use
+    # genuinely different prompt wording from the very first call, not just after the fact --
+    # see _NCERT_FORMULA_IMAGE_PROMPT_ALT_PREFIX's own comment for why that matters.
+    usable = await _ncert_formula_usable_models()
+    single_model_mode = len(usable) <= 1
+    if single_model_mode:
+        shared_model = usable[0] if usable else NCERT_FORMULA_MODEL_PRIMARY
+        read_plan = [
+            (_NCERT_FORMULA_READ_TEMPERATURES[0], _NCERT_FORMULA_IMAGE_PROMPT, shared_model, None),
+            (_NCERT_FORMULA_READ_TEMPERATURES[1], _NCERT_FORMULA_IMAGE_PROMPT_ALT_PREFIX + _NCERT_FORMULA_IMAGE_PROMPT, shared_model, None),
+        ]
+    else:
+        read_plan = [
+            (_NCERT_FORMULA_READ_TEMPERATURES[0], _NCERT_FORMULA_IMAGE_PROMPT, NCERT_FORMULA_MODEL_PRIMARY, None),
+            (_NCERT_FORMULA_READ_TEMPERATURES[1], _NCERT_FORMULA_IMAGE_PROMPT, NCERT_FORMULA_MODEL_SECONDARY, NCERT_FORMULA_MODEL_PRIMARY),
+        ]
+
     try:
         results = await asyncio.gather(*(
-            _ncert_formula_one_read(file_bytes, media_type, t) for t in _NCERT_FORMULA_READ_TEMPERATURES
+            _ncert_formula_one_read(file_bytes, media_type, temperature, prompt, preferred, exclude)
+            for (temperature, prompt, preferred, exclude) in read_plan
         ))
     except asyncio.TimeoutError:
         print(f"NCERT FORMULA FROM IMAGE: timed out, image_bytes={len(image_bytes)}", flush=True)
         return {"error": "Timed out reading this image. Try again."}
+    except NcertFormulaAllModelsUnavailableError as e:
+        print(f"NCERT FORMULA FROM IMAGE: every candidate model unavailable: {e}", flush=True)
+        return {"error": "The image reader model is unavailable, try again later."}
     except Exception as e:
+        if _ncert_formula_is_rate_limit_error(e):
+            return {"error": "Too many requests, wait a minute."}
         print(f"NCERT FORMULA FROM IMAGE ERROR: {e}", flush=True)
         return {"error": "Something went wrong reading this image. Try again."}
 
@@ -21511,24 +21744,32 @@ async def admin_ncert_formula_from_image(request: Request, _: None = Depends(ver
             total_output_chars += len(r.get("text") or r.get("reason") or "")
         usage = r.get("usage")
         if usage:
-            cost = _gemini_pro_cost(usage.prompt_token_count or 0, usage.candidates_token_count or 0)
+            model_used = r.get("model") or NCERT_FORMULA_MODEL_PRIMARY
+            cost = _ncert_formula_model_cost(model_used, usage.prompt_token_count or 0, usage.candidates_token_count or 0)
             asyncio.create_task(log_provider_usage(
-                NCERT_FORMULA_IMAGE_MODEL, False, usage.prompt_token_count or 0, usage.candidates_token_count or 0,
+                model_used, False, usage.prompt_token_count or 0, usage.candidates_token_count or 0,
                 cost, "/admin/ncert-formula-from-image",
             ))
-    print(f"NCERT FORMULA FROM IMAGE: image_bytes={len(image_bytes)} output_chars={total_output_chars} reads={len(results)}", flush=True)
+    print(f"NCERT FORMULA FROM IMAGE: image_bytes={len(image_bytes)} output_chars={total_output_chars} reads={len(results)} "
+          f"models={[r.get('model') for r in results]}", flush=True)
 
     primary, secondary = results
+    same_model = bool(primary.get("model")) and primary.get("model") == secondary.get("model")
+    model_note = (
+        f"Both reads used the same model ({primary.get('model')}) -- only one AI model is currently available for this feature."
+        if same_model else None
+    )
 
     def _uncertain_text_result(text: str):
-        return {"kind": "text", "text": text, "uncertain": _NCERT_FORMULA_UNCERTAIN_RE.findall(text), "completeness_warning": None}
+        return {"kind": "text", "text": text, "uncertain": _NCERT_FORMULA_UNCERTAIN_RE.findall(text),
+                "completeness_warning": None, "model_note": model_note}
 
     # Never guess text for a figure -- if EITHER independent read says this is a figure/diagram,
     # trust that read over the other one's attempt to transcribe it (a false "figure" verdict
     # just means the admin retries or types it by hand; a false transcription of an actual
     # diagram is the exact bug this whole feature exists to avoid).
     if primary["kind"] == "figure" or secondary["kind"] == "figure":
-        return {"kind": "figure", "reason": primary.get("reason") or secondary.get("reason")}
+        return {"kind": "figure", "reason": primary.get("reason") or secondary.get("reason"), "model_note": model_note}
 
     # The two independent reads disagree on what KIND of image this even is (one saw a simple
     # drawable structure, the other a ring, or a plain equation...) -- never guess which one is
@@ -21563,7 +21804,10 @@ async def admin_ncert_formula_from_image(request: Request, _: None = Depends(ver
     # Both reads are plain text/reactions -- the original dual-read diff-and-merge path.
     primary_text, secondary_text = primary["text"], secondary["text"]
     if not primary_text and not secondary_text:
-        return {"error": "Could not read this image. Try a clearer screenshot."}
+        # The model(s) answered (no exception, no NcertFormulaAllModelsUnavailableError) but gave
+        # back nothing usable -- distinct from "the model is unavailable" above, so the admin
+        # knows to try a clearer screenshot rather than just waiting and retrying the same one.
+        return {"error": "The image could not be read."}
     if not primary_text:
         primary_text = secondary_text
     elif not secondary_text:
@@ -21576,7 +21820,7 @@ async def admin_ncert_formula_from_image(request: Request, _: None = Depends(ver
     if _ncert_formula_completeness_check(primary_text, primary.get("reported_counts")) or _ncert_formula_completeness_check(secondary_text, secondary.get("reported_counts")):
         completeness_warning = "Check that nothing is missing"
 
-    return {"kind": "text", "text": merged_text, "uncertain": uncertain, "completeness_warning": completeness_warning}
+    return {"kind": "text", "text": merged_text, "uncertain": uncertain, "completeness_warning": completeness_warning, "model_note": model_note}
 
 @app.post("/admin/ncert-content/preview")
 async def admin_ncert_content_preview(request: Request, _: None = Depends(verify_admin), __: None = Depends(rate_limit(10, 300, by="ip"))):

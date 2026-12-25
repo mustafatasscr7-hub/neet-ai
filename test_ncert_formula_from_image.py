@@ -82,24 +82,66 @@ class FakeGeminiResponse:
         self.candidates = candidates or []
 
 
+class FakeModel:
+    """Stands in for google.genai.types.Model -- just the two fields
+    _ncert_formula_available_model_ids actually reads. `name` is the FULL resource-style name
+    (e.g. "models/gemini-3.6-flash"), same shape the real ListModels call returns."""
+    def __init__(self, name, supported_actions=("generateContent",)):
+        self.name = name
+        self.supported_actions = list(supported_actions) if supported_actions is not None else None
+
+
+class FakeModelsPager:
+    """A minimal async-iterable stand-in for google.genai.pagers.AsyncPager -- only __aiter__/
+    __anext__, which is all _ncert_formula_available_model_ids ever uses."""
+    def __init__(self, models):
+        self._models = list(models)
+        self._idx = 0
+
+    def __aiter__(self):
+        self._idx = 0
+        return self
+
+    async def __anext__(self):
+        if self._idx >= len(self._models):
+            raise StopAsyncIteration
+        m = self._models[self._idx]
+        self._idx += 1
+        return m
+
+
 class FakeGeminiModels:
-    def __init__(self, response=None, exc=None, responses=None):
+    def __init__(self, response=None, exc=None, responses=None, exc_by_model=None, list_models=None, list_exc=None):
         self._response = response
         self._exc = exc
         # Lets a test give the two independent reads (see _NCERT_FORMULA_READ_TEMPERATURES in
         # server.py -- always exactly 2 calls per accepted request) genuinely different canned
         # text, one per call in order, instead of the same `response` every time.
         self._responses = responses
+        # Lets a test fail ONE specific model id (e.g. a 404 for "gemini-3.6-flash" only) while
+        # every other model still succeeds normally -- exactly what exercises the fallback chain.
+        self._exc_by_model = exc_by_model or {}
+        self._list_models = list_models  # list[FakeModel] | None -- None means "not configured"
+        self._list_exc = list_exc
         self.calls = []
+        self.list_calls = 0
 
     async def generate_content(self, model, contents, config):
         idx = len(self.calls)
         self.calls.append({"model": model, "contents": contents, "config": config})
+        if model in self._exc_by_model:
+            raise self._exc_by_model[model]
         if self._exc:
             raise self._exc
         if self._responses is not None:
             return self._responses[idx % len(self._responses)]
         return self._response
+
+    async def list(self, config=None):
+        self.list_calls += 1
+        if self._list_exc:
+            raise self._list_exc
+        return FakeModelsPager(self._list_models or [])
 
 
 class FakeGeminiAio:
@@ -108,21 +150,31 @@ class FakeGeminiAio:
 
 
 class FakeGeminiClient:
-    def __init__(self, response=None, exc=None, responses=None):
+    def __init__(self, response=None, exc=None, responses=None, exc_by_model=None, list_models=None, list_exc=None):
         self.models_sync = SimpleNamespace()
-        self._fake_models = FakeGeminiModels(response=response, exc=exc, responses=responses)
+        self._fake_models = FakeGeminiModels(response=response, exc=exc, responses=responses,
+                                              exc_by_model=exc_by_model, list_models=list_models, list_exc=list_exc)
         self.aio = FakeGeminiAio(self._fake_models)
 
 
-def setup(response=None, exc=None, responses=None):
+def setup(response=None, exc=None, responses=None, exc_by_model=None, list_models=None, list_exc=None):
     server.ADMIN_PASSWORD = ADMIN_KEY
     server.CONTRACTOR_PDF_KEY = CONTRACTOR_KEY
     server._admin_login_attempts.clear()
     server._rate_buckets.clear()
     server._rate_windows.clear()
+    # Model-fallback state is module-level and persists across the whole pytest process -- a
+    # test that deliberately drives a model into _NCERT_FORMULA_KNOWN_BAD_MODELS must never
+    # "poison" every test that runs after it in the same session.
+    server._NCERT_FORMULA_KNOWN_BAD_MODELS.clear()
+    server._NCERT_FORMULA_CONFIRMED_WORKING_MODELS.clear()
+    server._NCERT_FORMULA_AVAILABLE_MODELS_CACHE["ids"] = None
+    server._NCERT_FORMULA_AVAILABLE_MODELS_CACHE["fetched_at"] = 0.0
+    server._NCERT_FORMULA_SENTRY_LAST_SENT.clear()
     recording = RecordingSupabaseClient()
     server.async_client = recording
-    fake_gemini = FakeGeminiClient(response=response, exc=exc, responses=responses)
+    fake_gemini = FakeGeminiClient(response=response, exc=exc, responses=responses,
+                                    exc_by_model=exc_by_model, list_models=list_models, list_exc=list_exc)
     server.gemini_client = fake_gemini
     return TestClient(server.app), fake_gemini, recording
 
@@ -211,9 +263,13 @@ def test_successful_transcription_png():
     check("kind is 'text' for a normal formula", data.get("kind") == "text", data)
     check("the transcribed text is returned verbatim (markers untouched)", data.get("text") == "= (n_{A} / n_{A} + n_{B})", data)
     check("uncertain list is empty when there are no [?...?] spans", data.get("uncertain") == [], data)
-    check("nothing was ever written to Supabase", len(recording.calls) == 0, recording.calls)
+    check("no IMAGE/TEXT content is ever written to Supabase (the pre-existing, fire-and-forget "
+          "provider_usage_log cost write is the one intentional exception, and carries no content)",
+          all(call[1].endswith("/provider_usage_log") for call in recording.calls), recording.calls)
     check("Gemini was called twice (two independent reads)", len(fake_gemini._fake_models.calls) == 2, fake_gemini._fake_models.calls)
-    check("both reads used the stronger model, never flash-lite", all(c["model"] == server.NCERT_FORMULA_IMAGE_MODEL for c in fake_gemini._fake_models.calls), fake_gemini._fake_models.calls)
+    check("the two reads used the configured primary/secondary models, in the task's own real-model defaults",
+          {c["model"] for c in fake_gemini._fake_models.calls} == {server.NCERT_FORMULA_MODEL_PRIMARY, server.NCERT_FORMULA_MODEL_SECONDARY},
+          fake_gemini._fake_models.calls)
 
 
 def test_successful_transcription_jpeg():
@@ -392,6 +448,184 @@ def test_missing_counts_line_is_not_treated_as_a_mismatch():
     check("the text itself is unaffected", data.get("text") == "x = (a / b)", data)
 
 
+def _fake_not_found_error(model):
+    # The literal production error text the task's own bug report pasted, just with a
+    # placeholder model id -- never a real google.genai.errors.APIError instance (this endpoint's
+    # own test policy is no real network calls), so _ncert_formula_is_model_not_found_error must
+    # recognize this purely from the message text, exactly as it would a genuine SDK error's
+    # str().
+    return RuntimeError(f"404 NOT_FOUND. {{'error': {{'code': 404, 'message': \"models/{model} is not found for API "
+                         f"version v1beta, or is not supported for generateContent\", 'status': 'NOT_FOUND'}}}}")
+
+
+def _fake_rate_limit_error():
+    return RuntimeError("429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Resource has been exhausted "
+                         "(e.g. check quota).', 'status': 'RESOURCE_EXHAUSTED'}}")
+
+
+# ---------------- Model-fallback chain, available-models cache, and error-message mapping ----------------
+def test_fallback_chain_advances_on_404_and_reports_which_model_answered():
+    print("\n# A 404 NOT_FOUND on the configured primary model advances the fallback chain instead of failing the request")
+    client, fake_gemini, recording = setup(
+        response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+        exc_by_model={server.NCERT_FORMULA_MODEL_PRIMARY: _fake_not_found_error(server.NCERT_FORMULA_MODEL_PRIMARY)},
+    )
+    res = post_image(client, make_png_b64())
+    check("the request still succeeds despite the primary model being unavailable", res.status_code == 200 and "error" not in res.json(), res.text)
+    check("the configured primary model was tried (and failed) at least once",
+          any(c["model"] == server.NCERT_FORMULA_MODEL_PRIMARY for c in fake_gemini._fake_models.calls), fake_gemini._fake_models.calls)
+    check("the primary model is now marked known-bad for the rest of this process",
+          server.NCERT_FORMULA_MODEL_PRIMARY in server._NCERT_FORMULA_KNOWN_BAD_MODELS)
+    check("a different, working model actually answered the read",
+          any(c["model"] != server.NCERT_FORMULA_MODEL_PRIMARY for c in fake_gemini._fake_models.calls), fake_gemini._fake_models.calls)
+
+
+def test_fallback_chain_logs_and_reports_model_not_found_to_sentry_once(capsys):
+    print("\n# A model-not-found error is logged and reported to Sentry as a handled event, rate limited to once per model")
+    saved_capture = server.sentry_sdk.capture_exception
+    captured = []
+    server.sentry_sdk.capture_exception = lambda e: captured.append(e)
+    try:
+        client, fake_gemini, recording = setup(
+            response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+            exc_by_model={server.NCERT_FORMULA_MODEL_PRIMARY: _fake_not_found_error(server.NCERT_FORMULA_MODEL_PRIMARY)},
+        )
+        post_image(client, make_png_b64())
+        out1 = capsys.readouterr().out
+        check("the model-not-found error is printed", f"model '{server.NCERT_FORMULA_MODEL_PRIMARY}' not found" in out1, out1)
+        check("exactly one Sentry event was reported for this model", len(captured) == 1, captured)
+
+        # A SECOND request, same still-known-bad model -- must not log or report again (the model
+        # stays in _NCERT_FORMULA_KNOWN_BAD_MODELS so it's never even retried, let alone re-reported).
+        calls_before_second = len(fake_gemini._fake_models.calls)
+        post_image(client, make_png_b64())
+        calls_during_second = fake_gemini._fake_models.calls[calls_before_second:]
+        out2 = capsys.readouterr().out
+        check("the second request never retries the known-bad model at all",
+              server.NCERT_FORMULA_MODEL_PRIMARY not in [c["model"] for c in calls_during_second], calls_during_second)
+        check("the second request's own output has no new model-not-found print", f"model '{server.NCERT_FORMULA_MODEL_PRIMARY}' not found" not in out2, out2)
+        check("no second Sentry event for the same model", len(captured) == 1, captured)
+    finally:
+        server.sentry_sdk.capture_exception = saved_capture
+
+
+def test_two_reads_use_different_models_when_both_available():
+    print("\n# With no failures at all, the two independent reads use the two DIFFERENT configured models")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    models_used = [c["model"] for c in fake_gemini._fake_models.calls]
+    check("exactly two calls were made", len(models_used) == 2, models_used)
+    check("the two calls used two DIFFERENT models", len(set(models_used)) == 2, models_used)
+    check("those two models are exactly the configured primary/secondary",
+          set(models_used) == {server.NCERT_FORMULA_MODEL_PRIMARY, server.NCERT_FORMULA_MODEL_SECONDARY}, models_used)
+    check("no 'same model' note when two different models were actually used", not data.get("model_note"), data)
+
+
+def test_only_one_model_available_runs_both_reads_on_it_with_different_prompts():
+    print("\n# When every other model is known bad, both reads fall back to the one that works, with different prompt wording, and the dialog is told they share a model")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
+    # setup() clears _NCERT_FORMULA_KNOWN_BAD_MODELS -- re-seed it AFTER setup() to simulate the
+    # two more-preferred models having already failed earlier this process.
+    server._NCERT_FORMULA_KNOWN_BAD_MODELS.add("gemini-3.6-flash")
+    server._NCERT_FORMULA_KNOWN_BAD_MODELS.add("gemini-3.5-flash")
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    calls = fake_gemini._fake_models.calls
+    check("both reads used the one remaining model, gemini-3.5-flash-lite",
+          [c["model"] for c in calls] == ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite"], calls)
+    prompts = [c["contents"][0].parts[1].text for c in calls]
+    check("the two reads used genuinely different prompt wording", prompts[0] != prompts[1], prompts)
+    check("the dialog is told the two reads shared a model", bool(data.get("model_note")), data)
+    check("the shared-model note names the actual model", "gemini-3.5-flash-lite" in data.get("model_note", ""), data)
+
+
+def test_models_list_cache_skips_unknown_ids():
+    print("\n# A model id ListModels doesn't return at all is skipped before ever being tried")
+    client, fake_gemini, recording = setup(
+        response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+        list_models=[FakeModel("models/gemini-3.5-flash"), FakeModel("models/gemini-3.5-flash-lite")],
+    )
+    res = post_image(client, make_png_b64())
+    check("the request still succeeds", res.status_code == 200 and "error" not in res.json(), res.text)
+    models_tried = [c["model"] for c in fake_gemini._fake_models.calls]
+    check("gemini-3.6-flash (not in the ListModels result) is never even attempted",
+          "gemini-3.6-flash" not in models_tried, models_tried)
+    check("the ListModels call itself was made exactly once per process (cached, not re-fetched per read)",
+          fake_gemini._fake_models.list_calls == 1, fake_gemini._fake_models.list_calls)
+
+
+def test_models_list_failure_falls_back_to_trying_ids_directly():
+    print("\n# If the ListModels call itself fails, every model id is still tried directly instead of blocking the feature")
+    client, fake_gemini, recording = setup(
+        response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+        list_exc=RuntimeError("simulated ListModels outage"),
+    )
+    res = post_image(client, make_png_b64())
+    check("the request still succeeds even though ListModels itself failed", res.status_code == 200 and "error" not in res.json(), res.text)
+
+
+def test_error_message_all_models_unavailable():
+    print("\n# Every candidate model failing with 404 maps to the specific 'model unavailable' message")
+    client, fake_gemini, recording = setup(exc=_fake_not_found_error("any-model"))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("the specific unavailable-model message is returned", data.get("error") == "The image reader model is unavailable, try again later.", data)
+
+
+def test_error_message_could_not_be_read():
+    print("\n# A model that answers but returns nothing usable maps to the specific 'could not be read' message")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse("   "))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("the specific could-not-be-read message is returned", data.get("error") == "The image could not be read.", data)
+
+
+def test_error_message_rate_limited():
+    print("\n# A 429 RESOURCE_EXHAUSTED maps to the specific 'too many requests' message, never treated as a model-not-found fallback trigger")
+    client, fake_gemini, recording = setup(exc=_fake_rate_limit_error())
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("the specific rate-limit message is returned", data.get("error") == "Too many requests, wait a minute.", data)
+    check("a rate limit is never treated as a reason to try other models",
+          len({c["model"] for c in fake_gemini._fake_models.calls}) <= 1, fake_gemini._fake_models.calls)
+
+
+def test_confirmed_working_model_is_logged_once_per_process_not_once_per_request(capsys):
+    print("\n# Which model actually answered is logged once per process (the first time it's confirmed working), never once per successful request")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
+    post_image(client, make_png_b64())
+    out1 = capsys.readouterr().out
+    check("the primary model's 'confirmed working' line appears exactly once",
+          out1.count(f"model '{server.NCERT_FORMULA_MODEL_PRIMARY}' confirmed working") == 1, out1)
+    post_image(client, make_png_b64())
+    out2 = capsys.readouterr().out
+    check("a second, identical request does not log 'confirmed working' again",
+          f"model '{server.NCERT_FORMULA_MODEL_PRIMARY}' confirmed working" not in out2, out2)
+
+
+def test_cost_logged_with_the_correct_per_model_rate():
+    print("\n# log_provider_usage is called with each model's own real id and a cost computed from its own rate, never the old invented gemini-3.5-pro rate")
+    logged = []
+    orig = server.log_provider_usage
+
+    async def fake_log(provider, *a, **kw):
+        logged.append(provider)
+        return None
+
+    server.log_provider_usage = fake_log
+    try:
+        client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
+        post_image(client, make_png_b64())
+        import time as _time
+        _time.sleep(0.05)  # the usage log is fire-and-forget (asyncio.create_task) -- give it a moment to run
+        check("both real model ids were logged, never the old invented 'gemini-3.5-pro'",
+              set(logged) == {server.NCERT_FORMULA_MODEL_PRIMARY, server.NCERT_FORMULA_MODEL_SECONDARY} and "gemini-3.5-pro" not in logged,
+              logged)
+    finally:
+        server.log_provider_usage = orig
+
+
 # ---------------- Structure-diagram and ring/complex-structure dispatch ----------------
 # A real zigzag chain of two invented atoms -- just enough to exercise the STRUCT dispatch path
 # end to end without duplicating test_ncert_struct_layout.py's own much more thorough coverage of
@@ -413,7 +647,9 @@ def test_struct_response_produces_a_struct_block_and_condensed_formula():
     check("the result contains a real [[struct]]/[[/struct]] block", "[[struct]]" in data.get("text", "") and "[[/struct]]" in data.get("text", ""), data)
     check("the condensed formula line is present", "CH3\u2013CH3" in data.get("text", ""), data)
     check("no completeness warning when the self-reported atom/bond counts match", not data.get("completeness_warning"), data)
-    check("nothing was ever written to Supabase", len(recording.calls) == 0, recording.calls)
+    check("no IMAGE/TEXT content is ever written to Supabase (the pre-existing, fire-and-forget "
+          "provider_usage_log cost write is the one intentional exception, and carries no content)",
+          all(call[1].endswith("/provider_usage_log") for call in recording.calls), recording.calls)
 
 
 def test_struct_response_with_wrong_self_reported_counts_flags_completeness():
@@ -549,6 +785,15 @@ def main():
         test_two_reads_that_agree_produce_no_uncertain_spans,
         test_completeness_mismatch_flags_whole_result,
         test_lines_mismatch_flags_whole_result,
+        test_fallback_chain_advances_on_404_and_reports_which_model_answered,
+        test_two_reads_use_different_models_when_both_available,
+        test_only_one_model_available_runs_both_reads_on_it_with_different_prompts,
+        test_models_list_cache_skips_unknown_ids,
+        test_models_list_failure_falls_back_to_trying_ids_directly,
+        test_error_message_all_models_unavailable,
+        test_error_message_could_not_be_read,
+        test_error_message_rate_limited,
+        test_cost_logged_with_the_correct_per_model_rate,
         test_completeness_match_sets_no_warning,
         test_missing_counts_line_is_not_treated_as_a_mismatch,
         test_struct_response_produces_a_struct_block_and_condensed_formula,

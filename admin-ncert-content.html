@@ -1227,10 +1227,14 @@
     text = FormulaFormat.tidyEquations(text).text;
     textEl.disabled = false;
     textEl.value = text;
-    if (data.completeness_warning) {
-      _fkImgCompletenessWarning = true;
-      fkImgShowNotice(data.completeness_warning);
-    }
+    // completeness_warning blocks Insert (it means the result might genuinely be missing
+    // something); model_note is purely informational (both reads landed on the one model
+    // currently available -- still a real, usable result) and never blocks Insert on its own.
+    // Shown together, one message, when both happen to apply at once.
+    const notices = [];
+    if (data.completeness_warning) { _fkImgCompletenessWarning = true; notices.push(data.completeness_warning); }
+    if (data.model_note) notices.push(data.model_note);
+    if (notices.length) fkImgShowNotice(notices.join(' '));
     fkImgUpdatePreview();
   }
 

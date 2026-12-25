@@ -349,6 +349,38 @@ def main():
             check("the section text is STILL untouched after cancelling", page7.evaluate("document.getElementById('fkTestSection').value") == "original untouched text")
             page7.close()
 
+            print("\n# Part 4: the three specific model-failure error messages each reach the dialog's own muted-red notice verbatim")
+            for message in [
+                "The image reader model is unavailable, try again later.",
+                "The image could not be read.",
+                "Too many requests, wait a minute.",
+            ]:
+                page_err = new_page()
+                page_err.evaluate(INJECT_TEST_TEXTAREA)
+                page_err.evaluate(MOCK_FORMULA_ENDPOINT, {"status": 200, "body": {"error": message}})
+                page_err.evaluate(DISPATCH_IMAGE_PASTE, png_data_url)
+                page_err.wait_for_function("document.getElementById('fkImgNotice').style.display !== 'none'", timeout=5000)
+                shown = page_err.evaluate("document.getElementById('fkImgNotice').textContent")
+                check(f"the dialog shows the exact message: {message!r}", shown == message, shown)
+                bg = page_err.evaluate("getComputedStyle(document.getElementById('fkImgNotice')).backgroundColor")
+                check(f"still the same muted-red notice style for: {message!r}", "239, 68, 68" in bg, bg)
+                check("Insert stays disabled", page_err.evaluate("document.getElementById('fkImgInsertBtn').disabled"))
+                page_err.close()
+
+            print("\n# Part 4: a model_note (both reads shared one model) is shown but never blocks Insert on its own")
+            page_note = new_page()
+            page_note.evaluate(INJECT_TEST_TEXTAREA)
+            page_note.evaluate(MOCK_FORMULA_ENDPOINT, {"status": 200, "body": {
+                "kind": "text", "text": "(a / b)", "uncertain": [],
+                "model_note": "Both reads used the same model (gemini-3.5-flash-lite) -- only one AI model is currently available for this feature.",
+            }})
+            page_note.evaluate(DISPATCH_IMAGE_PASTE, png_data_url)
+            page_note.wait_for_function("document.getElementById('fkImgTextInput').value.length > 0 && !document.getElementById('fkImgTextInput').disabled", timeout=5000)
+            check("the model_note is shown in the notice", "same model" in page_note.evaluate("document.getElementById('fkImgNotice').textContent"))
+            check("Insert is still enabled -- a model_note alone never blocks it", not page_note.evaluate("document.getElementById('fkImgInsertBtn').disabled"))
+            page_note.evaluate("fkImgCancel()")
+            page_note.close()
+
             print("\n# Part 2: Insert lands the text at the original cursor position through the undoable fkInsertAtCaret path; Cancel touches nothing")
             page8 = new_page()
             page8.evaluate(INJECT_TEST_TEXTAREA)
