@@ -16968,44 +16968,57 @@ async def admin_pyq_classifier_data(subject: str, source: str = "pyq", _: None =
 # not assumed. So "svg" belongs on the same allowlist as the raster formats, not specially gated.
 ALLOWED_DIAGRAM_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "svg"}
 
-# Diagram cards never render wider than a phone's full card width (pyqbank.html/mobile's own
-# CSS tops out well under 500 logical px, ~160px tall for the question image); DIAGRAM_MAX_DIMENSION
-# is deliberately generous -- well above what even a 3x-DPI phone needs at full card width -- so
-# this never visibly softens a diagram, only trims resolution nobody can see. Found live via
-# production sampling (2026-12-24): uploads arrive as raw PDF-page screenshots with no resize on
-# either end, up to 2304x1348/1.67MB for a PNG displayed at ~350x160 -- the dominant cause of
-# multi-second diagram loads on mobile, well ahead of caching or URL-resolution concerns.
-DIAGRAM_MAX_DIMENSION = 1280
+# Diagrams have a zoom view where legibility matters, so this never changes pixel dimensions or
+# discards pixel data -- only how the same pixels are encoded. Found live via production
+# sampling (2026-12-24): uploads arrive as raw, barely-compressed PNGs with no optimization on
+# either end (one real diagram was 1.67MB at full resolution); re-encoding the SAME pixels as
+# lossless WebP routinely beats even a well-optimized PNG by 30-50%. A resize-based version of
+# this (DIAGRAM_MAX_DIMENSION, downscaling anything over 1280px) shipped and was then reverted
+# the same day once this tradeoff was raised -- legibility in the zoom view outweighs the extra
+# size, so dimensions are never touched, only the encoding.
+DIAGRAM_CACHE_CONTROL = "public, max-age=31536000, immutable"
 
-def _resize_diagram_image_sync(file_bytes: bytes, ext: str) -> bytes:
-    """Best-effort downscale + re-encode for an admin-uploaded diagram. SVG (vector) and anything
-    Pillow can't decode are returned unchanged -- this is a size optimization on top of the
-    allowlist check above, never a hard gate like _process_chat_image_sync's validation re-encode.
-    Always re-encodes through Pillow's own optimize pass even when no resize is needed (measured
-    ~6% free savings on an already-reasonably-sized PNG in production sampling), but only ever
-    returns the smaller of the two -- re-encoding a WEBP, say, isn't guaranteed to shrink it."""
+def _best_lossless_diagram_encoding(file_bytes: bytes, ext: str) -> tuple:
+    """Returns (bytes, content_type) -- the smallest of {original, PNG re-optimized, lossless
+    WebP} that is both strictly smaller than the original AND verified pixel-identical to it
+    (PIL.ImageChops, not assumed from the "lossless" flag alone). SVG (vector) and anything
+    Pillow can't decode are returned unchanged with content_type None, meaning "use whatever the
+    caller already had" -- this is a size optimization on top of the allowlist check above, never
+    a hard gate like _process_chat_image_sync's validation re-encode. A WebP result keeps the
+    caller's existing filename/extension; nothing that renders a diagram_url decides the format
+    by extension, only by the bytes/Content-Type actually served (confirmed against every
+    diagram_url consumer, web and mobile, before this shipped)."""
     if ext == "svg":
-        return file_bytes
+        return file_bytes, None
     try:
         img = Image.open(io.BytesIO(file_bytes))
         img.load()
     except Exception:
-        return file_bytes
-    fmt = (img.format or "").upper()
-    if max(img.size) > DIAGRAM_MAX_DIMENSION:
-        img.thumbnail((DIAGRAM_MAX_DIMENSION, DIAGRAM_MAX_DIMENSION), Image.LANCZOS)
-    out = io.BytesIO()
-    try:
-        if fmt == "JPEG":
-            img.convert("RGB").save(out, format="JPEG", quality=85, optimize=True)
-        elif fmt == "PNG":
-            img.save(out, format="PNG", optimize=True)
-        else:
-            img.save(out, format=fmt or "PNG")
-    except Exception:
-        return file_bytes
-    resized = out.getvalue()
-    return resized if len(resized) < len(file_bytes) else file_bytes
+        return file_bytes, None
+
+    def pixel_identical(a, b):
+        if a.size != b.size:
+            return False
+        return ImageChops.difference(a.convert("RGBA"), b.convert("RGBA")).getbbox() is None
+
+    candidates = []  # (size, bytes, content_type)
+    for fmt, save_kwargs, content_type in (
+        ("PNG", {"optimize": True, "compress_level": 9}, "image/png"),
+        ("WEBP", {"lossless": True, "quality": 100, "method": 6}, "image/webp"),
+    ):
+        try:
+            out = io.BytesIO()
+            img.save(out, format=fmt, **save_kwargs)
+            data = out.getvalue()
+            if len(data) < len(file_bytes) and pixel_identical(img, Image.open(io.BytesIO(data))):
+                candidates.append((len(data), data, content_type))
+        except Exception:
+            continue
+    if not candidates:
+        return file_bytes, None
+    candidates.sort(key=lambda c: c[0])
+    _, data, content_type = candidates[0]
+    return data, content_type
 
 @app.post("/admin/pyq-diagram-upload")
 async def admin_pyq_diagram_upload(body: DiagramUploadRequest, _: None = Depends(verify_admin_or_contractor_pdf)):
@@ -17019,13 +17032,22 @@ async def admin_pyq_diagram_upload(body: DiagramUploadRequest, _: None = Depends
         file_bytes = base64.b64decode(body.data)
     except Exception:
         return {"error": "Could not decode image data"}
-    file_bytes = await asyncio.to_thread(_resize_diagram_image_sync, file_bytes, ext)
+    file_bytes, best_content_type = await asyncio.to_thread(_best_lossless_diagram_encoding, file_bytes, ext)
     import uuid
     path = f"{uuid.uuid4().hex}.{ext}"
     try:
+        # apikey alone 400s on Supabase's Storage API ("headers must have required property
+        # 'authorization'"), confirmed directly against this project -- service_headers() (used
+        # for the rest of this codebase's Storage calls, including chat uploads) never sets it.
+        # Added here, scoped to just this endpoint, since it's what this change needs to actually
+        # work; the same gap elsewhere is a separate, broader fix not made as part of this one.
         response = http_requests.post(
             f"{SUPABASE_URL}/storage/v1/object/Q-Daigrams-BIO/{path}",
-            headers=service_headers({"Content-Type": body.media_type}),
+            headers=service_headers({
+                "Content-Type": best_content_type or body.media_type,
+                "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+                "cache-control": DIAGRAM_CACHE_CONTROL,
+            }),
             data=file_bytes
         )
         if response.status_code >= 400:
@@ -17051,13 +17073,19 @@ async def admin_diagram_upload(body: DiagramUploadRequest, _: None = Depends(ver
         file_bytes = base64.b64decode(body.data)
     except Exception:
         return {"error": "Could not decode image data"}
-    file_bytes = await asyncio.to_thread(_resize_diagram_image_sync, file_bytes, ext)
+    file_bytes, best_content_type = await asyncio.to_thread(_best_lossless_diagram_encoding, file_bytes, ext)
     import uuid
     path = f"{uuid.uuid4().hex}.{ext}"
     try:
+        # See /admin/pyq-diagram-upload's identical comment on the added Authorization header --
+        # same Storage API requirement, same bucket-agnostic gap, fixed the same way here.
         response = http_requests.post(
             f"{SUPABASE_URL}/storage/v1/object/{DIAGRAMS_BUCKET}/{path}",
-            headers=service_headers({"Content-Type": body.media_type}),
+            headers=service_headers({
+                "Content-Type": best_content_type or body.media_type,
+                "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+                "cache-control": DIAGRAM_CACHE_CONTROL,
+            }),
             data=file_bytes
         )
         if response.status_code >= 400:
