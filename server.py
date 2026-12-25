@@ -76,6 +76,11 @@ SENTRY_DSN = os.getenv("SENTRY_DSN")
 _SENTRY_ENVIRONMENT = os.getenv("RAILWAY_ENVIRONMENT") or "production"
 _SENTRY_RELEASE = os.getenv("RAILWAY_GIT_COMMIT_SHA") or None
 
+# Set APP_ENV=staging on the staging deploy only -- drives the noindex header below and the
+# "env" field on /health/ready. Defaults to "production" so a missing env var never silently
+# behaves like staging.
+APP_ENV = os.getenv("APP_ENV", "production")
+
 _SENTRY_REDACT_FIELDS = {"message", "text", "content", "answer", "question", "prompt", "password"}
 _SENTRY_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _SENTRY_TOKEN_RE = re.compile(r"\bBearer\s+\S+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
@@ -244,6 +249,26 @@ class _HSTSMiddleware:
 
 app.add_middleware(_HSTSMiddleware)
 
+class _StagingRobotsMiddleware:
+    """Tags every response noindex on the staging deploy, so it never competes with the real
+    site in search results. Only ever registered when APP_ENV=staging (see below)."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def send_with_robots_tag(message):
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).setdefault("X-Robots-Tag", "noindex")
+            await send(message)
+
+        await self.app(scope, receive, send_with_robots_tag)
+
+if APP_ENV == "staging":
+    app.add_middleware(_StagingRobotsMiddleware)
+
 # Previously allow_origins=["*"] (plus wildcard methods/headers) -- any website's JS could call
 # this API directly and read the response of anything that doesn't check identity (e.g. the
 # /usage/summary IDOR, found in the same security-audit pass this fix came from). No cookies are
@@ -290,7 +315,9 @@ _LOCALHOST_OR_PREVIEW_ORIGIN_REGEX = (
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://neet-ai-jet.vercel.app"],
+    # https://dev.neet-ai.com: the staging frontend. Only on the staging branch -- main's copy
+    # of this file keeps the production-only origin list above unchanged.
+    allow_origins=["https://neet-ai-jet.vercel.app", "https://dev.neet-ai.com"],
     allow_origin_regex=_LOCALHOST_OR_PREVIEW_ORIGIN_REGEX,
     # PUT: PUT /me/settings (added later than this list) was never added here, so every
     # cross-origin PUT to it has failed preflight with "Disallowed CORS method" since that route
@@ -12765,8 +12792,12 @@ async def health_ready():
         _health_ready_cache["ok"] = ok
         _health_ready_cache["checked_at"] = now
     if _health_ready_cache["ok"]:
-        return {"status": "ok"}
-    return Response(status_code=503, content='{"status": "unavailable"}', media_type="application/json")
+        return {"status": "ok", "env": APP_ENV}
+    return Response(
+        status_code=503,
+        content=json.dumps({"status": "unavailable", "env": APP_ENV}),
+        media_type="application/json",
+    )
 
 # ---------- Admin: PYQ data management (admin-dashboard.html only, not linked from any student page) ----------
 
