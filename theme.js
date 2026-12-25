@@ -26,3 +26,34 @@ function applyThemeClass() {
 }
 
 document.addEventListener('DOMContentLoaded', applyThemeClass);
+
+// Staging marker: a small label so a staging page is never mistaken for production. Shown only
+// when this page is actually served from a staging host -- never touches production (no main
+// branch copy of this check even runs there differently, but the hostname guard means it would
+// still show nothing even if it did).
+function addStagingBadge() {
+  const host = location.hostname;
+  if (!host.startsWith('dev.') && !host.includes('staging')) return;
+  const badge = document.createElement('div');
+  badge.textContent = 'STAGING';
+  badge.setAttribute('aria-hidden', 'true');
+  Object.assign(badge.style, {
+    position: 'fixed',
+    top: '0',
+    left: '50%',
+    transform: 'translateX(-50%)',
+    zIndex: '999999',
+    background: '#1d4ed8',
+    color: '#ffffff',
+    fontFamily: 'system-ui, -apple-system, sans-serif',
+    fontSize: '11px',
+    fontWeight: '600',
+    letterSpacing: '0.05em',
+    padding: '2px 10px',
+    borderRadius: '0 0 6px 6px',
+    pointerEvents: 'none',
+  });
+  document.body.appendChild(badge);
+}
+
+document.addEventListener('DOMContentLoaded', addStagingBadge);
