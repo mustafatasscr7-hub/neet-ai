@@ -93,6 +93,24 @@ MOCK_FORMULA_ENDPOINT = """(resultSpec) => {
     };
 }"""
 
+MOCK_FORMULA_AND_FIGURE_ENDPOINTS = """(formulaSpec) => {
+    window.__formulaCalls = [];
+    window.__figureUploadCalls = [];
+    const origFetch = window.fetch;
+    window.fetch = async (url, opts) => {
+        const u = String(url);
+        if (u.endsWith('/admin/ncert-formula-from-image')) {
+            window.__formulaCalls.push(JSON.parse(opts.body));
+            return new Response(JSON.stringify(formulaSpec.body), { status: formulaSpec.status || 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u.endsWith('/admin/ncert-figure-upload')) {
+            window.__figureUploadCalls.push(JSON.parse(opts.body));
+            return new Response(JSON.stringify({ path: 'ncert-figures/' + 'f'.repeat(32) + '.webp' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return origFetch ? origFetch(url, opts) : new Response('{}', { status: 200 });
+    };
+}"""
+
 DISPATCH_IMAGE_PASTE = """async (dataUrl) => {
     const blob = await (await fetch(dataUrl)).blob();
     const file = new File([blob], 'formula.png', { type: 'image/png' });
@@ -447,6 +465,84 @@ def main():
             check("Insert is enabled", not page11.evaluate("document.getElementById('fkImgInsertBtn').disabled"))
             page11.evaluate("fkImgCancel()")
             page11.close()
+
+            print("\n# Part 5: Save as figure -- a figure-kind result pre-fills the caption, Save inserts the marker at the cursor")
+            page12 = new_page()
+            page12.evaluate(INJECT_TEST_TEXTAREA)
+            page12.evaluate("""() => {
+                const ta = document.getElementById('fkTestSection');
+                ta.value = 'Before text.\\n\\nAfter text.';
+                ta.focus();
+                ta.setSelectionRange(12, 12); // right after "Before text."
+            }""")
+            page12.evaluate(MOCK_FORMULA_AND_FIGURE_ENDPOINTS, {"status": 200, "body": {"kind": "figure", "reason": "A labelled diagram of plant cell structure"}})
+            page12.evaluate(DISPATCH_IMAGE_PASTE, png_data_url)
+            page12.wait_for_function("document.getElementById('fkImgNotice').style.display !== 'none'", timeout=5000)
+            check("Save as figure is enabled for a figure-kind result", not page12.evaluate("document.getElementById('fkImgSaveFigureBtn').disabled"))
+            page12.evaluate("fkImgOpenFigureStep()")
+            check("the main view is hidden while the figure step is open", page12.evaluate("getComputedStyle(document.getElementById('fkImgMainView')).display") == "none")
+            check("caption is pre-filled from the model's own reason", page12.evaluate("document.getElementById('fkImgFigureCaption').value") == "A labelled diagram of plant cell structure")
+            page12.evaluate("fkImgSaveFigure()")
+            page12.wait_for_function("!document.getElementById('fkImgOverlay').classList.contains('open')", timeout=5000)
+            expected_marker = "[[figure: ncert-figures/" + "f" * 32 + ".webp | A labelled diagram of plant cell structure]]"
+            final_value = page12.evaluate("document.getElementById('fkTestSection').value")
+            check("marker lands between the two paragraphs, blank-line padded, text otherwise unchanged",
+                  final_value == "Before text.\n\n" + expected_marker + "\n\nAfter text.", final_value)
+            upload_calls = page12.evaluate("window.__figureUploadCalls")
+            check("exactly one upload call, autotrim requested, the pasted image's own bytes sent", len(upload_calls) == 1 and upload_calls[0].get("autotrim") is True, upload_calls)
+            page12.close()
+
+            print("\n# Part 5: Save as figure is also a manual choice on an ordinary pasted image, not gated on kind")
+            page13 = new_page()
+            page13.evaluate(INJECT_TEST_TEXTAREA)
+            page13.evaluate("""() => {
+                const ta = document.getElementById('fkTestSection');
+                ta.value = 'Only paragraph here.';
+                ta.focus();
+                ta.setSelectionRange(0, 0);
+            }""")
+            page13.evaluate(MOCK_FORMULA_AND_FIGURE_ENDPOINTS, {"status": 200, "body": {"text": "(a / b)", "uncertain": []}})
+            page13.evaluate(DISPATCH_IMAGE_PASTE, png_data_url)
+            page13.wait_for_function("document.getElementById('fkImgTextInput').value.length > 0 && !document.getElementById('fkImgTextInput').disabled", timeout=5000)
+            check("Save as figure is enabled even for an ordinary formula result", not page13.evaluate("document.getElementById('fkImgSaveFigureBtn').disabled"))
+            page13.evaluate("""() => { fkImgOpenFigureStep(); document.getElementById('fkImgFigureCaption').value = 'A hand-picked caption'; }""")
+            page13.evaluate("fkImgSaveFigure()")
+            page13.wait_for_function("!document.getElementById('fkImgOverlay').classList.contains('open')", timeout=5000)
+            expected_marker2 = "[[figure: ncert-figures/" + "f" * 32 + ".webp | A hand-picked caption]]"
+            final_value2 = page13.evaluate("document.getElementById('fkTestSection').value")
+            check("marker lands before the paragraph at document start, no leading blank line", final_value2 == expected_marker2 + "\n\nOnly paragraph here.", final_value2)
+            page13.close()
+
+            print("\n# Part 5: Cancel from the figure step uploads nothing, leaves the section box untouched, dialog stays open")
+            page14 = new_page()
+            page14.evaluate(INJECT_TEST_TEXTAREA)
+            page14.evaluate("document.getElementById('fkTestSection').value = 'untouched text'")
+            page14.evaluate(MOCK_FORMULA_AND_FIGURE_ENDPOINTS, {"status": 200, "body": {"kind": "figure", "reason": "A diagram"}})
+            page14.evaluate(DISPATCH_IMAGE_PASTE, png_data_url)
+            page14.wait_for_function("document.getElementById('fkImgNotice').style.display !== 'none'", timeout=5000)
+            page14.evaluate("fkImgOpenFigureStep()")
+            page14.evaluate("fkImgCancelFigureStep()")
+            check("back in the main view, dialog still open",
+                  page14.evaluate("document.getElementById('fkImgOverlay').classList.contains('open')")
+                  and page14.evaluate("getComputedStyle(document.getElementById('fkImgMainView')).display") != "none")
+            page14.evaluate("fkImgCancel()")
+            check("nothing was ever uploaded, section box never touched",
+                  page14.evaluate("window.__figureUploadCalls.length") == 0
+                  and page14.evaluate("document.getElementById('fkTestSection').value") == "untouched text")
+            page14.close()
+
+            print("\n# Part 5: a blank caption is rejected, nothing uploaded")
+            page15 = new_page()
+            page15.evaluate(INJECT_TEST_TEXTAREA)
+            page15.evaluate(MOCK_FORMULA_AND_FIGURE_ENDPOINTS, {"status": 200, "body": {"kind": "figure", "reason": ""}})
+            page15.evaluate(DISPATCH_IMAGE_PASTE, png_data_url)
+            page15.wait_for_function("document.getElementById('fkImgNotice').style.display !== 'none'", timeout=5000)
+            page15.evaluate("""() => { fkImgOpenFigureStep(); document.getElementById('fkImgFigureCaption').value = '   '; }""")
+            page15.evaluate("fkImgSaveFigure()")
+            check("blank caption shows a notice, nothing uploaded",
+                  "required" in page15.evaluate("document.getElementById('fkImgFigureNotice').textContent").lower()
+                  and page15.evaluate("window.__figureUploadCalls.length") == 0)
+            page15.close()
 
             browser.close()
     finally:

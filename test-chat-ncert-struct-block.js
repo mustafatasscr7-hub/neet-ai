@@ -32,6 +32,10 @@ const escapeHtmlBlock = extractBlock(
 
 const exportNames = ['renderNcertStructBlockHtml', 'renderNcertQuoteBodyHtml', 'renderNcertSectionsCardHtml'];
 const sandbox = {
+  // renderNcertFiguresHtml is a real function elsewhere in chat.html (see
+  // test-chat-ncert-figures.js for its own tests) -- stubbed as a no-op here since this file's
+  // own fixtures carry no figures_above/figures_below and this file's tests aren't about figures.
+  renderNcertFiguresHtml() { return ''; },
   document: {
     createElement() {
       let text = '';

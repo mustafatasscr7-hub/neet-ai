@@ -851,5 +851,130 @@ console.log('Structure-diagram "[[struct]]" blocks -- opaque, untouched by every
     assert.deepStrictEqual(types('[[struct]]\n 1\n/\n'), []));
 }
 
+console.log('Figure markers "[[figure: <path> | <caption>]]" -- additive, opaque, read by chat.html/admin previews too');
+{
+  const MARKER = '[[figure: ncert-figures/0123456789abcdef0123456789abcdef.webp | An invented diagram]]';
+  function types(s) { return FormulaFormat.checkSectionIssues(s).map(x => x.type); }
+
+  test('parsePreview recognizes a figure marker as its own block, with path and caption extracted', () => {
+    // Blank lines are each their own 'line' block (same as everywhere else in this file) -- the
+    // figure block itself sits at index 2, between the two blank-line blocks either side of it.
+    const blocks = FormulaFormat.parsePreview('Paragraph text.\n\n' + MARKER + '\n\nMore text.');
+    assert.strictEqual(blocks.length, 5);
+    assert.deepStrictEqual(blocks[2], { type: 'figure', path: 'ncert-figures/0123456789abcdef0123456789abcdef.webp', caption: 'An invented diagram' });
+  });
+  test('a figure marker line is never read as a table row despite its own internal " | "', () => {
+    const blocks = FormulaFormat.parsePreview(MARKER);
+    assert.strictEqual(blocks[0].type, 'figure');
+  });
+  test('tolerant of no space after "[[figure:" and around "|"', () => {
+    const blocks = FormulaFormat.parsePreview('[[figure:ncert-figures/abc.png|Tight spacing]]');
+    assert.deepStrictEqual(blocks[0], { type: 'figure', path: 'ncert-figures/abc.png', caption: 'Tight spacing' });
+  });
+
+  test('ffFormatText never touches a figure marker line at all', () =>
+    assert.strictEqual(FormulaFormat.formatText(MARKER).text, MARKER));
+  test('ffTidyEquations never touches a figure marker line at all', () =>
+    assert.strictEqual(FormulaFormat.tidyEquations(MARKER).text, MARKER));
+  test('ffConvertFractions never merges a figure marker with an adjacent line, even one shaped like its own pattern', () => {
+    const text = MARKER + '\n3\n---\n4';
+    assert.deepStrictEqual(FormulaFormat.convertFractions(text), { text: MARKER + '\n(3 / 4)', count: 1 });
+  });
+  test('smartTypingTransform-reused pipeline is a true no-op on an already-stored figure marker', () =>
+    assert.strictEqual(FormulaFormat.smartTypingTransform(MARKER), null));
+
+  test('Chapter check: a well-formed figure marker with a real caption has no issues at all', () =>
+    assert.deepStrictEqual(types('Some text.\n\n' + MARKER), []));
+  test('Chapter check: the "/" inside the figure marker\'s own storage path is never flagged as a lone slash', () =>
+    assert(!types(MARKER).includes('lone_slash')));
+  test('Chapter check: an empty caption is flagged', () =>
+    assert(types('[[figure: ncert-figures/abc.png | ]]').includes('empty_figure_caption')));
+  test('Chapter check: a caption of only whitespace is still flagged empty', () =>
+    assert(types('[[figure: ncert-figures/abc.png |    ]]').includes('empty_figure_caption')));
+  test('Chapter check: a malformed marker (no "|" at all) is flagged', () =>
+    assert(types('[[figure: ncert-figures/abc.png]]').includes('malformed_figure_marker')));
+  test('Chapter check: a malformed marker (no closing "]]") is flagged', () =>
+    assert(types('[[figure: ncert-figures/abc.png | caption').includes('malformed_figure_marker')));
+  test('Chapter check: isInsideStructBlock also protects a figure marker line (used by the Smart typing guard)', () => {
+    assert.strictEqual(FormulaFormat.isInsideStructBlock(MARKER, 20), true);
+    assert.strictEqual(FormulaFormat.isInsideStructBlock('before\n' + MARKER, 3), false);
+  });
+
+  test('ffBuildFigureMarkerLine assembles the exact stored shape', () =>
+    assert.strictEqual(FormulaFormat.buildFigureMarkerLine('ncert-figures/abc.webp', 'A caption'),
+      '[[figure: ncert-figures/abc.webp | A caption]]'));
+  test('ffBuildFigureMarkerLine trims the caption and strips a stray "]]" rather than producing an unparsable line', () =>
+    assert.strictEqual(FormulaFormat.buildFigureMarkerLine('ncert-figures/abc.webp', '  Weird]] caption  '),
+      '[[figure: ncert-figures/abc.webp | Weird caption]]'));
+
+  console.log('  -- automatic placement (ffInsertFigureMarker) --');
+  function insert(text, pos) { return FormulaFormat.insertFigureMarker(text, pos, MARKER); }
+
+  test('middle of a paragraph: splits it in two, marker between, one blank line each side, no character lost', () => {
+    const text = 'First sentence. Second sentence follows.';
+    const r = insert(text, 'First sentence.'.length);
+    assert.strictEqual(r.text, 'First sentence.\n\n' + MARKER + '\n\nSecond sentence follows.');
+  });
+  test('start of a paragraph: marker goes before it, one blank line between, nothing above', () => {
+    const text = 'This whole paragraph stays together.';
+    const r = insert(text, 0);
+    assert.strictEqual(r.text, MARKER + '\n\nThis whole paragraph stays together.');
+  });
+  test('end of a paragraph: marker goes after it, one blank line between, nothing below', () => {
+    const text = 'This whole paragraph stays together.';
+    const r = insert(text, text.length);
+    assert.strictEqual(r.text, 'This whole paragraph stays together.\n\n' + MARKER);
+  });
+  test('on a blank line between two paragraphs: marker slots in, exactly one blank line kept each side', () => {
+    const text = 'Paragraph one.\n\nParagraph two.';
+    const r = insert(text, 'Paragraph one.\n'.length);
+    assert.strictEqual(r.text, 'Paragraph one.\n\n' + MARKER + '\n\nParagraph two.');
+  });
+  test('right next to an existing figure: never creates two blank lines in a row', () => {
+    const existing = '[[figure: ncert-figures/existing0000000000000000000000.png | Existing]]';
+    const text = 'Paragraph one.\n\n' + existing + '\n\nParagraph two.';
+    const r = insert(text, 'Paragraph one.'.length);
+    assert.strictEqual(r.text, 'Paragraph one.\n\n' + MARKER + '\n\n' + existing + '\n\nParagraph two.');
+    assert(!r.text.includes('\n\n\n'), 'must never contain two blank lines in a row');
+  });
+  test('very start of the whole document: no leading blank line needed, only a trailing one', () => {
+    const r = insert('Only paragraph here.', 0);
+    assert.strictEqual(r.text, MARKER + '\n\nOnly paragraph here.');
+  });
+  test('very end of the whole document: no trailing blank line needed, only a leading one', () => {
+    const text = 'Only paragraph here.';
+    const r = insert(text, text.length);
+    assert.strictEqual(r.text, text + '\n\n' + MARKER);
+  });
+  test('trailing/leading whitespace exactly at the split point is trimmed, every other character survives', () => {
+    const text = 'Hello   world, this is a test sentence.';
+    const r = insert(text, 'Hello   '.length);
+    assert.strictEqual(r.text, 'Hello\n\n' + MARKER + '\n\nworld, this is a test sentence.');
+  });
+  test('splitting never loses or reorders a single non-whitespace character', () => {
+    const text = 'Alpha beta gamma delta epsilon zeta eta theta.';
+    const r = insert(text, 'Alpha beta gamma '.length);
+    const nonWhitespaceBefore = text.replace(/\s+/g, '');
+    const nonWhitespaceAfter = r.text.replace(MARKER, '').replace(/\s+/g, '');
+    assert.strictEqual(nonWhitespaceAfter, nonWhitespaceBefore);
+  });
+  test('cursor position returned lands right after everything just inserted', () => {
+    const text = 'Paragraph one.\n\nParagraph two.';
+    const r = insert(text, 'Paragraph one.\n'.length);
+    assert.strictEqual(r.text.slice(r.cursorPos), 'Paragraph two.');
+  });
+  test('inserting into a totally empty field still produces a clean, parseable marker', () => {
+    const r = insert('', 0);
+    assert.strictEqual(r.text, MARKER);
+    assert.deepStrictEqual(FormulaFormat.parsePreview(r.text)[0].type, 'figure');
+  });
+  test('existing sample inputs with no figure marker at all are completely unaffected by any of this', () => {
+    const sample = 'Water (H\u2082O) is formed when (2 mol H\u2082 / 1 mol O\u2082) react.';
+    assert.strictEqual(FormulaFormat.formatText(sample).text, sample);
+    assert.strictEqual(FormulaFormat.tidyEquations(sample).text, sample);
+    assert.deepStrictEqual(FormulaFormat.checkSectionIssues(sample), []);
+  });
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

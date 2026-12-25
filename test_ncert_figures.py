@@ -1,0 +1,341 @@
+"""Tests for the NCERT figure feature in server.py: the stored-text "[[figure: <path> |
+<caption>]]" marker's AI-facing sanitization, the figure/paragraph association rule, and the two
+new endpoints (/admin/ncert-figure-upload, /ncert-figures/sign). See formula-format.js's own
+header comment for the client-side half of this convention (parsing, Chapter check, automatic
+placement) -- this file only covers the server side.
+
+Run with: python test_ncert_figures.py
+Fully offline, same style as test_chat_uploads_private.py: server.async_client is swapped for an
+httpx client whose transport is a small in-memory stand-in for Supabase Auth and Storage, so the
+real endpoint code runs without touching any real bucket. No real NCERT book text anywhere below
+-- every section/paragraph is original, made-up text.
+"""
+import base64
+import io
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import httpx
+import pytest
+import server
+from fastapi.testclient import TestClient
+from PIL import Image
+
+_passed = []
+_failed = []
+
+
+def check(label, condition, detail=""):
+    if condition:
+        _passed.append(label)
+        print(f"  PASS: {label}")
+    else:
+        _failed.append(label)
+        print(f"  FAIL: {label}  {detail}")
+
+
+ADMIN_KEY = "test-admin-key"
+CONTRACTOR_KEY = "test-contractor-key"
+UID_A = "aaaaaaaa-0000-4000-8000-00000000000a"
+AUTH_A = {"Authorization": "Bearer token-a"}
+BASE = server.SUPABASE_URL
+
+
+class FakeSupabase:
+    def __init__(self):
+        self.objects = {"chat-uploads": {}}  # bucket -> {path: (bytes, content type)}
+        self.sign_calls = 0
+
+    def handle(self, request):
+        path, method = request.url.path, request.method
+        if path == "/auth/v1/user":
+            ok = request.headers.get("authorization") == "Bearer token-a"
+            return httpx.Response(200, json={"id": UID_A}) if ok else httpx.Response(401, json={"msg": "invalid JWT"})
+        if path.startswith("/storage/v1/object/sign/"):
+            self.sign_calls += 1
+            bucket = path.split("/")[5]
+            body = request.content and __import__("json").loads(request.content) or {"paths": []}
+            return httpx.Response(200, json=[
+                {"path": p, "signedURL": f"/object/sign/{bucket}/{p}?token=t{self.sign_calls}", "error": None}
+                if p in self.objects.get(bucket, {}) else
+                {"path": p, "signedURL": None, "error": "not found"}
+                for p in body["paths"]
+            ])
+        if path.startswith("/storage/v1/object/"):
+            rest = path[len("/storage/v1/object/"):]
+            bucket, _, key = rest.partition("/")
+            if method == "POST":
+                self.objects.setdefault(bucket, {})[key] = (request.content, request.headers.get("content-type"))
+                return httpx.Response(200, json={"Key": f"{bucket}/{key}"})
+        raise AssertionError(f"fake Supabase: unhandled {method} {path}")
+
+
+def jpeg_b64(size=(8, 8), color=(200, 10, 10)):
+    out = io.BytesIO()
+    Image.new("RGB", size, color).save(out, format="JPEG")
+    return base64.b64encode(out.getvalue()).decode()
+
+
+def png_b64(size=(8, 8), color=(10, 200, 10)):
+    out = io.BytesIO()
+    Image.new("RGB", size, color).save(out, format="PNG")
+    return base64.b64encode(out.getvalue()).decode()
+
+
+def reset():
+    server._rate_buckets.clear()
+    server._rate_windows.clear()
+    server._chat_upload_url_cache.clear()
+
+
+@pytest.fixture
+def fake():
+    server.ADMIN_PASSWORD = ADMIN_KEY
+    server.CONTRACTOR_PDF_KEY = CONTRACTOR_KEY
+    f = FakeSupabase()
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(f.handle))
+    reset()
+    yield f
+    reset()
+
+
+@pytest.fixture
+def client(fake):
+    return TestClient(server.app)
+
+
+# ================================================================== A. pure, offline functions
+
+def test_sanitize_figures_for_ai():
+    print("\n# _ncert_sanitize_figures_for_ai -- the model never sees a storage path")
+    sanitize = server._ncert_sanitize_figures_for_ai
+    plain = "A gas expands to fill its container completely."
+    check("text with no marker at all is returned byte-for-byte, no caption", sanitize(plain) == (plain, []))
+    text = "Before.\n\n[[figure: ncert-figures/abc123.webp | A gas-filled balloon]]\n\nAfter."
+    out, captions = sanitize(text)
+    check("marker line becomes \"[Figure: caption]\", no path anywhere", "[Figure: A gas-filled balloon]" in out and "ncert-figures" not in out, out)
+    check("surrounding prose and blank lines untouched", out == "Before.\n\n[Figure: A gas-filled balloon]\n\nAfter.", out)
+    check("caption is collected", captions == ["A gas-filled balloon"], captions)
+    two = "[[figure: ncert-figures/a.png | First]]\nmiddle\n[[figure: ncert-figures/b.png | Second]]"
+    out2, captions2 = sanitize(two)
+    check("two markers -> two captions, in order", captions2 == ["First", "Second"], captions2)
+    check("two markers -> both placeholders, no paths", "a.png" not in out2 and "b.png" not in out2, out2)
+    truncated = "Some text\n[[figure: ncert-figures/cut-off-at-chunk-boun"
+    out3, captions3 = sanitize(truncated)
+    check("a truncated/malformed marker becomes a bare \"[Figure]\", never a half path", out3 == "Some text\n[Figure]", out3)
+    check("malformed marker contributes no caption", captions3 == [], captions3)
+    empty_caption = "[[figure: ncert-figures/x.png | ]]"
+    out4, captions4 = sanitize(empty_caption)
+    check("an empty caption still sanitizes (falls back to the word \"diagram\")", out4 == "[Figure: diagram]", out4)
+
+
+def test_figure_context_note():
+    print("\n# _ncert_figure_context_note -- per-request only, never SYSTEM_PROMPT")
+    note = server._ncert_figure_context_note
+    check("no captions -> empty string (no note appended)", note([]) == "")
+    one = note(["A gas-filled balloon"])
+    check("one caption is quoted in the note", '"A gas-filled balloon"' in one, one)
+    check("note says the figure is shown automatically, never claims the model can see it", "shown to the student automatically" in one and "cannot see" in one, one)
+    dup = note(["Same caption", "Same caption", "Other caption"])
+    check("duplicate captions collapse to one mention", dup.count("Same caption") == 1, dup)
+    check("template itself is per-request text, not SYSTEM_PROMPT", server.NCERT_FIGURE_CONTEXT_NOTE_TEMPLATE not in server.SYSTEM_PROMPT)
+
+
+# A paragraph/figure layout reused by several tests below: para A, a figure, para B, two figures
+# in a row, para C -- deliberately mirrors the spec's own "several figures in a row" case.
+LAYOUT = (
+    "Para A talks about diffusion of gases in an open container over time.\n"
+    "\n"
+    "[[figure: ncert-figures/fig-a.webp | Diffusion setup]]\n"
+    "\n"
+    "Para B talks about the rate of diffusion depending on molar mass of the gas.\n"
+    "\n"
+    "[[figure: ncert-figures/fig-b1.webp | Graph one]]\n"
+    "[[figure: ncert-figures/fig-b2.webp | Graph two]]\n"
+    "\n"
+    "Para C has no figures of its own anywhere nearby in this made-up passage."
+)
+
+
+def _span(text, needle):
+    i = text.index(needle)
+    return i, i + len(needle)
+
+
+def test_paragraphs_and_figures_parsing():
+    print("\n# _ncert_paragraphs_and_figures -- splits into paragraph/figure items in document order")
+    items = server._ncert_paragraphs_and_figures(LAYOUT)
+    types = [it["type"] for it in items]
+    check("3 paragraphs + 3 figures, in document order", types == ["paragraph", "figure", "paragraph", "figure", "figure", "paragraph"], types)
+    check("figure items carry path+caption, no start/end", items[1]["path"] == "ncert-figures/fig-a.webp" and items[1]["caption"] == "Diffusion setup")
+    check("paragraph text is exactly its own line(s), nothing from neighboring blank lines", items[0]["text"] == "Para A talks about diffusion of gases in an open container over time.")
+
+
+def test_figures_for_span_above_and_below():
+    print("\n# _ncert_figures_for_span -- the association rule itself")
+    start, end = _span(LAYOUT, "Para A talks about diffusion")
+    above, below = server._ncert_figures_for_span(LAYOUT, start, end)
+    check("first paragraph: nothing above (start of text)", above == [])
+    check("first paragraph: one figure below", [f["path"] for f in below] == ["ncert-figures/fig-a.webp"], below)
+
+    start, end = _span(LAYOUT, "Para B talks about the rate")
+    above, below = server._ncert_figures_for_span(LAYOUT, start, end)
+    check("middle paragraph: the figure above it is the SAME one as para A's below", [f["path"] for f in above] == ["ncert-figures/fig-a.webp"], above)
+    check("middle paragraph: two figures below, in order (several in a row)", [f["path"] for f in below] == ["ncert-figures/fig-b1.webp", "ncert-figures/fig-b2.webp"], below)
+
+    start, end = _span(LAYOUT, "Para C has no figures")
+    above, below = server._ncert_figures_for_span(LAYOUT, start, end)
+    check("last paragraph: both figures above it, in order", [f["path"] for f in above] == ["ncert-figures/fig-b1.webp", "ncert-figures/fig-b2.webp"], above)
+    check("last paragraph: nothing below (end of text, no figure follows)", below == [])
+
+    excerpt_start, excerpt_end = _span(LAYOUT, "diffusion of gases")  # a short mid-paragraph excerpt
+    above, below = server._ncert_figures_for_span(LAYOUT, excerpt_start, excerpt_end)
+    check("a short excerpt inside a paragraph still finds that whole paragraph's own figures", [f["path"] for f in below] == ["ncert-figures/fig-a.webp"], below)
+
+    check("a paragraph with no figures on a side keeps that side empty, renders exactly as before", server._ncert_figures_for_span(LAYOUT, *_span(LAYOUT, "Para C"))[1] == [])
+
+
+def test_figures_for_quote_locates_within_full_section_text():
+    print("\n# _ncert_figures_for_quote -- looks the quote up in FULL section text, not a chunk")
+    quote = "Para B talks about the rate of diffusion depending on molar mass of the gas."
+    above, below = server._ncert_figures_for_quote(LAYOUT, quote)
+    check("quote found, figures resolved same as the span version", [f["path"] for f in above] == ["ncert-figures/fig-a.webp"] and [f["path"] for f in below] == ["ncert-figures/fig-b1.webp", "ncert-figures/fig-b2.webp"])
+    # Simulates a chunk boundary: the chunk a quote came from cut the figure marker off, but the
+    # FULL section text (what this function is always called with) still has it.
+    chunk_missing_marker = "Para B talks about the rate of diffusion depending on molar mass of the gas."
+    above2, below2 = server._ncert_figures_for_quote(LAYOUT, chunk_missing_marker)
+    check("chunk-boundary case: full section text still yields the figures the chunk itself lacked", below2 != [], below2)
+    check("a quote that can't be located at all returns ([], []), never raises", server._ncert_figures_for_quote(LAYOUT, "not actually in this text anywhere") == ([], []))
+    check("empty quote text returns ([], [])", server._ncert_figures_for_quote(LAYOUT, "") == ([], []))
+
+
+def test_dedupe_card_figures_shown_once():
+    print("\n# _ncert_dedupe_card_figures -- a figure between two shown paragraphs renders once")
+    para_a = _span(LAYOUT, "Para A talks about diffusion")
+    para_b = _span(LAYOUT, "Para B talks about the rate")
+    para_c = _span(LAYOUT, "Para C has no figures")
+    above_a, below_a = server._ncert_figures_for_span(LAYOUT, *para_a)
+    above_b, below_b = server._ncert_figures_for_span(LAYOUT, *para_b)
+    above_c, below_c = server._ncert_figures_for_span(LAYOUT, *para_c)
+
+    # Both A and B shown in the same card: the figure between them must appear exactly once.
+    combined = server._ncert_dedupe_card_figures([(above_a, below_a), (above_b, below_b)])
+    all_paths = [f["path"] for pair in combined for side in pair for f in side]
+    check("fig-a appears exactly once across the whole card", all_paths.count("ncert-figures/fig-a.webp") == 1, all_paths)
+    check("it's attached as A's \"below\" (its natural position in the text)", combined[0][1] and combined[0][1][0]["path"] == "ncert-figures/fig-a.webp")
+    check("B's own \"above\" is empty (already shown as A's below)", combined[1][0] == [], combined[1])
+
+    # A and C shown, but NOT B (e.g. B's quote didn't survive verification): A's own trailing
+    # figure and C's own leading figures are NOT adjacent to each other in this card, so nothing
+    # is dropped as a false "shared" duplicate.
+    combined2 = server._ncert_dedupe_card_figures([(above_a, below_a), (above_c, below_c)])
+    check("A and C (B skipped): A's below is kept (not adjacent to C's above)", combined2[0][1] != [])
+    check("A and C (B skipped): C's above is also kept (different figures, no overlap)", combined2[1][0] != [] and combined2[1][0][0]["path"] != combined2[0][1][0]["path"])
+
+    # Safety net: the exact same figure path appearing twice anywhere in a card (shouldn't happen
+    # via the normal rule, but never shown twice regardless).
+    same_fig = [{"path": "ncert-figures/dup.png", "caption": "x"}]
+    combined3 = server._ncert_dedupe_card_figures([([], same_fig), ([], same_fig)])
+    all_paths3 = [f["path"] for pair in combined3 for side in pair for f in side]
+    check("the same path never appears twice in one card, even if two quotes both claim it", all_paths3.count("ncert-figures/dup.png") == 1, all_paths3)
+
+
+# ================================================================== B. endpoints
+
+def test_upload_requires_admin(client, fake):
+    print("\n# POST /admin/ncert-figure-upload -- admin-only, never the contractor key")
+    body = {"data": jpeg_b64()}
+    check("no key -> 401", client.post("/admin/ncert-figure-upload", json=body).status_code == 401)
+    check("contractor key -> 401 (CONTRACTOR_PDF_KEY must never work here)", client.post("/admin/ncert-figure-upload", json=body, headers={"X-Admin-Key": CONTRACTOR_KEY}).status_code == 401)
+    r = client.post("/admin/ncert-figure-upload", json=body, headers={"X-Admin-Key": ADMIN_KEY})
+    check("real admin key -> 200 with a path", r.status_code == 200 and "path" in r.json(), r.text[:200])
+
+
+def test_upload_validation_and_reencode(client, fake):
+    print("\n# upload validation: type/size, and re-encode strips metadata + caps size")
+    reset()
+    headers = {"X-Admin-Key": ADMIN_KEY}
+    r = client.post("/admin/ncert-figure-upload", json={"data": base64.b64encode(b"not an image").decode()}, headers=headers).json()
+    check("non-image bytes rejected", "error" in r, r)
+    r = client.post("/admin/ncert-figure-upload", json={"data": "not base64 at all!!"}, headers=headers).json()
+    check("undecodable base64 rejected", "error" in r, r)
+    oversized = base64.b64encode(b"x" * (server.MAX_NCERT_FIGURE_BYTES + 1)).decode()
+    r = client.post("/admin/ncert-figure-upload", json={"data": oversized}, headers=headers).json()
+    check("over 4MB rejected before any decode attempt", "error" in r and "4 MB" in r["error"], r)
+    r = client.post("/admin/ncert-figure-upload", json={"data": jpeg_b64()}, headers=headers).json()
+    path = r["path"]
+    check("path matches ncert-figures/<hex>.<ext>", server._ncert_figure_path_safe(path) == path, path)
+    check("stored under chat-uploads bucket, ncert-figures/ subfolder -- no new bucket", path in fake.objects["chat-uploads"], list(fake.objects["chat-uploads"]))
+    stored_bytes, ctype = fake.objects["chat-uploads"][path]
+    check("re-encoded to webp or png, never the original jpeg bytes verbatim", ctype in ("image/webp", "image/png") and stored_bytes[:3] != b"\xff\xd8\xff", (ctype, stored_bytes[:8]))
+    big = jpeg_b64(size=(2000, 50))
+    r2 = client.post("/admin/ncert-figure-upload", json={"data": big}, headers=headers).json()
+    stored2, _ = fake.objects["chat-uploads"][r2["path"]]
+    img2 = Image.open(io.BytesIO(stored2))
+    check("longest side capped at NCERT_FIGURE_MAX_DIMENSION", max(img2.size) <= server.NCERT_FIGURE_MAX_DIMENSION, img2.size)
+    png = png_b64()
+    r3 = client.post("/admin/ncert-figure-upload", json={"data": png, "autotrim": True}, headers=headers).json()
+    check("PNG input with autotrim accepted too", "path" in r3, r3)
+    reset()
+
+
+def test_sign_endpoint(client, fake):
+    print("\n# POST /ncert-figures/sign -- login required, strict path check")
+    reset()
+    good_path = "ncert-figures/" + "a" * 32 + ".webp"
+    fake.objects["chat-uploads"][good_path] = (b"x", "image/webp")
+    r = client.post("/ncert-figures/sign", json={"paths": [good_path]})
+    check("no token -> 401", r.status_code == 401)
+    r = client.post("/ncert-figures/sign", json={"paths": [good_path]}, headers=AUTH_A)
+    body = r.json()
+    check("logged-in student -> 200 with a signed URL for a real figure", r.status_code == 200 and (body["urls"].get(good_path) or "").startswith(f"{BASE}/storage/v1/object/sign/chat-uploads/"), body)
+    check("expires_in close to the TTL", 3500 <= body.get("expires_in", 0) <= 3600, body.get("expires_in"))
+    traversal_attempts = [
+        "ncert-figures/../chat-uploads/" + "a" * 32 + ".webp",
+        "ncert-figures/" + "a" * 32 + ".svg",       # wrong extension
+        "ncert-daigrams/" + "a" * 32 + ".webp",     # wrong bucket/prefix entirely
+        "ncert-figures/not-even-hex.webp",
+        "../../etc/passwd",
+    ]
+    r2 = client.post("/ncert-figures/sign", json={"paths": traversal_attempts}, headers=AUTH_A).json()
+    check("every unsafe/out-of-folder path comes back null, never signed", all(v is None for v in r2["urls"].values()), r2)
+    check("Storage is never even asked to sign an unsafe path", fake.sign_calls == 1, fake.sign_calls)  # only the one good_path call above
+    check("bad body -> 422", client.post("/ncert-figures/sign", json={"paths": "x"}, headers=AUTH_A).status_code == 422)
+    reset()
+
+
+def test_admin_sign_endpoint(client, fake):
+    print("\n# POST /admin/ncert-figure-sign -- the admin editor's own preview, admin-only, never the contractor key")
+    reset()
+    good_path = "ncert-figures/" + "b" * 32 + ".png"
+    fake.objects["chat-uploads"][good_path] = (b"x", "image/png")
+    check("no key -> 401", client.post("/admin/ncert-figure-sign", json={"paths": [good_path]}).status_code == 401)
+    check("contractor key -> 401", client.post("/admin/ncert-figure-sign", json={"paths": [good_path]}, headers={"X-Admin-Key": CONTRACTOR_KEY}).status_code == 401)
+    r = client.post("/admin/ncert-figure-sign", json={"paths": [good_path]}, headers={"X-Admin-Key": ADMIN_KEY})
+    body = r.json()
+    check("real admin key -> 200 with a signed URL", r.status_code == 200 and (body["urls"].get(good_path) or "").startswith(f"{BASE}/storage/v1/object/sign/chat-uploads/"), body)
+    r2 = client.post("/admin/ncert-figure-sign", json={"paths": ["../../etc/passwd"]}, headers={"X-Admin-Key": ADMIN_KEY}).json()
+    check("same strict path check as the student route", r2["urls"]["../../etc/passwd"] is None, r2)
+    reset()
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    test_sanitize_figures_for_ai()
+    test_figure_context_note()
+    test_paragraphs_and_figures_parsing()
+    test_figures_for_span_above_and_below()
+    test_figures_for_quote_locates_within_full_section_text()
+    test_dedupe_card_figures_shown_once()
+    server.ADMIN_PASSWORD = ADMIN_KEY
+    server.CONTRACTOR_PDF_KEY = CONTRACTOR_KEY
+    fake = FakeSupabase()
+    server.async_client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
+    tc = TestClient(server.app)
+    test_upload_requires_admin(tc, fake)
+    test_upload_validation_and_reencode(tc, fake)
+    test_sign_endpoint(tc, fake)
+    test_admin_sign_endpoint(tc, fake)
+    print(f"\nTOTAL: {len(_passed)} passed, {len(_failed)} failed")
+    sys.exit(1 if _failed else 0)

@@ -230,6 +230,13 @@
   .ncert-preview-frac .ncert-preview-frac { font-size: 0.8em; }
   .ncert-preview-table { border-collapse: collapse; margin: 4px 0; font-size: 12px; }
   .ncert-preview-table td { border: 1px solid #2a2a2a; padding: 4px 8px; }
+  /* A saved figure in the preview -- same "always white, never theme-inverted" rule as chat.html's
+     own .ncert-figure-block (a structure/bond-line drawing is drawn on a white page), shown in
+     the exact same place in the text a student will see it (point 8 of this feature's own spec). */
+  .ncert-preview-figure { background: #fff; border: 1px solid rgba(0,0,0,0.12); border-radius: 8px; padding: 6px; margin: 4px 0; max-width: 320px; }
+  .ncert-preview-figure img { display: block; width: 100%; height: auto; border-radius: 4px; }
+  .ncert-preview-figure-caption { margin-top: 4px; font-size: 11px; color: #555; line-height: 1.35; }
+  .ncert-preview-figure-fallback { background: #fff; border: 1px solid rgba(0,0,0,0.12); border-radius: 8px; padding: 8px 10px; margin: 4px 0; max-width: 320px; color: #555; font-size: 11.5px; font-style: italic; }
 
   /* Square root: a radical sign immediately left of its (possibly multi-level) content, with a
      vinculum (the overline NCERT itself draws) across just the content, not the radical glyph. */
@@ -298,6 +305,17 @@
   .fk-img-modal-notice { display: flex; align-items: center; gap: 10px; padding: 8px 12px; margin-top: 14px; border-radius: 10px; background: rgba(239,68,68,0.10); border: 1px solid rgba(239,68,68,0.28); color: #e29b9b; font-family: 'Inter', sans-serif; font-size: 12.5px; line-height: 1.4; }
   .fk-img-modal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 14px; }
   .fk-img-modal-actions .fk-img-insert-anyway { font-size: 12px; color: #999; display: flex; align-items: center; gap: 6px; margin-right: auto; }
+  /* "Save as figure" step: same pasted image, a required caption, Save/Cancel -- see
+     fkImgOpenFigureStep/fkImgSaveFigure. Swaps in for .fk-img-modal-body+actions rather than a
+     second overlay, so Esc/outside-click still close the one dialog either way. */
+  .fk-img-figure-step { display: flex; gap: 14px; }
+  .fk-img-figure-step-image { flex: 0 0 240px; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 8px; display: flex; align-items: center; justify-content: center; min-height: 220px; max-height: 360px; overflow: auto; }
+  .fk-img-figure-step-image img { max-width: 100%; max-height: 340px; object-fit: contain; }
+  .fk-img-figure-step-fields { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .fk-img-figure-caption-label { font-size: 11px; color: #999; margin-bottom: 4px; }
+  .fk-img-figure-caption-input { width: 100%; box-sizing: border-box; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 8px 10px; color: #ececec; font-size: 13px; font-family: inherit; outline: none; }
+  .fk-img-figure-caption-input:focus { border-color: #4f8ef7; }
+  .fk-img-figure-caption-hint { font-size: 11.5px; color: #777; margin-top: 6px; line-height: 1.4; }
 
   /* Tidy-all-sections + Chapter-check tools, shared by the loaded-chapter detail, the manual
      "New chapter" editor and the upload preview -- see renderSectionToolsBar() in script. */
@@ -347,6 +365,7 @@
 <div class="fk-img-overlay" id="fkImgOverlay" onmousedown="if (event.target === this) fkImgCancel();">
   <div class="fk-img-modal" role="dialog" aria-label="Paste formula from image">
     <div class="fk-img-modal-title">Formula from image</div>
+    <div id="fkImgMainView">
     <div class="fk-img-modal-body">
       <div class="fk-img-modal-col">
         <div class="fk-img-modal-col-label">Image</div>
@@ -369,7 +388,28 @@
         <input type="checkbox" id="fkImgInsertAnyway" onchange="fkImgUpdateInsertState()"/> Insert anyway
       </label>
       <button type="button" class="action-btn" onclick="fkImgCancel()">Cancel</button>
+      <button type="button" class="action-btn" id="fkImgSaveFigureBtn" onclick="fkImgOpenFigureStep()" disabled>Save as figure</button>
       <button type="button" class="primary-btn" id="fkImgInsertBtn" onclick="fkImgConfirmInsert()" disabled>Insert</button>
+    </div>
+    </div>
+    <!-- A diagram/structure drawing this editor's own text format can't reproduce (a true FIGURE
+         read, or a ring/complex structure flagged "[?ring or complex structure...?]") is saved as
+         an image figure instead -- see fkImgOpenFigureStep/fkImgSaveFigure. Swaps in for the view
+         above rather than a second overlay, so there's only ever one dialog to close. -->
+    <div id="fkImgFigureStep" style="display:none;">
+      <div class="fk-img-figure-step">
+        <div class="fk-img-figure-step-image"><img id="fkImgFigurePreviewImg" alt="Figure to save"/></div>
+        <div class="fk-img-figure-step-fields">
+          <div class="fk-img-figure-caption-label">Caption (required)</div>
+          <input type="text" class="fk-img-figure-caption-input" id="fkImgFigureCaption" autocomplete="off" placeholder="What does this figure show?"/>
+          <div class="fk-img-figure-caption-hint">Saved once, at the cursor -- students see it automatically next to this text, with the caption underneath.</div>
+        </div>
+      </div>
+      <div class="fk-img-modal-notice" id="fkImgFigureNotice" style="display:none;"></div>
+      <div class="fk-img-modal-actions">
+        <button type="button" class="action-btn" onclick="fkImgCancelFigureStep()">Cancel</button>
+        <button type="button" class="primary-btn" id="fkImgSaveFigureConfirmBtn" onclick="fkImgSaveFigure()">Save</button>
+      </div>
     </div>
   </div>
 </div>
@@ -1129,6 +1169,11 @@
   // a "[?...?]" span does, via the same "Insert anyway" checkbox, since both mean the same thing:
   // this result might be missing something, so don't let it land silently.
   let _fkImgCompletenessWarning = false;
+  // The last successful /admin/ncert-formula-from-image response, if any -- used only to guess
+  // the "Save as figure" step's caption (fkFigureCaptionGuess). Never gates whether that step's
+  // own button is enabled: see fkOpenFormulaImageDialog's own comment for why saving a figure is
+  // always a manual choice, independent of what kind the model thinks this image is.
+  let _fkImgLastData = null;
 
   function fkGetClipboardImageFile(clipboardData) {
     const items = clipboardData && clipboardData.items;
@@ -1160,7 +1205,8 @@
     const el = document.getElementById(targetId);
     const overlay = document.getElementById('fkImgOverlay');
     if (!el || !overlay) return;
-    _fkImgState = { targetId, start: el.selectionStart, end: el.selectionEnd };
+    _fkImgState = { targetId, start: el.selectionStart, end: el.selectionEnd, imageBase64: null };
+    _fkImgLastData = null;
     const textEl = document.getElementById('fkImgTextInput');
     const anywayCb = document.getElementById('fkImgInsertAnyway');
     textEl.value = '';
@@ -1168,12 +1214,20 @@
     anywayCb.checked = false;
     _fkImgCompletenessWarning = false;
     document.getElementById('fkImgNotice').style.display = 'none';
+    document.getElementById('fkImgSaveFigureBtn').disabled = true;
+    document.getElementById('fkImgFigureStep').style.display = 'none';
+    document.getElementById('fkImgMainView').style.display = '';
     overlay.classList.add('open');
     fkImgUpdatePreview();
     const reader = new FileReader();
     reader.onload = () => {
       document.getElementById('fkImgPreviewImg').src = reader.result;
-      fkRunFormulaFromImage(reader.result.split(',')[1]);
+      // "Also offer Save as figure for any pasted image" is a manual choice, independent of
+      // what the model thinks this image is -- enabled the moment there's an image to save, not
+      // gated on fkRunFormulaFromImage's own result (which may still be loading, or may fail).
+      _fkImgState.imageBase64 = reader.result.split(',')[1];
+      document.getElementById('fkImgSaveFigureBtn').disabled = false;
+      fkRunFormulaFromImage(_fkImgState.imageBase64);
     };
     reader.onerror = () => fkImgShowNotice('Could not read this image file.');
     reader.readAsDataURL(file);
@@ -1208,6 +1262,7 @@
       fkImgUpdatePreview();
       return;
     }
+    _fkImgLastData = data;
     // "kind" is new (older/mocked responses that only ever had {text, uncertain} are still read
     // the same way -- an absent kind defaults to 'text'). A figure/diagram image never produces
     // any transcribed text at all -- never invent one -- so this is really just the ordinary
@@ -1327,6 +1382,86 @@
     fkInsertAtCaret(el, insertText);
     const caretPos = state.start + insertText.length;
     el.setSelectionRange(caretPos, caretPos);
+  }
+
+  // ---------------- Save as figure ----------------
+  // A diagram/structure drawing can't always become text (a true FIGURE read, or a ring/complex
+  // structure flagged "[?ring or complex structure...?]") -- this saves the pasted image itself
+  // instead, at the cursor, as a "[[figure: <path> | <caption>]]" marker (see formula-format.js's
+  // own header on that convention). Pre-fills the caption from whatever the model already said
+  // about this image, never requires it -- the admin can always override it before Save.
+  function fkFigureCaptionGuess(data) {
+    if (data && data.reason) return data.reason;
+    const text = (data && data.text) || '';
+    const m = text.match(/^(.*?)\s*\[\?ring or complex structure[^?]*\?\]\s*$/);
+    return (m && m[1].trim()) ? m[1].trim() : '';
+  }
+
+  function fkImgOpenFigureStep() {
+    if (!_fkImgState || !_fkImgState.imageBase64) return;
+    document.getElementById('fkImgMainView').style.display = 'none';
+    document.getElementById('fkImgFigurePreviewImg').src = document.getElementById('fkImgPreviewImg').src;
+    document.getElementById('fkImgFigureCaption').value = fkFigureCaptionGuess(_fkImgLastData);
+    document.getElementById('fkImgFigureNotice').style.display = 'none';
+    document.getElementById('fkImgFigureStep').style.display = 'block';
+    document.getElementById('fkImgFigureCaption').focus();
+  }
+
+  // Goes back to the main Formula-from-image view -- the whole dialog stays open (Esc/outside-
+  // click there still close it), and nothing has been uploaded or written to the section box yet.
+  function fkImgCancelFigureStep() {
+    document.getElementById('fkImgFigureStep').style.display = 'none';
+    document.getElementById('fkImgMainView').style.display = '';
+  }
+
+  function fkImgFigureShowNotice(msg) {
+    const notice = document.getElementById('fkImgFigureNotice');
+    notice.textContent = msg;
+    notice.style.display = 'flex';
+  }
+
+  async function fkImgSaveFigure() {
+    const state = _fkImgState;
+    if (!state || !state.imageBase64) return;
+    const caption = document.getElementById('fkImgFigureCaption').value.trim();
+    if (!caption) { fkImgFigureShowNotice('A caption is required.'); return; }
+    const btn = document.getElementById('fkImgSaveFigureConfirmBtn');
+    btn.disabled = true;
+    let data;
+    try {
+      const res = await fetch(`${API_BASE}/admin/ncert-figure-upload`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ data: state.imageBase64, autotrim: true }),
+      });
+      data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        btn.disabled = false;
+        fkImgFigureShowNotice(data.error || 'Something went wrong saving this image. Try again.');
+        return;
+      }
+    } catch (e) {
+      btn.disabled = false;
+      fkImgFigureShowNotice('Could not reach the server. Try again.');
+      return;
+    }
+    btn.disabled = false;
+    const el = document.getElementById(state.targetId);
+    if (!el) { fkImgCancel(); return; }
+    // Same whole-value-replace-as-one-undo-step pattern fkFormatSelection/fkUndoLast already use
+    // (select everything, fkInsertAtCaret the new full text via execCommand('insertText'), then
+    // restore the real cursor position) -- needed here because ffInsertFigureMarker rewrites the
+    // WHOLE document (it may split a paragraph, trim whitespace at the split, add blank-line
+    // padding), not just a snippet at the caret the way every other insert in this file is.
+    const markerLine = FormulaFormat.buildFigureMarkerLine(data.path, caption);
+    const beforeValue = el.value, beforeSelStart = el.selectionStart, beforeSelEnd = el.selectionEnd;
+    const result = FormulaFormat.insertFigureMarker(el.value, state.start, markerLine);
+    el.focus();
+    el.setSelectionRange(0, el.value.length);
+    fkInsertAtCaret(el, result.text);
+    el.setSelectionRange(result.cursorPos, result.cursorPos);
+    fkShowHint(state.targetId, 'Figure saved.', { value: beforeValue, selectionStart: beforeSelStart, selectionEnd: beforeSelEnd });
+    fkImgCancel();
   }
 
   // The on-demand fraction converter and equation tidier both run on the current selection, or
@@ -1527,9 +1662,85 @@
         const rowsHtml = block.rows.map(cells => `<tr>${cells.map(c => `<td>${FormulaFormat.renderMarkersHtml(c, escapeHtml)}</td>`).join('')}</tr>`).join('');
         return `<table class="ncert-preview-table">${rowsHtml}</table>`;
       }
+      if (block.type === 'figure') {
+        // src is left unset -- hydrateAdminFigureImages resolves it (admin-only
+        // /admin/ncert-figure-sign, since this editor has no Supabase user session to sign as a
+        // student) once this HTML is actually in the DOM, same two-phase shape chat.html's own
+        // hydrateNcertFigureImages uses for the student-facing card.
+        const safeCaption = escapeHtml(block.caption || '');
+        return `<div class="ncert-preview-figure"><img data-ncert-figure-path="${escapeHtml(block.path || '')}" alt="${safeCaption}"/>` +
+          (safeCaption ? `<div class="ncert-preview-figure-caption">${safeCaption}</div>` : '') + `</div>`;
+      }
       const runsHtml = FormulaFormat.renderRunsHtml(block.runs, ncertPreviewLeaf);
       return `<div class="ncert-preview-line">${runsHtml || '&nbsp;'}</div>`;
     }).join('');
+  }
+
+  // Batched/cached signing for the admin preview's own figures -- same shape as chat.html's
+  // resolveNcertFigureUrl/hydrateNcertFigureImages, against /admin/ncert-figure-sign instead
+  // (admin-key auth, not a student Supabase session). One retry on load error, then falls back
+  // to a caption-only box.
+  const _adminFigureUrlCache = new Map(); // path -> { url, expiresAt }
+  let _adminFigureSignQueue = new Map();
+  let _adminFigureSignFlushTimer = null;
+
+  function resolveAdminFigureUrl(path, force) {
+    const hit = _adminFigureUrlCache.get(path);
+    if (!force && hit && hit.expiresAt - Date.now() > 5 * 60 * 1000) return Promise.resolve(hit.url);
+    return new Promise(resolve => {
+      if (!_adminFigureSignQueue.has(path)) _adminFigureSignQueue.set(path, []);
+      _adminFigureSignQueue.get(path).push(resolve);
+      if (!_adminFigureSignFlushTimer) _adminFigureSignFlushTimer = setTimeout(flushAdminFigureSignQueue, 0);
+    });
+  }
+
+  async function flushAdminFigureSignQueue() {
+    const batch = _adminFigureSignQueue;
+    _adminFigureSignQueue = new Map();
+    _adminFigureSignFlushTimer = null;
+    const paths = [...batch.keys()];
+    const signed = {};
+    try {
+      const res = await fetch(`${API_BASE}/admin/ncert-figure-sign`, {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ paths }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        const expiresAt = Date.now() + (json.expires_in || 0) * 1000;
+        Object.entries(json.urls || {}).forEach(([path, url]) => {
+          if (!url) return;
+          signed[path] = url;
+          _adminFigureUrlCache.set(path, { url, expiresAt });
+        });
+      }
+    } catch (e) {
+      // network error -- every waiter below just gets null, same as a missing/unsafe path
+    }
+    batch.forEach((waiters, path) => waiters.forEach(resolve => resolve(signed[path] || null)));
+  }
+
+  function hydrateAdminFigureImages(container) {
+    if (!container || !container.querySelectorAll) return;
+    container.querySelectorAll('img[data-ncert-figure-path]').forEach(img => {
+      const path = img.getAttribute('data-ncert-figure-path');
+      let retried = false;
+      const giveUp = () => {
+        img.onerror = null;
+        const box = document.createElement('div');
+        box.className = 'ncert-preview-figure-fallback';
+        box.textContent = img.alt || 'Figure not available';
+        img.closest('.ncert-preview-figure').replaceWith(box);
+      };
+      img.onerror = async () => {
+        if (retried) return giveUp();
+        retried = true;
+        const fresh = await resolveAdminFigureUrl(path, true);
+        if (fresh && fresh !== img.src) img.src = fresh;
+        else giveUp();
+      };
+      resolveAdminFigureUrl(path).then(url => { if (url) img.src = url; else giveUp(); });
+    });
   }
 
   // Precisely centers each ".ncert-preview-frac" span's BAR (the numerator's own border-bottom)
@@ -1587,6 +1798,7 @@
     if (!panel || !ta) return;
     panel.innerHTML = renderPreviewBlocksHtml(ta.value);
     alignPreviewFractions(panel);
+    hydrateAdminFigureImages(panel);
   }
 
   function schedulePreviewUpdate(textId) {
@@ -1614,6 +1826,11 @@
 
   function renderPreviewPanel(textId, text) {
     const open = previewDefaultOpen();
+    // Open-by-default panels render any figure markup right away, but the returned string isn't
+    // in the DOM yet (the caller is still building a larger innerHTML string around this) -- a
+    // setTimeout(0) hydrates once it actually lands, same trick several callers of this function
+    // already rely on elsewhere in this file for post-insert DOM work.
+    if (open) setTimeout(() => hydrateAdminFigureImages(document.getElementById(`preview-panel-${textId}`)), 0);
     return `<div class="ncert-preview-panel${open ? ' preview-open' : ''}" id="preview-panel-${textId}">${open ? renderPreviewBlocksHtml(text) : ''}</div>`;
   }
 

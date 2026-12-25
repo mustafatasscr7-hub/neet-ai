@@ -17,7 +17,7 @@ from google import genai
 from google.genai import types as genai_types
 from google.genai import errors as genai_errors
 import fitz  # PyMuPDF -- page-count check for PDF tier limits
-from PIL import Image, ImageSequence  # chat image upload -- verify + re-encode real pixel data
+from PIL import Image, ImageChops, ImageOps, ImageSequence  # chat image upload -- verify + re-encode real pixel data
 import maxminddb  # DB-IP city database for the Active Sessions location label
 import base64
 import gzip
@@ -366,6 +366,10 @@ _BODY_SIZE_OVERRIDES = {
     # at MAX_NCERT_FORMULA_IMAGE_BYTES (2 MB decoded) -> ~2.7 MB raw body for base64's ~4/3
     # inflation, plus slack for the JSON envelope itself.
     "/admin/ncert-formula-from-image": 3 * 1024 * 1024,
+    # /admin/ncert-figure-upload -> one pasted/saved diagram image, capped at
+    # MAX_NCERT_FIGURE_BYTES (4 MB decoded) -> ~5.5 MB raw body for base64 inflation plus the
+    # JSON envelope, same reasoning as /admin/ncert-formula-from-image just above.
+    "/admin/ncert-figure-upload": 6 * 1024 * 1024,
 }
 
 def _max_body_bytes_for_path(path: str) -> int:
@@ -3806,6 +3810,165 @@ async def _ncert_spelling_rewrite(query: str, user_id: str = "") -> Optional[str
         return None
     return rewritten
 
+# ---------- Figure markers inside stored NCERT section/chunk text, on the way to a model ----------
+# "[[figure: <storage path> | <caption>]]" (additive plain text -- see formula-format.js's own
+# header for the full stored-text convention) is something admin-ncert-content.html can now save
+# inline with a section's text. The model must NEVER see the storage path -- this is the one place
+# that strips it out, used wherever retrieved section/chunk text reaches a model: the main RAG
+# context build below (_search_ncert_for_chat's own caller), and the "From NCERT" quote-card
+# feature's own section text (both its picker/quote prompt and _verify_ncert_quotes' own
+# comparison, which must check the model's quote against the SAME sanitized text the model was
+# actually shown -- never the raw one, or a verbatim-substring check could spuriously fail around
+# a figure marker the model paraphrased as "[Figure: ...]"). A line that starts like a marker but
+# doesn't fully parse (e.g. truncated at a chunk boundary) becomes a bare "[Figure]" placeholder
+# instead of ever risking a half-path leaking through.
+_NCERT_FIGURE_MARKER_AI_RE = re.compile(r"^\[\[figure:\s*(.*?)\s*\|\s*(.*?)\s*\]\]\s*$", re.I)
+_NCERT_FIGURE_MARKER_AI_OPEN_RE = re.compile(r"^\[\[figure:", re.I)
+
+
+def _ncert_sanitize_figures_for_ai(text: str):
+    """Returns (sanitized_text, captions) -- captions is the ordered list of every figure caption
+    actually found (empty when there are none, which is the overwhelmingly common case -- the
+    cheap "[[figure" substring check up front keeps this a no-op fast path for every section/chunk
+    that doesn't have one), used by the caller to decide whether to add
+    NCERT_FIGURE_CONTEXT_NOTE_TEMPLATE below."""
+    if not text or "[[figure" not in text.lower():
+        return text, []
+    captions = []
+    out_lines = []
+    for line in text.split("\n"):
+        m = _NCERT_FIGURE_MARKER_AI_RE.match(line)
+        if m:
+            caption = m.group(2).strip() or "diagram"
+            captions.append(caption)
+            out_lines.append(f"[Figure: {caption}]")
+        elif _NCERT_FIGURE_MARKER_AI_OPEN_RE.match(line):
+            out_lines.append("[Figure]")
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines), captions
+
+
+# Per-REQUEST context, deliberately appended to user_message below, never to SYSTEM_PROMPT (whose
+# hash is pinned) -- exactly the "figures shown automatically" note point 10 of this feature's own
+# spec asks for, worded so the model never claims to see the image itself, only its caption.
+NCERT_FIGURE_CONTEXT_NOTE_TEMPLATE = (
+    '[The figure(s) listed here ({captions}) are shown to the student automatically, right next '
+    'to the NCERT text above that quotes or discusses them -- you may refer to one as "the figure '
+    'shown with the text". Rely only on its caption for what it actually shows; you cannot see '
+    "the image itself.]"
+)
+
+
+def _ncert_figure_context_note(captions: list) -> str:
+    unique = list(dict.fromkeys(c for c in captions if c))
+    if not unique:
+        return ""
+    return NCERT_FIGURE_CONTEXT_NOTE_TEMPLATE.format(captions=", ".join(f'"{c}"' for c in unique))
+
+
+# ---------- Figure/paragraph association rule (student-facing display only) ----------
+# A figure marker sits BETWEEN paragraphs (a paragraph = a run of non-blank, non-marker lines) and
+# belongs to both: the one above and the one below. These are pure, offset-based functions over
+# full, un-chunked section text -- never the model-facing sanitized copy above, since real paths
+# are needed here. See point 9 of this feature's own spec: retrieval/chunking may hand a quote a
+# shorter slice of text than the full section, so callers must always look the quote up in the
+# FULL section text (sections_cache_for_chat's own "text" field), never in a chunk, to find its
+# figures.
+_NCERT_FIGURE_MARKER_TEXT_RE = _NCERT_FIGURE_MARKER_AI_RE
+
+
+def _ncert_paragraphs_and_figures(text: str):
+    """Splits `text`, in document order, into {"type": "paragraph", "start", "end", "text"} and
+    {"type": "figure", "path", "caption"} items. Blank lines just end the current paragraph (if
+    any); a line that looks like a marker but doesn't fully parse is treated as ordinary paragraph
+    text, matching formula-format.js's own leniency."""
+    items = []
+    offset = 0
+    para_lines = []
+    para_start = None
+
+    def flush(end_offset):
+        nonlocal para_lines, para_start
+        if para_lines:
+            items.append({"type": "paragraph", "start": para_start, "end": end_offset, "text": "\n".join(para_lines)})
+        para_lines, para_start = [], None
+
+    for line in text.split("\n"):
+        line_start = offset
+        m = _NCERT_FIGURE_MARKER_TEXT_RE.match(line)
+        if m:
+            flush(line_start)
+            items.append({"type": "figure", "path": m.group(1).strip(), "caption": m.group(2).strip()})
+        elif line.strip() == "":
+            flush(line_start)
+        else:
+            if para_start is None:
+                para_start = line_start
+            para_lines.append(line)
+        offset = line_start + len(line) + 1
+    flush(len(text))
+    return items
+
+
+def _ncert_figures_for_span(text: str, start: int, end: int):
+    """Figures belonging to whichever paragraph(s) in `text` overlap [start, end) -- the span of a
+    quote or excerpt, however short. Returns (figures_above, figures_below), each in document
+    order, covering every figure run directly adjacent (several figures in a row keep their
+    order). A paragraph with no adjacent figures on a side returns an empty list for that side."""
+    items = _ncert_paragraphs_and_figures(text)
+    above, below = [], []
+    for i, item in enumerate(items):
+        if item["type"] != "paragraph" or item["end"] <= start or item["start"] >= end:
+            continue
+        j = i + 1
+        while j < len(items) and items[j]["type"] == "figure":
+            below.append(items[j])
+            j += 1
+        k = i - 1
+        run = []
+        while k >= 0 and items[k]["type"] == "figure":
+            run.insert(0, items[k])
+            k -= 1
+        above = run + above
+    return above, below
+
+
+def _ncert_figures_for_quote(section_text: str, quote_text: str):
+    """Looks `quote_text` up as a substring of the FULL `section_text` (never a chunk) and returns
+    its (figures_above, figures_below) per the association rule. Returns ([], []) if the quote
+    can't be located (e.g. it was itself built from sanitized/paraphrased text)."""
+    if not quote_text:
+        return [], []
+    idx = section_text.find(quote_text)
+    if idx == -1:
+        return [], []
+    return _ncert_figures_for_span(section_text, idx, idx + len(quote_text))
+
+
+def _ncert_dedupe_card_figures(entries: list):
+    """`entries` = ordered list of (figures_above, figures_below) per quote shown in one card, in
+    document order. A figure directly between two ADJACENT shown quotes would otherwise be listed
+    as both the earlier quote's "below" and the later quote's "above" -- per the spec ("shown once,
+    between the two paragraphs"), this drops a quote's "above" when it exactly matches the
+    previous quote's "below", then drops any remaining figure (by path) that already appeared
+    earlier in the card at all, as a final safety net."""
+    seen_paths = set()
+    result = []
+    prev_below_paths = None
+    for above, below in entries:
+        above_paths = tuple(f["path"] for f in above)
+        if above_paths and above_paths == prev_below_paths:
+            above = []
+        above = [f for f in above if f["path"] not in seen_paths]
+        seen_paths.update(f["path"] for f in above)
+        below = [f for f in below if f["path"] not in seen_paths]
+        seen_paths.update(f["path"] for f in below)
+        result.append((above, below))
+        prev_below_paths = tuple(f["path"] for f in below) or prev_below_paths
+    return result
+
+
 async def search_ncert(query: str, limit: int = 3, stats: dict = None):
     # stats, if given, is filled with "language" and "top_raw_score" (the raw query's best
     # similarity before any threshold or filter) for the retrieval log -- see _log_ncert_retrieval.
@@ -4795,7 +4958,10 @@ def _verify_ncert_quotes(raw_block: str, sections: list):
             dropped.append({"quote": cand["quote_raw"], "citation": cand["model_citation"]})
         kept = same_chapter
 
-    shown = [{"quote": c["quote"], "citation": c["citation"]} for c in kept]
+    # "section_id" rides along only so the caller can look up that section's own FULL, un-
+    # sanitized text (for real figure paths -- see _ncert_figures_for_quote) -- never rendered,
+    # stripped back off before quotes_shown reaches _encode_ncert_sections_marker.
+    shown = [{"quote": c["quote"], "citation": c["citation"], "section_id": c["section"].get("id")} for c in kept]
     return shown[:NCERT_QUOTE_MAX], dropped
 
 # ---------- Block retry (B): one follow-up call when the main answer's quote block is unusable ----------
@@ -9047,9 +9213,17 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
     safe_text = _neutralize_ref_data_tags(text)
 
     if results:
+        # Every figure marker in a retrieved chunk is sanitized to plain "[Figure: caption]" text
+        # before it ever reaches the model -- see _ncert_sanitize_figures_for_ai's own header for
+        # why this has to happen here, not deeper in the pipeline.
+        sanitized_contents, all_figure_captions = [], []
+        for r in results:
+            sanitized, captions = _ncert_sanitize_figures_for_ai(r.get("content", "") or "")
+            sanitized_contents.append(sanitized)
+            all_figure_captions.extend(captions)
         context = _neutralize_ref_data_tags("\n\n".join([
-            f"[{r.get('subject', '')} - Class {r.get('class', '')} - {r.get('chapter_name', '')}]\n{r.get('content', '')}"
-            for r in results
+            f"[{r.get('subject', '')} - Class {r.get('class', '')} - {r.get('chapter_name', '')}]\n{sanitized}"
+            for r, sanitized in zip(results, sanitized_contents)
         ]))
         # Deduplicated, mechanically-correct citation for every distinct chapter actually
         # retrieved (see _ncert_chapter_citation) -- SYSTEM_PROMPT rule 1 instructs the model to
@@ -9063,6 +9237,11 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         # -- the citation list right after it is server-generated chapter metadata, not retrieved
         # free text, so it stays outside the tags same as before.
         user_message = f"NCERT Content:\n<ref_data>\n{context}\n</ref_data>\n\nRetrieved from (copy EXACTLY ONE of these verbatim into your Chapter: line -- never a different name or number):{prefer_first}\n{retrieved_from}\n\nStudent Question: {safe_text}"
+        # Per-request context only -- never SYSTEM_PROMPT, whose hash is pinned (see
+        # NCERT_FIGURE_CONTEXT_NOTE_TEMPLATE's own comment).
+        figure_note = _ncert_figure_context_note(all_figure_captions)
+        if figure_note:
+            user_message += "\n\n" + figure_note
     elif retrieved:
         # Everything retrieved was from another subject. No "Retrieved from:" text here on purpose:
         # rule 1 keys the Chapter line on that literal string.
@@ -9075,11 +9254,23 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         # Separate <ref_data> block from the v1/v2 `context` one above (SYSTEM_PROMPT rule 12
         # applies to any number of these, not just one) -- kept independent on purpose so this
         # test feature never touches the existing NCERT-retrieval prompt-building logic above.
+        # Each section's own figure markers (if any) are sanitized the same way as the v1/v2
+        # context above, BEFORE the model ever sees this text -- see
+        # _ncert_sanitize_figures_for_ai's own header for why _verify_ncert_quotes further below
+        # must compare against this SAME sanitized text, never the cache's raw one.
+        sections_sanitized_text, sections_figure_captions = {}, []
+        for i in picked_section_ids:
+            sanitized, captions = _ncert_sanitize_figures_for_ai(sections_cache_for_chat["by_id"][i]["text"])
+            sections_sanitized_text[i] = sanitized
+            sections_figure_captions.extend(captions)
         sections_text = "\n\n".join(
-            f"[{sections_cache_for_chat['by_id'][i]['chapter']} - {sections_cache_for_chat['by_id'][i]['heading']}]\n{sections_cache_for_chat['by_id'][i]['text']}"
+            f"[{sections_cache_for_chat['by_id'][i]['chapter']} - {sections_cache_for_chat['by_id'][i]['heading']}]\n{sections_sanitized_text[i]}"
             for i in picked_section_ids
         )
         user_message += f"\n\nNCERT Exact Section Text:\n<ref_data>\n{_neutralize_ref_data_tags(sections_text)}\n</ref_data>"
+        sections_figure_note = _ncert_figure_context_note(sections_figure_captions)
+        if sections_figure_note:
+            user_message += "\n\n" + sections_figure_note
 
     messages = []
     # Sliced here only, for building this text-path `messages` array -- deliberately NOT
@@ -9688,8 +9879,14 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # never-rendered-as-text mechanism as the running-summary marker below. A request
             # where the feature never activated is a complete no-op (nothing in this block runs).
             if ncert_sections_active:
+                # Shallow copies with a SANITIZED "text" -- never the cache's own dicts (shared,
+                # reused across requests for NCERT_SECTIONS_CACHE_TTL) and never the raw text
+                # (the model building raw_block above was only ever shown the sanitized version,
+                # via sections_sanitized_text -- verifying its quotes against anything else could
+                # spuriously fail/pass right around a figure marker).
                 sections_for_verify = [
-                    sections_cache_for_chat["by_id"][i] for i in picked_section_ids if i in sections_cache_for_chat["by_id"]
+                    dict(sections_cache_for_chat["by_id"][i], text=_ncert_sanitize_figures_for_ai(sections_cache_for_chat["by_id"][i]["text"])[0])
+                    for i in picked_section_ids if i in sections_cache_for_chat["by_id"]
                 ]
                 combined_section_text = " ".join(s["text"] for s in sections_for_verify)
                 raw_block = sections_holder.get("raw_block")
@@ -9717,6 +9914,27 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                     retry_raw, retry_latency_ms = await _retry_ncert_block(text, combined_section_text, use_qwen_for_this_request, user_id)
                     if retry_raw:
                         quotes_shown, quotes_dropped = _verify_ncert_quotes(retry_raw, sections_for_verify)
+                if quotes_shown:
+                    # Figures: looked up against each quote's section's own FULL, un-sanitized
+                    # text (real paths -- never the sanitized copy above, which only ever has
+                    # "[Figure: caption]" placeholders) -- see _ncert_figures_for_quote's own
+                    # header for why this is a fresh substring search rather than reusing any
+                    # offset from _verify_ncert_quotes. _ncert_dedupe_card_figures then collapses
+                    # a figure shared between two adjacent shown quotes down to one copy, per the
+                    # association rule ("shown once, between the two paragraphs"). Done before
+                    # logging/encoding below so "section_id" (internal-only) never leaks into
+                    # either the analytics row or the wire payload.
+                    raw_section_text_by_id = {i: sections_cache_for_chat["by_id"][i]["text"] for i in picked_section_ids if i in sections_cache_for_chat["by_id"]}
+                    per_quote_figures = [
+                        _ncert_figures_for_quote(raw_section_text_by_id.get(q.get("section_id"), ""), q["quote"])
+                        for q in quotes_shown
+                    ]
+                    for q, (above, below) in zip(quotes_shown, _ncert_dedupe_card_figures(per_quote_figures)):
+                        del q["section_id"]
+                        if above:
+                            q["figures_above"] = above
+                        if below:
+                            q["figures_below"] = below
                 # total_request_latency_ms is wall-clock from the picker call's own start to here
                 # (picker + the rest of this answer's generation + the retry, if one ran) -- a
                 # rough, request-level number for the test report, not a controlled A/B
@@ -16897,6 +17115,176 @@ async def chat_uploads_sign(body: ChatUploadSignRequest, verified_user_id: str =
         "expires_in": int(min(lifetimes)) if lifetimes else CHAT_UPLOAD_URL_TTL_SECONDS,
     }
 
+# ---------- NCERT figure images (structure/bond-line drawings, lone-pair diagrams, graphs --
+# anything admin-ncert-content.html's "Formula from image" dialog couldn't turn into text) ----------
+# Saved once, at the exact place in a section's stored text where it belongs, via the plain-text
+# "[[figure: <path> | <caption>]]" marker (see formula-format.js's own header on that convention).
+# Storage reuses CHAT_UPLOADS_BUCKET -- the SAME private bucket and the SAME _store_chat_upload/
+# _sign_chat_upload_paths helpers chat attachments already use, just a dedicated subfolder
+# (NCERT_FIGURES_PREFIX) -- no new bucket, no new storage helper. The public DIAGRAMS_BUCKET above
+# (Q-Daigrams-BIO/ncert-daigrams) was considered and rejected: it's a PUBLIC bucket with no signed
+# access at all, which can't satisfy the login-required read side below.
+NCERT_FIGURES_PREFIX = "ncert-figures/"
+MAX_NCERT_FIGURE_BYTES = 4 * 1024 * 1024
+# A figure is read inline with running text, not in a dedicated zoom view (unlike
+# Q-Daigrams-BIO's own diagrams) -- unlike that bucket's lossless-only, never-resize choice, a
+# reasonable resolution cap here is the right tradeoff: it keeps a raw phone-camera or PDF-page
+# screenshot from shipping multiple megabytes to every student who reads this paragraph.
+NCERT_FIGURE_MAX_DIMENSION = 1600
+# Validated strictly against this exact shape wherever a client-supplied path is trusted at all
+# (the signed-URL endpoint below) -- a hex uuid4, this prefix, this extension, nothing else; a
+# ".." or any other traversal attempt simply never matches and is rejected.
+_NCERT_FIGURE_PATH_RE = re.compile(r"^ncert-figures/[0-9a-f]{32}\.(?:webp|png)$")
+
+
+def _ncert_figure_path_safe(path) -> Optional[str]:
+    """The exact, validated NCERT_FIGURES_PREFIX-relative path, or None for anything else --
+    including a path outside this subfolder, a traversal attempt, or one naming any other
+    extension. The one gate the signed-URL endpoint trusts a caller-supplied path through."""
+    if not isinstance(path, str):
+        return None
+    return path if _NCERT_FIGURE_PATH_RE.fullmatch(path) else None
+
+
+def _ncert_autotrim_white_borders(img: Image.Image) -> Image.Image:
+    """Crops away a uniform near-white margin around the real content -- a structure/bond-line
+    drawing pasted from a PDF or slide often has one. The bounding box is computed from the
+    actual per-pixel difference against pure white, so anything non-white (the drawing itself) is
+    always kept whole; returns `img` completely unchanged if there's no such margin (the bbox
+    already covers the whole image) or the image is entirely blank (no bbox at all)."""
+    rgb = img.convert("RGB")
+    bg = Image.new("RGB", rgb.size, (255, 255, 255))
+    bbox = ImageChops.difference(rgb, bg).getbbox()
+    if not bbox or bbox == (0, 0, rgb.width, rgb.height):
+        return img
+    return img.crop(bbox)
+
+
+def _process_ncert_figure_sync(file_bytes: bytes, autotrim: bool):
+    """CPU-heavy PIL decode/validate/re-encode for one NCERT figure, run off the event loop via
+    asyncio.to_thread -- same (file_bytes, ext, media_type, error) shape _process_chat_image_sync
+    already returns, for the same reason (that asyncio.to_thread boundary). A fresh re-save
+    through Pillow never carries over EXIF/ICC metadata unless explicitly asked to (never is,
+    here) -- that alone is the "strip metadata" requirement; the longest side is capped at
+    NCERT_FIGURE_MAX_DIMENSION, a near-white border is optionally trimmed first (so the crop
+    itself doesn't throw off a later "is this basically square" kind of size decision), and the
+    result is WebP (lossless -- a line drawing's flat colors compress far better than PNG) unless
+    that somehow comes out larger than a re-optimized PNG (a real photograph, say), in which case
+    PNG is used instead."""
+    try:
+        img = Image.open(io.BytesIO(file_bytes))
+        img.load()
+    except Exception:
+        return None, None, None, "Only PNG or JPEG images can be uploaded"
+    fmt = (img.format or "").upper()
+    if fmt not in ("PNG", "JPEG"):
+        return None, None, None, "Only PNG or JPEG images can be uploaded"
+    try:
+        img = ImageOps.exif_transpose(img) or img
+    except Exception:
+        pass
+    if autotrim:
+        try:
+            img = _ncert_autotrim_white_borders(img)
+        except Exception:
+            pass
+    if max(img.size) > NCERT_FIGURE_MAX_DIMENSION:
+        img.thumbnail((NCERT_FIGURE_MAX_DIMENSION, NCERT_FIGURE_MAX_DIMENSION), Image.LANCZOS)
+    webp_out = io.BytesIO()
+    try:
+        img.save(webp_out, format="WEBP", lossless=True, quality=100, method=6)
+        webp_bytes = webp_out.getvalue()
+    except Exception:
+        webp_bytes = None
+    png_out = io.BytesIO()
+    img.convert("RGB" if img.mode not in ("RGBA", "LA") else "RGBA").save(png_out, format="PNG", optimize=True)
+    png_bytes = png_out.getvalue()
+    if webp_bytes and len(webp_bytes) <= len(png_bytes):
+        return webp_bytes, "webp", "image/webp", None
+    return png_bytes, "png", "image/png", None
+
+
+class NcertFigureUploadRequest(BaseModel):
+    data: str  # base64
+    autotrim: bool = False
+
+
+@app.post("/admin/ncert-figure-upload")
+async def admin_ncert_figure_upload(body: NcertFigureUploadRequest, _: None = Depends(verify_admin), __: None = Depends(rate_limit(20, 300, by="ip"))):
+    """Admin-only (verify_admin, never verify_admin_or_contractor_pdf -- CONTRACTOR_PDF_KEY must
+    not work here, same rule every other admin-ncert-content.html endpoint already follows),
+    rate-limited. Returns {"path": "ncert-figures/<hex>.<ext>"} -- the admin's own editor saves
+    that path into a "[[figure: <path> | <caption>]]" marker at the cursor (see
+    FormulaFormat.insertFigureMarker); this endpoint itself never touches any text or the
+    database, and the image is never logged, only its length."""
+    try:
+        image_bytes = base64.b64decode(body.data)
+    except Exception:
+        return {"error": "Could not decode image data."}
+    if len(image_bytes) > MAX_NCERT_FIGURE_BYTES:
+        return {"error": "Image too large (max 4 MB)."}
+    file_bytes, ext, media_type, error = await asyncio.to_thread(_process_ncert_figure_sync, image_bytes, bool(body.autotrim))
+    if error:
+        return {"error": error}
+    path = NCERT_FIGURES_PREFIX + uuid.uuid4().hex + "." + ext
+    result = await _store_chat_upload(path, file_bytes, media_type)
+    if result.get("error"):
+        print(f"NCERT FIGURE UPLOAD ERROR: storage write failed", flush=True)
+        return {"error": "Something went wrong saving this image. Try again."}
+    print(f"NCERT FIGURE UPLOAD: image_bytes={len(image_bytes)} stored_bytes={len(file_bytes)} ext={ext}", flush=True)
+    return {"path": path}
+
+
+class NcertFigureSignRequest(BaseModel):
+    paths: List[str]
+
+
+async def _ncert_figures_sign_core(paths: list) -> dict:
+    """Shared by the student-facing and admin-only sign endpoints below: every path is checked
+    against _ncert_figure_path_safe before it ever reaches Storage -- a path outside the
+    "ncert-figures/" subfolder, or any traversal attempt, is silently dropped (comes back null)
+    rather than signed. Reuses _sign_chat_upload_paths/CHAT_UPLOADS_BUCKET exactly as the upload
+    side above reuses _store_chat_upload -- the same private bucket, the same helper, both
+    directions."""
+    requested = list(dict.fromkeys(paths))[:CHAT_UPLOAD_SIGN_MAX_REFS]
+    safe_paths = {p: _ncert_figure_path_safe(p) for p in requested}
+    try:
+        signed = await _sign_chat_upload_paths([p for p in safe_paths.values() if p])
+    except Exception as e:
+        print(f"NCERT FIGURE SIGN ERROR: {e}", flush=True)
+        raise HTTPException(status_code=502, detail="Could not load figures")
+    now = time.time()
+    lifetimes = [signed[safe][1] - now for safe in safe_paths.values() if safe and safe in signed]
+    return {
+        "urls": {orig: signed[safe][0] if safe and safe in signed else None for orig, safe in safe_paths.items()},
+        "expires_in": int(min(lifetimes)) if lifetimes else CHAT_UPLOAD_URL_TTL_SECONDS,
+    }
+
+
+@app.post("/ncert-figures/sign")
+async def ncert_figures_sign(body: NcertFigureSignRequest, verified_user_id: str = Depends(_get_verified_user_id)):
+    """Login-required (any signed-in student, not admin-gated -- this is what lets a figure
+    actually render for whoever is reading the chapter): short-lived signed URLs for
+    "ncert-figures/..." paths. See admin_ncert_figure_sign below for the admin editor's own
+    preview -- deliberately a SEPARATE, verify_admin-gated route rather than this one also
+    accepting an admin key: that would mean checking an arbitrary caller-supplied x-admin-key
+    with no rate limit/lockout at all (verify_admin's own _admin_login_attempts machinery is what
+    normally protects ADMIN_PASSWORD from being brute-forced), and this endpoint otherwise has no
+    such protection."""
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    await _check_user_rate("ncert-figure-sign", verified_user_id, CHAT_UPLOAD_SIGN_LIMIT)
+    return await _ncert_figures_sign_core(body.paths)
+
+
+@app.post("/admin/ncert-figure-sign")
+async def admin_ncert_figure_sign(body: NcertFigureSignRequest, _: None = Depends(verify_admin), __: None = Depends(rate_limit(60, 60, by="ip"))):
+    """The admin editor's own live preview (point 8 of this feature) needs to show a saved
+    figure too, but the admin has no Supabase user session to pass _get_verified_user_id --
+    admin-only (verify_admin, never the contractor key), same path-safety core as the student
+    route above."""
+    return await _ncert_figures_sign_core(body.paths)
+
 # Student-submitted chat image attachments -- previously never persisted at all: the message
 # object saved to chats.messages only ever carried {role, text}, so an attached image displayed
 # fine for the live session (rendered straight from in-memory base64) but vanished on the next
@@ -21549,11 +21937,10 @@ def _ncert_formula_render_ring(ring_info: dict) -> str:
     name if the model could read them, with the whole thing wrapped in "[?...?]" so Insert stays
     blocked until the admin checks it against the book -- fkImgUpdateInsertState in
     admin-ncert-content.html already gates Insert on any "[?...?]" span, so nothing further is
-    needed there for this to work. No "insert figure placeholder" button here or for a true
-    FIGURE result either -- this editor has no existing image/figure-placeholder convention to
-    reuse (fkInsertFigureLine/FK_FIGURE_LINE_LABEL is a different feature, multi-panel prose
-    labels, not an image-location marker), so per the task's own stated fallback this is
-    message-only."""
+    needed there for this to work. This reason text is also this dialog's own "Save as figure"
+    caption guess (fkFigureCaptionGuess) -- not the same thing as fkInsertFigureLine/
+    FK_FIGURE_LINE_LABEL, a different, older feature for multi-panel prose labels, never an
+    image-location marker."""
     ring_info = ring_info or {}
     parts = [str(ring_info[k]) for k in ("name", "molecular_formula", "condensed_formula") if ring_info.get(k)]
     info = " ".join(parts)

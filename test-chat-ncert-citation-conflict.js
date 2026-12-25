@@ -41,6 +41,10 @@ const escapeHtmlBlock = extractBlock(
 
 const exportNames = ['extractAnswerMeta', 'renderNcertSectionsCardHtml', 'getActiveNcertQuotes', 'escapeHtml', 'stripLeadingAnswerLabel', 'buildPyqSearchQuery'];
 const sandbox = {
+  // renderNcertFiguresHtml is a real function elsewhere in chat.html (see
+  // test-chat-ncert-figures.js for its own tests) -- stubbed as a no-op here since this file's
+  // own fixtures carry no figures_above/figures_below and this file's tests aren't about figures.
+  renderNcertFiguresHtml() { return ''; },
   // Minimal createElement('div') stub for escapeHtml's textContent->innerHTML round trip --
   // mirrors real browser/DOM behavior for the three entities a text node's innerHTML actually
   // escapes (&, <, >); none of this test's fixtures need attribute-context quote-escaping fidelity.

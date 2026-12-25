@@ -1462,6 +1462,20 @@
     .ncert-struct-block { font-family: 'Cascadia Mono', 'Consolas', 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace; line-height: 1.25; white-space: nowrap; margin: 4px 0; }
     .ncert-struct-row { white-space: nowrap; }
     .ncert-struct-char { display: inline-block; width: 1ch; text-align: center; }
+    /* A saved NCERT figure ("[[figure: <path> | <caption>]]"), shown stacked full-width right
+       next to its paragraph by default -- see renderNcertFiguresHtml/hydrateNcertFigureImages.
+       Always a WHITE background, deliberately NOT theme-aware: a structure/bond-line drawing is
+       drawn on a white page, so dark mode must never invert it (a transparent PNG would otherwise
+       disappear into the card's own dark tint). Rounded + a hairline border reads as "this is a
+       pasted-in picture", same family as .chat-img-unavailable below. */
+    .ncert-figure-group { margin: 8px 0; display: flex; flex-direction: column; gap: 8px; }
+    .ncert-figure-block { background: #fff; border: 1px solid rgba(0,0,0,0.08); border-radius: 10px; padding: 8px; }
+    .ncert-figure-img { display: block; width: 100%; height: auto; border-radius: 6px; cursor: zoom-in; }
+    .ncert-figure-caption { margin-top: 5px; font-size: 11.5px; color: #6b6b6b; line-height: 1.4; }
+    /* Same shape as .chat-img-unavailable (a student's own attachment gone missing) -- here the
+       figure's own caption fills the box instead of a generic "not available" string, since it's
+       always known up front and is more useful than nothing. */
+    .ncert-figure-fallback { background: #fff; border: 1px solid rgba(0,0,0,0.08); border-radius: 10px; padding: 10px 12px; color: #6b6b6b; font-size: 12.5px; font-style: italic; }
     /* Scoped to .message-bubble.ai so the same wrapper class parseWithMath() also produces for
        the PYQ-modal solve box (a different container, not an answer bubble) is unaffected --
        this rule simply doesn't match there, no JS-side conditional needed. .message-bubble.user
@@ -3917,6 +3931,108 @@ let selectedImages = [];
       resolveChatUpload(ref).then(url => { if (url) img.src = url; else giveUp(); });
     }
 
+    // ---------- NCERT figure images (shown automatically with "From NCERT" quotes) ----------
+    // Each shown quote from server.py's _verify_ncert_quotes may carry figures_above/figures_below
+    // ({path, caption}, already deduplicated across the whole card server-side -- see
+    // _ncert_dedupe_card_figures) -- the association rule itself (which paragraph a figure
+    // belongs to) is entirely a server decision; this side just renders whatever it's handed.
+    // Signing is the exact same batched/cached/retry-on-error shape as resolveChatUpload/
+    // setChatUploadImage just above, against /ncert-figures/sign instead -- a figure's own `path`
+    // is always a bare "ncert-figures/<hex>.<ext>" key, so there's no ref-format sniff needed.
+    const ncertFigureUrlCache = new Map(); // path -> { url, expiresAt }
+    let ncertFigureSignQueue = new Map();  // path -> [resolve, ...], sent with the next batch
+    let ncertFigureSignFlushTimer = null;
+
+    function resolveNcertFigureUrl(path, force) {
+      const hit = ncertFigureUrlCache.get(path);
+      if (!force && hit && hit.expiresAt - Date.now() > 5 * 60 * 1000) return Promise.resolve(hit.url);
+      return new Promise(resolve => {
+        if (!ncertFigureSignQueue.has(path)) ncertFigureSignQueue.set(path, []);
+        ncertFigureSignQueue.get(path).push(resolve);
+        if (!ncertFigureSignFlushTimer) ncertFigureSignFlushTimer = setTimeout(flushNcertFigureSignQueue, 0);
+      });
+    }
+
+    async function flushNcertFigureSignQueue() {
+      const batch = ncertFigureSignQueue;
+      ncertFigureSignQueue = new Map();
+      ncertFigureSignFlushTimer = null;
+      const paths = [...batch.keys()];
+      const signed = {};
+      try {
+        const { data: { session } } = await client.auth.getSession();
+        if (session) {
+          for (let i = 0; i < paths.length; i += 100) {
+            const res = await fetch(`${API_BASE}/ncert-figures/sign`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
+              body: JSON.stringify({ paths: paths.slice(i, i + 100) })
+            });
+            if (!res.ok) break;
+            const json = await res.json();
+            const expiresAt = Date.now() + (json.expires_in || 0) * 1000;
+            Object.entries(json.urls || {}).forEach(([path, url]) => {
+              if (!url) return;
+              signed[path] = url;
+              ncertFigureUrlCache.set(path, { url, expiresAt });
+            });
+          }
+        }
+      } catch (e) {
+        // network error -- every waiter below just gets null, same fallback as a missing file
+      }
+      batch.forEach((waiters, path) => waiters.forEach(resolve => resolve(signed[path] || null)));
+    }
+
+    // One figure as a stacked, full-width block: a rounded, always-white container (see this
+    // class's own CSS comment for why dark mode never inverts it), lazy-loaded but visible with
+    // no click needed, caption as both the <img> alt text and a small line underneath. The <img>
+    // itself is left without a real src here -- data-ncert-figure-path carries the path instead,
+    // resolved once this HTML actually lands in the DOM (see hydrateNcertFigureImages), the same
+    // two-phase shape setChatUploadImage already uses for a student's own attachments.
+    function renderNcertFigureHtml(fig) {
+      const path = fig && fig.path ? String(fig.path) : '';
+      if (!path) return '';
+      const safeCaption = escapeHtml(fig.caption ? String(fig.caption) : '');
+      return `<div class="ncert-figure-block">` +
+        `<img class="ncert-figure-img" data-ncert-figure-path="${escapeHtml(path)}" alt="${safeCaption}" loading="lazy" onclick="if(this.src) showImageLightbox(this.src)">` +
+        (safeCaption ? `<div class="ncert-figure-caption">${safeCaption}</div>` : '') +
+        `</div>`;
+    }
+
+    function renderNcertFiguresHtml(figures) {
+      if (!figures || !figures.length) return '';
+      return `<div class="ncert-figure-group">${figures.map(renderNcertFigureHtml).join('')}</div>`;
+    }
+
+    // Resolves every data-ncert-figure-path <img> inside `container` (batched via
+    // resolveNcertFigureUrl above) -- one retry on load error (the URL may have expired while the
+    // tab sat open), then falls back to a caption-only box, same "retry once, then give up"
+    // pattern as setChatUploadImage, just with the figure's own caption filling the box instead
+    // of a generic "not available" string (always known up front, so always more useful).
+    function hydrateNcertFigureImages(container) {
+      if (!container || !container.querySelectorAll) return;
+      container.querySelectorAll('img[data-ncert-figure-path]').forEach(img => {
+        const path = img.getAttribute('data-ncert-figure-path');
+        let retried = false;
+        const giveUp = () => {
+          img.onerror = null;
+          const box = document.createElement('div');
+          box.className = 'ncert-figure-fallback';
+          box.textContent = img.alt || 'Figure not available';
+          img.replaceWith(box);
+        };
+        img.onerror = async () => {
+          if (retried) return giveUp();
+          retried = true;
+          const fresh = await resolveNcertFigureUrl(path, true);
+          if (fresh && fresh !== img.src) img.src = fresh;
+          else giveUp();
+        };
+        resolveNcertFigureUrl(path).then(url => { if (url) img.src = url; else giveUp(); });
+      });
+    }
+
     // Fetches an attachment URL and resolves it to a base64 data-URL body (no MIME prefix) --
     // shared by both the image and PDF fallback paths below, which only differ in what they do with
     // the decoded result. Throws on an HTTP error rather than base64-ing Storage's JSON error body
@@ -5035,12 +5151,17 @@ let selectedImages = [];
     function renderNcertSectionsCardHtml(quotes) {
       if (!quotes || !quotes.length) return '';
       // A quote containing a structure diagram skips the curly-quote decoration -- "&ldquo;...&rdquo;"
-      // around a multi-line monospace grid reads as quoted prose, which this isn't.
+      // around a multi-line monospace grid reads as quoted prose, which this isn't. Figures the
+      // paragraph is associated with (server-computed, already deduplicated across the whole
+      // card -- see server.py's _ncert_dedupe_card_figures) render directly above/below it, open
+      // by default, exactly the "comes with its text automatically" requirement this feature is
+      // for.
       const quoteHtml = q => {
         const body = renderNcertQuoteBodyHtml(q.quote || '');
-        return body.hasStruct
+        const quoteBlock = body.hasStruct
           ? `<div class="ncert-sections-card-quote">${body.html}</div>`
           : `<div class="ncert-sections-card-quote">&ldquo;${body.html}&rdquo;</div>`;
+        return renderNcertFiguresHtml(q.figures_above) + quoteBlock + renderNcertFiguresHtml(q.figures_below);
       };
       const citationHtml = c => `<div class="ncert-sections-card-citation">${escapeHtml(c)}</div>`;
       // Groups consecutive quotes sharing the same citation so the source shows once above the
@@ -8253,6 +8374,7 @@ let selectedImages = [];
         // future rule that DOES target .bubble-text (or a future diff-based partial re-render)
         // can't silently apply to only some of fresh/retry/reload/version-switch and not others.
         bubble.innerHTML = '<div class="bubble-text">' + metaHtml + parseWithMath(cleanText) + renderNcertSectionsCardHtml(activeNcertQuotes) + '</div>';
+        hydrateNcertFigureImages(bubble);
         renderMermaidBlocksIn(bubble);
 
         // Restores a diagram that was auto-embedded live, saved onto the message (see
@@ -8924,6 +9046,7 @@ function plainTextFromMarkdown(text) {
         // Same .bubble-text wrapper as every other render path now uses -- see addMessageRow's
         // identical change for the full reasoning.
         bubble.innerHTML = '<div class="bubble-text">' + metaHtml + parseWithMath(cleanText) + renderNcertSectionsCardHtml(v.ncertQuotes) + '</div>';
+        hydrateNcertFigureImages(bubble);
         renderMermaidBlocksIn(bubble);
         if (v.diagram) insertAutoEmbedDiagram(bubble, bubble.firstChild, v.diagram);
 
@@ -12613,6 +12736,7 @@ function plainTextFromMarkdown(text) {
         // so it never reaches aiMsg.text/newVersion.text below and so never gets saved.
         const cappedNoticeHtml = answerWasCapped ? `<div class="capped-notice">${escapeHtml(t('chat', 'answerCapped'))}</div>` : '';
         textArea.innerHTML = metaHtml + parseWithMath(cleanFullText) + renderNcertSectionsCardHtml(newNcertSectionsQuotes) + cappedNoticeHtml;
+        hydrateNcertFigureImages(textArea);
         await renderMermaidBlocksIn(textArea);
 
         // diagramPrefetch/isAutoEmbed were already resolved (and, if matched, already embedded

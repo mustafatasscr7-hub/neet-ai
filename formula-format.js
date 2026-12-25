@@ -355,15 +355,39 @@ function ffNormalizeDegree(text, acc) {
 // ffConvertFractions and ffCheckSectionIssues to carve this region out completely, and
 // ffRenderRunsHtml/ffRenderStructBlockHtml for how it gets displayed (a dedicated per-character
 // fixed-width grid, immune to any particular font's own Unicode-subscript glyph metrics).
+//
+// ---------------- Figure markers ("[[figure: <path> | <caption>]]") ----------------
+// A saved figure image (a diagram the formula-from-image dialog couldn't turn into text, or any
+// pasted image saved manually -- see admin-ncert-content.html's own "Save as figure") is a single
+// stored line of the exact shape "[[figure: <storage path> | <caption>]]" -- "[[figure:" is
+// distinct from "[[struct]]" (so the two never collide despite both starting "[["), and the "|"
+// here is never confused with this file's own " | " table-row convention because
+// ffParsePreview recognizes a figure-marker LINE before it ever checks for a table line (see its
+// own scan below) -- the line is consumed whole, as its own block, so the " | " inside it never
+// reaches the table-detection code at all. The caption must not itself contain "]]" (the one
+// syntactic rule that keeps the line's own end unambiguous); admin-ncert-content.html's own save
+// dialog enforces that when it builds the line. ffInsertFigureMarker below is the one place that
+// ever builds the stored line + its surrounding blank lines; everything else here (Chapter check,
+// ffFormatText/ffTidyEquations/ffConvertFractions, the live preview) only ever reads one back.
+var FF_FIGURE_MARKER_RE = /^\[\[figure:[ \t]*(.*?)[ \t]*\|[ \t]*(.*?)[ \t]*\]\][ \t]*$/i;
+// A line that starts the right way ("[[figure:") but doesn't fully match the shape above (no "|",
+// or no closing "]]") -- used only by the Chapter check, to flag it as malformed rather than
+// silently leaving a broken marker that never renders as a figure at all.
+var FF_FIGURE_MARKER_OPEN_RE = /^\[\[figure:/i;
+
 // Every "[[struct]]...[[/struct]]" span's absolute [start, end) character range across the whole
-// (possibly multi-line) text -- used by ffCheckSectionIssues, to blanket-exclude anything it would
-// otherwise flag inside one (a bond's lone "/", a one-character atom-label line, the padding
-// spaces that keep columns aligned...), and by ffSplitStructBlocks below. An unclosed "[[struct]]"
-// (no matching "[[/struct]]" anywhere after it) still protects everything through the end of the
-// text -- the same permissive "never half-guess" choice ffParsePreview's own struct-block scan
-// makes, rather than leaving a malformed block's own content to be flagged as if it were ordinary
-// prose. Scanned manually (not a single regex) specifically so that unclosed case is natural to
-// express, rather than fighting a lazy-vs-greedy quantifier for it.
+// (possibly multi-line) text, PLUS every well-formed "[[figure: ... | ...]]" marker LINE's own
+// span -- used by ffCheckSectionIssues, to blanket-exclude anything it would otherwise flag inside
+// one (a bond's lone "/", a one-character atom-label line, the padding spaces that keep columns
+// aligned, a figure caption that happens to contain a bare "/" or a double space...), and by
+// ffSplitStructBlocks below. An unclosed "[[struct]]" (no matching "[[/struct]]" anywhere after
+// it) still protects everything through the end of the text -- the same permissive "never
+// half-guess" choice ffParsePreview's own struct-block scan makes, rather than leaving a malformed
+// block's own content to be flagged as if it were ordinary prose. A MALFORMED figure marker line
+// is deliberately NOT included here -- the Chapter check's own malformed_figure_marker check is
+// exactly what should still fire on it. Struct blocks scanned manually (not a single regex)
+// specifically so the unclosed case is natural to express, rather than fighting a lazy-vs-greedy
+// quantifier for it.
 function ffFindStructBlockSpans(text) {
   var spans = [], searchFrom = 0, openIdx;
   while ((openIdx = text.indexOf('[[struct]]', searchFrom)) !== -1) {
@@ -372,11 +396,20 @@ function ffFindStructBlockSpans(text) {
     spans.push([openIdx, end]);
     searchFrom = end;
   }
+  var lineStart = 0;
+  text.split('\n').forEach(function (line) {
+    if (FF_FIGURE_MARKER_RE.test(line)) spans.push([lineStart, lineStart + line.length]);
+    lineStart += line.length + 1;
+  });
+  spans.sort(function (a, b) { return a[0] - b[0]; });
   return spans;
 }
 
 // Splits `text` into alternating [outsideStruct, structBlock, outsideStruct, ...] -- same shape
-// as ffSplitMathSpans/ffSplitQuotedSpans below, just for this one additive block convention.
+// as ffSplitMathSpans/ffSplitQuotedSpans below, just for this one additive block convention. The
+// "struct" field name predates figure markers but is kept as-is (ffFindStructBlockSpans itself
+// already covers both) rather than renamed everywhere that reads it -- both are "a block this
+// pass must never touch," which is the only thing any caller of this function actually branches on.
 function ffSplitStructBlocks(text) {
   var spans = ffFindStructBlockSpans(text);
   var parts = [], last = 0;
@@ -390,12 +423,13 @@ function ffSplitStructBlocks(text) {
 }
 
 // True when `pos` (a textarea caret offset into the FULL field value `text`) sits inside a
-// "[[struct]]...[[/struct]]" span -- used by admin-ncert-content.html's own Smart typing trigger
-// (fkSmartTypingApplyAt) to skip the transform entirely while editing inside one, since Smart
-// typing's own transform function only ever sees a small cursor-local text window (by design, for
-// O(1) performance regardless of document length -- see ffSmartTypingTransform's own header) and
-// so has no way to know on its own whether that window sits inside a struct block; this check
-// needs the FULL field value instead, which only the caller has.
+// "[[struct]]...[[/struct]]" span OR a "[[figure: ... | ...]]" marker line -- used by
+// admin-ncert-content.html's own Smart typing trigger (fkSmartTypingApplyAt) to skip the
+// transform entirely while editing inside one, since Smart typing's own transform function only
+// ever sees a small cursor-local text window (by design, for O(1) performance regardless of
+// document length -- see ffSmartTypingTransform's own header) and so has no way to know on its
+// own whether that window sits inside a protected block; this check needs the FULL field value
+// instead, which only the caller has.
 function ffIsInsideStructBlock(text, pos) {
   return ffFindStructBlockSpans(text).some(function (sp) { return pos >= sp[0] && pos < sp[1]; });
 }
@@ -487,6 +521,95 @@ function ffToggleScript(text, map, revMap) {
 function ffToggleSub(text) { return ffToggleScript(text, FF_SUB_DIGIT_MAP, FF_SUB_REV_MAP); }
 function ffToggleSup(text) { return ffToggleScript(text, FF_SUP_DIGIT_MAP, FF_SUP_REV_MAP); }
 
+// Builds the literal stored "[[figure: <path> | <caption>]]" line -- the one place this marker's
+// own text shape is assembled, so admin-ncert-content.html's save dialog never has to know the
+// syntax itself, only call this. `caption` is trimmed and has any "]]" removed first (the one
+// thing that would make the line unparsable) -- the admin's own save dialog separately refuses to
+// save with a caption containing "]]" at all rather than silently mangling it, but this is the
+// defensive floor either way.
+function ffBuildFigureMarkerLine(path, caption) {
+  var safeCaption = String(caption == null ? '' : caption).replace(/\]\]/g, '').trim();
+  return '[[figure: ' + String(path) + ' | ' + safeCaption + ']]';
+}
+
+// Inserts one figure marker line at `cursorPos` in `text`, with exactly one blank line on each
+// side -- splitting the paragraph the cursor sits in, if it sits in the middle of one, rather
+// than ever losing or reordering a character of it. See this file's own header on the marker
+// convention, and admin-ncert-content.html's "Save as figure" dialog for the one call site (which
+// always replaces the WHOLE field value in a single fkInsertAtCaret call with the result here, so
+// the entire operation -- however many lines it touches -- is one native undo step).
+//
+// Algorithm: find which line the cursor sits on and where in it. A blank line, or a cursor
+// exactly at that line's own start/end, needs no split at all -- the marker (with its own
+// blank-line padding) simply takes that line's place, or slots in right before/after it. A
+// cursor in the middle of real text splits that one line into two (trailing/leading horizontal
+// whitespace at the cut is trimmed, no other character is ever touched). Either way, a blank line
+// is added before/after the marker ONLY when the line it would sit next to isn't already blank
+// (and only when there IS a line on that side at all -- the very start/end of the whole text
+// needs no padding on that side) -- this is what keeps the result from ever ending up with two
+// blank lines in a row, matching the task's own "never creates more than one blank line in a row"
+// -- and ONLY in this local region: nothing elsewhere in the document is ever touched or
+// renumbered. Returns {text, cursorPos} -- cursorPos is where the caret should land afterward
+// (right after everything this just inserted).
+function ffInsertFigureMarker(text, cursorPos, markerLine) {
+  text = text == null ? '' : String(text);
+  cursorPos = Math.max(0, Math.min(cursorPos, text.length));
+  var lines = text.split('\n');
+
+  var offset = 0, cursorLine = 0, cursorCol = 0;
+  for (var i = 0; i < lines.length; i++) {
+    var lineLen = lines[i].length;
+    if (cursorPos <= offset + lineLen) { cursorLine = i; cursorCol = cursorPos - offset; break; }
+    offset += lineLen + 1;
+    cursorLine = i + 1; cursorCol = 0;
+  }
+
+  var line = lines[cursorLine] !== undefined ? lines[cursorLine] : '';
+  var isBlank = line.trim() === '';
+  var atStart = cursorCol <= 0;
+  var atEnd = cursorCol >= line.length;
+
+  var beforePart = null, afterPart = null;
+  if (!isBlank) {
+    if (atStart && !atEnd) {
+      var whole = line.replace(/^[ \t]+/, '');
+      afterPart = whole !== '' ? whole : null;
+    } else if (atEnd && !atStart) {
+      var wholeB = line.replace(/[ \t]+$/, '');
+      beforePart = wholeB !== '' ? wholeB : null;
+    } else if (!atStart && !atEnd) {
+      var b = line.slice(0, cursorCol).replace(/[ \t]+$/, '');
+      var a = line.slice(cursorCol).replace(/^[ \t]+/, '');
+      beforePart = b !== '' ? b : null;
+      afterPart = a !== '' ? a : null;
+    }
+    // atStart && atEnd (an empty, zero-length line that isn't blank-by-trim because there's
+    // simply nothing in it): falls through, both stay null, same treatment as a genuinely blank line.
+  }
+
+  var head = lines.slice(0, cursorLine);
+  var tail = lines.slice(cursorLine + 1);
+
+  var middle = [];
+  if (beforePart != null) middle.push(beforePart);
+
+  var nothingAbove = head.length === 0 && beforePart == null;
+  var aboveIsBlank = beforePart != null ? false : (head.length === 0 || head[head.length - 1].trim() === '');
+  if (!nothingAbove && !aboveIsBlank) middle.push('');
+
+  middle.push(markerLine);
+
+  var nothingBelow = tail.length === 0 && afterPart == null;
+  var belowIsBlank = afterPart != null ? false : (tail.length === 0 || tail[0].trim() === '');
+  if (!nothingBelow && !belowIsBlank) middle.push('');
+
+  if (afterPart != null) middle.push(afterPart);
+
+  var headAndMiddle = head.concat(middle);
+  var newCursorPos = headAndMiddle.join('\n').length + (tail.length > 0 ? 1 : 0);
+  return { text: headAndMiddle.concat(tail).join('\n'), cursorPos: newCursorPos };
+}
+
 var FF_ARROWS = ['\u2192', '\u2190', '\u2194', '\u21cc', '\u21c4', '\u2191', '\u2193'];
 var FF_SYMBOLS = ['\u00b0', '\u00b1', '\u00d7', '\u00f7', '\u2212', '\u00b7', '\u2264', '\u2265', '\u2248', '\u2260', '\u221d', '\u221e', '\u03bc', '\u00c5', '\u2030', '\u03b1', '\u03b2', '\u03b3', '\u03b4', '\u03c3', '\u03c0', '\u0394'];
 
@@ -548,16 +671,17 @@ function ffLooksLikeFractionOperand(line) {
 }
 
 // True for every line index from (and including) a "[[struct]]" marker line through (and
-// including) its matching "[[/struct]]" -- used only by ffConvertFractions below, which (unlike
-// every other struct-aware function here) works line-by-line rather than on the whole string, so
-// it needs this per-line form instead of ffFindStructBlockSpans' character-offset one. An
-// unclosed "[[struct]]" protects every line through the end of the text, the same permissive
-// "don't half-guess" choice ffParsePreview's own struct-block scan makes.
+// including) its matching "[[/struct]]", OR that is itself a well-formed "[[figure: ... | ...]]"
+// marker line -- used only by ffConvertFractions below, which (unlike every other protected-block-
+// aware function here) works line-by-line rather than on the whole string, so it needs this
+// per-line form instead of ffFindStructBlockSpans' character-offset one. An unclosed "[[struct]]"
+// protects every line through the end of the text, the same permissive "don't half-guess" choice
+// ffParsePreview's own struct-block scan makes.
 function ffStructLineMask(lines) {
   var mask = new Array(lines.length).fill(false), inStruct = false;
   for (var i = 0; i < lines.length; i++) {
     if (!inStruct && lines[i].trim() === '[[struct]]') inStruct = true;
-    mask[i] = inStruct;
+    mask[i] = inStruct || FF_FIGURE_MARKER_RE.test(lines[i]);
     if (inStruct && lines[i].trim() === '[[/struct]]') inStruct = false;
   }
   return mask;
@@ -830,17 +954,32 @@ function ffCheckSectionIssues(text) {
     if (FF_LONE_CHAR_LINE_RE.test(line.trim())) {
       issues.push({ type: 'lone_char_line', message: 'A single character stands alone on its own line', offset: offset, length: line.length });
     }
+    // Figure marker: the Chapter check deliberately warns on nothing else about this line (see
+    // this file's own figure-marker header) -- only an empty caption, or a line that starts like
+    // a figure marker but doesn't actually parse as one (missing "|", missing closing "]]"...).
+    var figMatch = FF_FIGURE_MARKER_RE.exec(line);
+    if (figMatch) {
+      if (!figMatch[2].trim()) {
+        issues.push({ type: 'empty_figure_caption', message: 'This figure has no caption', offset: offset, length: line.length });
+      }
+    } else if (FF_FIGURE_MARKER_OPEN_RE.test(line)) {
+      issues.push({ type: 'malformed_figure_marker', message: 'This figure marker is not in the expected "[[figure: path | caption]]" shape', offset: offset, length: line.length });
+    }
     offset += line.length + 1;
   }
 
-  // A "[[struct]]...[[/struct]]" block's own content is a precise character grid, never ordinary
-  // prose or a formula -- every one of the checks above would misfire inside it (a bond's lone
-  // "/", a single-character atom label on its own line, the padding spaces holding columns
-  // aligned...), so anything found there is dropped as a single blanket post-filter rather than
-  // threading a struct-aware guard through each individual check.
+  // A "[[struct]]...[[/struct]]" block's own content is a precise character grid, and a
+  // well-formed figure marker's own storage path is an opaque filename -- every OTHER check above
+  // would misfire inside either (a bond's lone "/", a single-character atom label on its own
+  // line, the padding spaces holding columns aligned, the "/" in "ncert-figures/<hex>.webp"...),
+  // so anything found there is dropped as a single blanket post-filter rather than threading a
+  // guard through each individual check. The figure marker's OWN two checks just above
+  // (empty_figure_caption/malformed_figure_marker) are deliberately exempt -- they are the one
+  // thing that's still allowed, and meant, to fire on a figure marker line itself.
   var structSpans = ffFindStructBlockSpans(text);
   if (structSpans.length) {
     issues = issues.filter(function (iss) {
+      if (iss.type === 'empty_figure_caption' || iss.type === 'malformed_figure_marker') return true;
       return !structSpans.some(function (sp) { return iss.offset >= sp[0] && iss.offset < sp[1]; });
     });
   }
@@ -1106,6 +1245,15 @@ function ffParsePreview(text) {
       blocks.push({ type: 'struct', content: structLines.join('\n') });
       continue;
     }
+    // A well-formed figure marker is its own block, checked BEFORE the table-line check below --
+    // its own "|" would otherwise read as a (bogus) single-column table row, since ffIsTableLine
+    // only ever looks for the literal substring " | " anywhere on the line.
+    var fm = FF_FIGURE_MARKER_RE.exec(lines[i]);
+    if (fm) {
+      blocks.push({ type: 'figure', path: fm[1], caption: fm[2] });
+      i++;
+      continue;
+    }
     if (ffIsTableLine(lines[i])) {
       var rows = [];
       while (i < lines.length && ffIsTableLine(lines[i])) {
@@ -1291,6 +1439,8 @@ var FormulaFormat = {
   renderRunsHtml: ffRenderRunsHtml,
   renderStructBlockHtml: ffRenderStructBlockHtml,
   isInsideStructBlock: ffIsInsideStructBlock,
+  buildFigureMarkerLine: ffBuildFigureMarkerLine,
+  insertFigureMarker: ffInsertFigureMarker,
   smartTypingTransform: ffSmartTypingTransform,
   ARROWS: FF_ARROWS,
   SYMBOLS: FF_SYMBOLS,
