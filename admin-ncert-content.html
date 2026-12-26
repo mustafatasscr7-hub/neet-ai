@@ -1864,12 +1864,21 @@
     return t ? t.split(/\s+/).length : 0;
   }
 
-  function renderFlagsBox(elId, flags) {
+  // `blocking` must match whatever this call site's own Save/Apply button actually does: true
+  // (default) only where that button is really disabled while flags exist -- the upload-preview
+  // Apply button (updateApplyButtonState: applyBtn.disabled = flags.length > 0). The loaded-
+  // chapter and manual-chapter editors' own Save all is never gated by flags (an edit there is
+  // written immediately either way) -- every caller for those must pass `false`, or the box wrongly
+  // tells the admin their change was rejected right next to a "Saved" message saying it was not.
+  function renderFlagsBox(elId, flags, blocking = true) {
     const el = document.getElementById(elId);
     if (!flags || !flags.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
     el.style.display = 'block';
-    el.innerHTML = 'Structural validation failed -- Apply/Save is disabled until this is fixed:<ul>' +
-      flags.map(f => `<li>${escapeHtml(f)}</li>`).join('') + '</ul>Edit a section below to fix it.';
+    el.innerHTML = (blocking
+      ? 'Structural validation failed -- Apply/Save is disabled until this is fixed:'
+      : 'This chapter has validation flag(s) below. It was still saved -- these never block Save all, fix them when convenient:'
+    ) + '<ul>' + flags.map(f => `<li>${escapeHtml(f)}</li>`).join('') + '</ul>' +
+      (blocking ? 'Edit a section below to fix it.' : '');
   }
 
   // Every section carries _dirty/_origHeading/_origText in every mode (chapter, manual, preview)
@@ -2232,6 +2241,10 @@
       renderFlagsBox('flagsBox', flags);
       updateApplyButtonState();
     } else if (state.mode.type === 'manual') {
+      // Unlike the loaded-chapter editor's Save all, manual Save (POST .../chapter/create) really
+      // does reject with an error when validate_sections flags anything -- see that endpoint's own
+      // comment -- so the default (blocking) wording is accurate here, just not yet enforced by a
+      // disabled button the way Apply's is.
       renderFlagsBox('manualFlagsBox', flags);
       saveManualDraft();
     }
@@ -2292,7 +2305,7 @@
       }
     });
 
-    renderFlagsBox('detailFlagsBox', data.flags || []);
+    renderFlagsBox('detailFlagsBox', data.flags || [], false); // Save all is never flag-gated
     renderEditableSectionsList(containerId);
     await loadChapters();
     renderDetailKeywordsRow(cls, subject, chapter);
@@ -2692,10 +2705,10 @@
       }
       refreshPreviewBanner();
     } else if (state.mode.type === 'manual') {
-      renderFlagsBox('manualFlagsBox', data.flags || []);
+      renderFlagsBox('manualFlagsBox', data.flags || []); // manual Save all really is flag-gated (see .../chapter/create)
       saveManualDraft();
     } else {
-      renderFlagsBox('detailFlagsBox', data.flags || []);
+      renderFlagsBox('detailFlagsBox', data.flags || [], false); // Save all is never flag-gated
       loadChapters();
     }
   }
@@ -3509,7 +3522,7 @@
 
   function renderChapterDetail(data, cls, subject, chapter) {
     renderEditableSections('detailSections', data.sections || [], { type: 'chapter', cls, subject, chapter });
-    renderFlagsBox('detailFlagsBox', data.flags || []);
+    renderFlagsBox('detailFlagsBox', data.flags || [], false); // Save all is never flag-gated
   }
 
   async function closeChapterDetail() {

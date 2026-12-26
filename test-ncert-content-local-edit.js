@@ -27,7 +27,7 @@ function extract(startMarker, endMarker) {
   return html.slice(startIdx, endIdx);
 }
 
-const wordCountSource = extract('  function wordCount(text) {', '  function renderFlagsBox(elId, flags) {');
+const wordCountSource = extract('  function wordCount(text) {', '  function renderFlagsBox(elId, flags, blocking = true) {');
 const editSource = extract(
   '  // ---------------- Preview-mode section edits: fully client-side ----------------',
   '  async function postSectionEdit(mode, action, index, heading, text) {',
