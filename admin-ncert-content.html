@@ -1865,12 +1865,44 @@
     return t ? t.split(/\s+/).length : 0;
   }
 
-  function renderFlagsBox(elId, flags) {
+  // `blocking` must match whatever this call site's own Save/Apply button actually does: true
+  // (default) only where that button is really disabled while flags exist -- the upload-preview
+  // Apply button (updateApplyButtonState: applyBtn.disabled = flags.length > 0). The loaded-
+  // chapter editor's own Save all is never gated by flags (an edit there is written immediately
+  // either way) -- its callers must pass `false`, or the box wrongly tells the admin their change
+  // was rejected right next to a "Saved" message saying it was not. The manual "New chapter"
+  // editor's Save all is still gated by every flag except short sections (see /chapter/create's
+  // own comment) -- its callers use renderManualFlagsBox below instead, so a too-short section
+  // never shows this "disabled" wording.
+  function renderFlagsBox(elId, flags, blocking = true) {
     const el = document.getElementById(elId);
     if (!flags || !flags.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
     el.style.display = 'block';
-    el.innerHTML = 'Structural validation failed -- Apply/Save is disabled until this is fixed:<ul>' +
-      flags.map(f => `<li>${escapeHtml(f)}</li>`).join('') + '</ul>Edit a section below to fix it.';
+    el.innerHTML = (blocking
+      ? 'Structural validation failed -- Apply/Save is disabled until this is fixed:'
+      : 'This chapter has validation flag(s) below. It was still saved -- these never block Save all, fix them when convenient:'
+    ) + '<ul>' + flags.map(f => `<li>${escapeHtml(f)}</li>`).join('') + '</ul>' +
+      (blocking ? 'Edit a section below to fix it.' : '');
+  }
+
+  // The manual "New chapter" editor's own flags box: short sections are a non-blocking warning
+  // (manual Save all still writes them -- see /chapter/create), every other flag still blocks the
+  // save exactly as it always did. `flags` must already have been computed with
+  // jsValidateSectionsLocal(sections, true) (short sections left out of it); `shortSections` is
+  // jsShortSectionHeadings(sections)'s own list, passed separately so both can show at once.
+  function renderManualFlagsBox(elId, flags, shortSections) {
+    const el = document.getElementById(elId);
+    const parts = [];
+    if (flags && flags.length) {
+      parts.push('Structural validation failed -- Apply/Save is disabled until this is fixed:<ul>' +
+        flags.map(f => `<li>${escapeHtml(f)}</li>`).join('') + '</ul>Edit a section below to fix it.');
+    }
+    if (shortSections && shortSections.length) {
+      parts.push(`Warning: section(s) under ${NCERT_MIN_SECTION_WORDS} words: ${escapeHtml(shortSections.join(', '))}. Fix them when convenient.`);
+    }
+    if (!parts.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+    el.style.display = 'block';
+    el.innerHTML = parts.join('<br><br>');
   }
 
   // Every section carries _dirty/_origHeading/_origText in every mode (chapter, manual, preview)
@@ -2225,15 +2257,23 @@
     if (dot) dot.style.display = 'none';
     if (statusEl) { statusEl.textContent = 'Saved.'; statusEl.className = 'edit-section-status success'; }
 
-    const flags = jsValidateSectionsLocal(state.sections.map(sec => ({ heading: sec.heading, text: sec.text })));
+    const plainSections = state.sections.map(sec => ({ heading: sec.heading, text: sec.text }));
     if (state.mode.type === 'preview' && currentPreview) {
+      const flags = jsValidateSectionsLocal(plainSections);
       currentPreview.sections = state.sections;
       currentPreview.flags = flags;
       saveDraft();
       renderFlagsBox('flagsBox', flags);
       updateApplyButtonState();
     } else if (state.mode.type === 'manual') {
-      renderFlagsBox('manualFlagsBox', flags);
+      // Unlike the loaded-chapter editor's Save all, manual Save (POST .../chapter/create) really
+      // does reject with an error when validate_sections flags anything other than short sections
+      // -- see that endpoint's own comment -- so renderManualFlagsBox still shows the blocking
+      // wording for those, not yet enforced by a disabled button the way Apply's is; short
+      // sections show as a separate warning instead, matching what Save all will actually do.
+      const flags = jsValidateSectionsLocal(plainSections, true);
+      const shortSections = jsShortSectionHeadings(plainSections);
+      renderManualFlagsBox('manualFlagsBox', flags, shortSections);
       saveManualDraft();
     }
   }
@@ -2293,7 +2333,7 @@
       }
     });
 
-    renderFlagsBox('detailFlagsBox', data.flags || []);
+    renderFlagsBox('detailFlagsBox', data.flags || [], false); // Save all is never flag-gated
     renderEditableSectionsList(containerId);
     await loadChapters();
     renderDetailKeywordsRow(cls, subject, chapter);
@@ -2511,7 +2551,17 @@
     return 0;
   }
 
-  function jsValidateSectionsLocal(sections) {
+  // Headings of non-empty sections under NCERT_MIN_SECTION_WORDS words -- mirrors
+  // ncert_ingest_core.py's short_section_headings exactly, pulled out for the same reason: the
+  // manual editor treats this one check as a warning, not a block (see jsValidateSectionsLocal's
+  // shortSectionsWarnOnly param), and needs the same list to build that warning's text.
+  function jsShortSectionHeadings(sections) {
+    return sections
+      .filter(s => (s.text || '').trim() && wordCount(s.text) < NCERT_MIN_SECTION_WORDS)
+      .map(s => s.heading || '(no heading)');
+  }
+
+  function jsValidateSectionsLocal(sections, shortSectionsWarnOnly) {
     const flags = [];
     if (sections.length < NCERT_MIN_HEADINGS) {
       flags.push(`only ${sections.length} heading(s) found (minimum ${NCERT_MIN_HEADINGS})`);
@@ -2520,10 +2570,10 @@
     const empty = sections.filter(s => !(s.text || '').trim()).map(s => s.heading || '(no heading)');
     if (empty.length) flags.push('empty section(s): ' + empty.join(', '));
 
-    const tooShort = sections
-      .filter(s => (s.text || '').trim() && wordCount(s.text) < NCERT_MIN_SECTION_WORDS)
-      .map(s => s.heading || '(no heading)');
-    if (tooShort.length) flags.push(`section(s) under ${NCERT_MIN_SECTION_WORDS} words: ` + tooShort.join(', '));
+    if (!shortSectionsWarnOnly) {
+      const tooShort = jsShortSectionHeadings(sections);
+      if (tooShort.length) flags.push(`section(s) under ${NCERT_MIN_SECTION_WORDS} words: ` + tooShort.join(', '));
+    }
 
     const seen = new Set();
     const dupes = [];
@@ -2582,7 +2632,9 @@
   // or {error} -- so applyEditResult/runSectionAction/runInsertAction don't need to know which
   // path produced the result. Passes the full section objects through (not a stripped {heading,
   // text} copy) so _dirty/_origHeading/_origText survive a move/merge/delete alongside their row's
-  // content -- see recomputeDirtyTracking.
+  // content -- see recomputeDirtyTracking. In manual mode (never preview), flags leaves short
+  // sections out (shortSections carries them instead) -- applyEditResult's manual branch shows
+  // those as a warning, matching /chapter/create's own warn-only behavior.
   function runLocalSectionEdit(state, action, index, heading, text) {
     const current = state.sections.map(s => Object.assign({}, s));
     const [newSections, err] = jsApplySectionEditAction(current, action, index, heading, text);
@@ -2592,9 +2644,11 @@
     // and the localStorage draft only ever read heading/text themselves, but other code in this
     // page (e.g. restoreDraft's word count) still checks for these fields first.
     tracked.forEach((s, i) => { s.ordinal = i; s.word_count = wordCount(s.text); });
-    const flags = jsValidateSectionsLocal(tracked);
+    const warnOnly = state.mode?.type === 'manual';
+    const flags = jsValidateSectionsLocal(tracked, warnOnly);
+    const shortSections = warnOnly ? jsShortSectionHeadings(tracked) : [];
     const words = tracked.reduce((sum, s) => sum + wordCount(s.text), 0);
-    return { sections: tracked, flags, words, section_count: tracked.length };
+    return { sections: tracked, flags, shortSections, words, section_count: tracked.length };
   }
 
   async function postSectionEdit(mode, action, index, heading, text) {
@@ -2693,10 +2747,11 @@
       }
       refreshPreviewBanner();
     } else if (state.mode.type === 'manual') {
-      renderFlagsBox('manualFlagsBox', data.flags || []);
+      // manual Save all really is flag-gated (see .../chapter/create), except for short sections
+      renderManualFlagsBox('manualFlagsBox', data.flags || [], data.shortSections || []);
       saveManualDraft();
     } else {
-      renderFlagsBox('detailFlagsBox', data.flags || []);
+      renderFlagsBox('detailFlagsBox', data.flags || [], false); // Save all is never flag-gated
       loadChapters();
     }
   }
@@ -2884,7 +2939,8 @@
       return;
     }
 
-    const successMsg = `Saved "${data.chapter}" with ${data.section_count} section(s).`;
+    let successMsg = `Saved "${data.chapter}" with ${data.section_count} section(s).`;
+    if (data.warning) successMsg += ` Warning: ${data.warning}. Fix them when convenient.`;
     try { localStorage.removeItem(NCERT_MANUAL_DRAFT_KEY); } catch (e) { /* ignore */ }
     // initManualChapter rebuilds #manualSections' whole DOM subtree (a fresh single empty
     // section) -- freshStatusEl above is about to be detached, so the success message has to be
@@ -3510,7 +3566,7 @@
 
   function renderChapterDetail(data, cls, subject, chapter) {
     renderEditableSections('detailSections', data.sections || [], { type: 'chapter', cls, subject, chapter });
-    renderFlagsBox('detailFlagsBox', data.flags || []);
+    renderFlagsBox('detailFlagsBox', data.flags || [], false); // Save all is never flag-gated
   }
 
   async function closeChapterDetail() {

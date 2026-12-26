@@ -167,6 +167,73 @@ def test_too_few_sections_blocked_by_structural_validation():
     check("nothing was written", fake.table.rows == [], fake.table.rows)
 
 
+def test_short_section_warns_but_still_saves():
+    print("\n# A 1-word section is a warning now, not a block -- the chapter still saves")
+    tc, fake = setup()
+    sections = three_good_sections()
+    sections[1]["text"] = "Word"
+    res = create_chapter(tc, sections, chapter="Short Section Warn Chapter")
+    data = res.json()
+    check("no error", not data.get("error"), data)
+    check("3 sections written", data.get("section_count") == 3, data)
+    check("warning present", isinstance(data.get("warning"), str) and "under 3 words" in data["warning"], data)
+    check("warning names the short section's heading", sections[1]["heading"] in data["warning"], data)
+
+    rows = fake.table.get({"class": "eq.11", "subject": "eq.Biology", "chapter": "eq.Short Section Warn Chapter", "order": "ordinal"})
+    check("3 rows actually written, including the short one", len(rows) == 3, rows)
+    check("short section's text landed unchanged", rows[1]["text"] == "Word", rows)
+
+
+def test_two_word_section_also_warns_not_blocks():
+    print("\n# A 2-word section (still under MIN_SECTION_WORDS=3) also warns, never blocks")
+    tc, fake = setup()
+    sections = three_good_sections()
+    sections[0]["text"] = "Two words"
+    res = create_chapter(tc, sections, chapter="Two Word Warn Chapter")
+    data = res.json()
+    check("no error", not data.get("error"), data)
+    check("warning present", "under 3 words" in (data.get("warning") or ""), data)
+
+
+def test_zero_word_section_still_blocked():
+    print("\n# A genuinely empty (zero-word) section still blocks -- never just a warning")
+    tc, fake = setup()
+    sections = three_good_sections()
+    sections[2]["text"] = "   "
+    res = create_chapter(tc, sections, chapter="Zero Word Still Blocked Chapter")
+    data = res.json()
+    check("plain string error", isinstance(data.get("error"), str), data)
+    check("error mentions validation failure", "validation" in data["error"].lower(), data)
+    check("nothing was written", fake.table.rows == [], fake.table.rows)
+
+
+def test_other_flags_still_block_even_with_a_short_section_present():
+    print("\n# A duplicate heading still blocks even when a different section is merely short")
+    tc, fake = setup()
+    sections = three_good_sections()
+    sections[1]["text"] = "Word"  # short on its own, would only warn
+    sections[2]["heading"] = sections[0]["heading"]  # duplicate -- still blocks
+    res = create_chapter(tc, sections, chapter="Short Plus Duplicate Chapter")
+    data = res.json()
+    check("plain string error", isinstance(data.get("error"), str), data)
+    check("error mentions duplicate", "duplicate" in data["error"].lower(), data)
+    check("nothing was written", fake.table.rows == [], fake.table.rows)
+
+
+def test_overwrite_still_works_with_a_short_section_warning():
+    print("\n# Overwrite still replaces an existing chapter even with a short-section warning")
+    tc, fake = setup()
+    create_chapter(tc, three_good_sections(), chapter="Overwrite Warn Chapter")
+    sections = three_good_sections()
+    sections[0]["text"] = "Word"
+    res = create_chapter(tc, sections, chapter="Overwrite Warn Chapter", overwrite=True)
+    data = res.json()
+    check("no error", not data.get("error"), data)
+    check("warning present", "under 3 words" in (data.get("warning") or ""), data)
+    rows = fake.table.get({"class": "eq.11", "subject": "eq.Biology", "chapter": "eq.Overwrite Warn Chapter", "order": "ordinal"})
+    check("exactly 3 rows (replaced, not appended)", len(rows) == 3, rows)
+
+
 def test_duplicate_headings_blocked():
     print("\n# Two sections sharing the same heading fail validate_sections")
     tc, fake = setup()
@@ -247,6 +314,11 @@ def main():
     test_empty_heading_blocked()
     test_duplicate_ordinals_blocked()
     test_too_few_sections_blocked_by_structural_validation()
+    test_short_section_warns_but_still_saves()
+    test_two_word_section_also_warns_not_blocks()
+    test_zero_word_section_still_blocked()
+    test_other_flags_still_block_even_with_a_short_section_present()
+    test_overwrite_still_works_with_a_short_section_warning()
     test_duplicate_headings_blocked()
     test_empty_text_blocked()
     test_chapter_name_required()
