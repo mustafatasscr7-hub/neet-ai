@@ -518,8 +518,38 @@ function ffToggleScript(text, map, revMap) {
   if (hasConverted && !hasPlain) return ffMapChars(text, revMap);
   return ffMapChars(text, map);
 }
-function ffToggleSub(text) { return ffToggleScript(text, FF_SUB_DIGIT_MAP, FF_SUB_REV_MAP); }
-function ffToggleSup(text) { return ffToggleScript(text, FF_SUP_DIGIT_MAP, FF_SUP_REV_MAP); }
+// A selection containing only digits/+/- (or their already-converted Unicode subscript/
+// superscript form) can use a real Unicode glyph -- that's the only content a digit/sign has one
+// for. Anything else (a letter, a word, anything mixed) can't, and ffToggleSubSup below routes it
+// to the "_{...}"/"^{...}" marker instead (see this file's own "Subscript/superscript markers"
+// section for that marker's full header).
+function ffIsDigitSignScriptText(text, map, revMap) {
+  if (!text) return false;
+  for (var i = 0; i < text.length; i++) {
+    var c = text[i];
+    if (!map.hasOwnProperty(c) && !revMap.hasOwnProperty(c)) return false;
+  }
+  return true;
+}
+
+// Toggles a subscript/superscript on `text` (the admin's current selection): digit/+/- content
+// (or its already-converted Unicode form) keeps today's existing Unicode glyph swap
+// (ffToggleScript, unchanged); anything else -- a letter, a word, anything mixed, no length limit
+// -- is wrapped in, or unwrapped from, the "_{...}"/"^{...}" marker instead, since there is no
+// Unicode subscript/superscript glyph for a capital letter or any other non-digit content.
+// Unwraps ONLY when `text` is wrapped end to end in THIS SAME marker (clicking the same button
+// again on the just-inserted "_{A}"/"^{B}" toggles it back to "A"/"B", since fkTransformSelection's
+// caller re-selects the whole inserted result) -- any other text, including one already wrapped in
+// the OTHER marker, is wrapped afresh rather than guessed at.
+function ffToggleSubSup(text, markerChar, map, revMap) {
+  if (ffIsDigitSignScriptText(text, map, revMap)) return ffToggleScript(text, map, revMap);
+  var wrapRe = new RegExp('^\\' + markerChar + '\\{([^{}\\n]+)\\}$');
+  var m = wrapRe.exec(text);
+  if (m) return m[1];
+  return markerChar + '{' + text + '}';
+}
+function ffToggleSub(text) { return ffToggleSubSup(text, '_', FF_SUB_DIGIT_MAP, FF_SUB_REV_MAP); }
+function ffToggleSup(text) { return ffToggleSubSup(text, '^', FF_SUP_DIGIT_MAP, FF_SUP_REV_MAP); }
 
 // Builds the literal stored "[[figure: <path> | <caption>]]" line -- the one place this marker's
 // own text shape is assembled, so admin-ncert-content.html's save dialog never has to know the

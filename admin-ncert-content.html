@@ -293,7 +293,11 @@
   .fk-img-modal-title { font-size: 13px; font-weight: 600; color: #ececec; margin-bottom: 12px; }
   .fk-img-modal-body { display: flex; gap: 14px; }
   .fk-img-modal-col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
-  .fk-img-modal-col-label { font-size: 11px; color: #999; margin-bottom: 4px; }
+  .fk-img-modal-col-label { font-size: 11px; color: #999; margin-bottom: 4px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  /* "Keyboard" button, next to the Text column's own label -- see fkImgToggleKeyboard(). Same
+     blue-accent language as every other small action in this dialog (fk-chip-action, Sub/Sup). */
+  .fk-img-kb-btn { font-size: 11px; color: #4f8ef7; background: none; border: 1px solid #2a2a2a; border-radius: 6px; padding: 2px 8px; cursor: pointer; font-family: inherit; }
+  .fk-img-kb-btn:hover { border-color: #4f8ef7; }
   .fk-img-modal-image { flex: 1; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 8px; display: flex; align-items: center; justify-content: center; min-height: 220px; max-height: 360px; overflow: auto; }
   .fk-img-modal-image img { max-width: 100%; max-height: 340px; object-fit: contain; }
   .fk-img-modal-text { flex: 1; display: flex; }
@@ -316,6 +320,23 @@
   .fk-img-figure-caption-input { width: 100%; box-sizing: border-box; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 8px 10px; color: #ececec; font-size: 13px; font-family: inherit; outline: none; }
   .fk-img-figure-caption-input:focus { border-color: #4f8ef7; }
   .fk-img-figure-caption-hint { font-size: 11.5px; color: #777; margin-top: 6px; line-height: 1.4; }
+
+  /* The dialog's own pop-up Formula keyboard -- see fkImgOpenKeyboard()/fkImgCloseKeyboard(). A
+     SIBLING of fkImgOverlay in the body (never nested inside .fk-img-modal, which has its own
+     overflow:auto and would clip anything of its own that visually floats past its edges) and
+     position:fixed so it is never affected by that clipping regardless of where it sits in the
+     DOM, with a z-index above the dialog overlay's own 3000 -- it must always stack ABOVE the
+     dialog it floats over, never push or resize the Text/Preview columns, and the real stacked-
+     fraction/table-row keyboard renders ONLY inside this box (renderFormulaKeyboardPanel's own
+     `.fk-panel` display:none-until-.fk-open default is overridden below, since this box is its own
+     show/hide container and never relies on that class here). */
+  .fk-img-kb-popup { display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 3500; width: 460px; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); overflow: auto; background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 12px; box-shadow: 0 16px 40px rgba(0,0,0,0.6); font-family: 'Inter', sans-serif; }
+  .fk-img-kb-popup.open { display: block; }
+  .fk-img-kb-popup-header { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid #2a2a2a; font-size: 12px; font-weight: 600; color: #ececec; }
+  .fk-img-kb-popup-close { background: none; border: none; color: #999; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; font-family: inherit; }
+  .fk-img-kb-popup-close:hover { color: #ececec; }
+  .fk-img-kb-popup-body { padding: 10px 12px; }
+  .fk-img-kb-popup-body .fk-panel { display: block; border: none; padding: 0; margin: 0; }
 
   /* Tidy-all-sections + Chapter-check tools, shared by the loaded-chapter detail, the manual
      "New chapter" editor and the upload preview -- see renderSectionToolsBar() in script. */
@@ -372,7 +393,10 @@
         <div class="fk-img-modal-image"><img id="fkImgPreviewImg" alt="Pasted formula"/></div>
       </div>
       <div class="fk-img-modal-col">
-        <div class="fk-img-modal-col-label">Text</div>
+        <div class="fk-img-modal-col-label">
+          <span>Text</span>
+          <button type="button" class="fk-img-kb-btn" id="fkImgKbBtn" onmousedown="event.preventDefault()" onclick="fkImgToggleKeyboard()">Keyboard</button>
+        </div>
         <div class="fk-img-modal-text">
           <textarea id="fkImgTextInput" autocomplete="off" spellcheck="false" oninput="fkImgUpdatePreview()" onkeydown="fkImgTextKeydown(event)"></textarea>
         </div>
@@ -388,6 +412,7 @@
         <input type="checkbox" id="fkImgInsertAnyway" onchange="fkImgUpdateInsertState()"/> Insert anyway
       </label>
       <button type="button" class="action-btn" onclick="fkImgCancel()">Cancel</button>
+      <button type="button" class="action-btn" id="fkImgRereadBtn" onclick="fkImgReRead()">Re-read</button>
       <button type="button" class="action-btn" id="fkImgSaveFigureBtn" onclick="fkImgOpenFigureStep()" disabled>Save as figure</button>
       <button type="button" class="primary-btn" id="fkImgInsertBtn" onclick="fkImgConfirmInsert()" disabled>Insert</button>
     </div>
@@ -412,6 +437,19 @@
       </div>
     </div>
   </div>
+</div>
+
+<!-- The "Formula from image" dialog's own pop-up Formula keyboard -- a SIBLING of fkImgOverlay,
+     never nested inside .fk-img-modal, so this box's own position:fixed is never clipped by that
+     modal's overflow:auto -- see fkImgOpenKeyboard()/fkImgCloseKeyboard() and this box's own CSS
+     for why. Its body is filled with the exact same renderFormulaKeyboardPanel() markup the
+     editor's own inline keyboard uses, so Sub/Sup (and everything else) behave identically here. -->
+<div class="fk-img-kb-popup" id="fkImgKbPopup" role="dialog" aria-label="Formula keyboard">
+  <div class="fk-img-kb-popup-header">
+    <span>Formula keyboard</span>
+    <button type="button" class="fk-img-kb-popup-close" onmousedown="event.preventDefault()" onclick="fkImgCloseKeyboard()" aria-label="Close">&times;</button>
+  </div>
+  <div class="fk-img-kb-popup-body" id="fkImgKbPopupBody"></div>
 </div>
 
 <div id="dashboard">
@@ -768,8 +806,6 @@
   // existing assertions about the required character set keep meaning the same thing.
   const FK_SUB_DIGIT_MAP = FormulaFormat.SUB_DIGIT_MAP;
   const FK_SUP_DIGIT_MAP = FormulaFormat.SUP_DIGIT_MAP;
-  const FK_SUB_REV_MAP = Object.fromEntries(Object.entries(FK_SUB_DIGIT_MAP).map(([a, b]) => [b, a]));
-  const FK_SUP_REV_MAP = Object.fromEntries(Object.entries(FK_SUP_DIGIT_MAP).map(([a, b]) => [b, a]));
   const FK_ARROWS = FormulaFormat.ARROWS;
   // – here is an EN DASH (U+2013, a bond-line/range dash), distinct from the − MINUS SIGN already
   // in FormulaFormat.SYMBOLS -- both are kept since they mean different things (CH(R)–COOH's bond
@@ -779,19 +815,6 @@
   const FK_SYMBOLS = FormulaFormat.SYMBOLS.concat(['–', '(', ')', 'R']);
   const FK_COMMON_FORMULAS = ['H₂O', 'CO₂', 'O₂', 'N₂', 'NH₃', 'ATP', 'ADP', 'NAD⁺', 'NADH', 'NADP⁺', 'NADPH', 'C₆H₁₂O₆', 'Ca²⁺', 'Mg²⁺', 'Na⁺', 'K⁺', 'Cl⁻', 'PO₄³⁻', 'SO₄²⁻', 'HCO₃⁻', 'NO₃⁻'];
 
-  function fkMapChars(text, map) {
-    return Array.from(text).map(c => map[c] || c).join('');
-  }
-
-  // Sub/Sup buttons toggle a selection between plain and converted form: if it's already entirely
-  // in the target script (and has nothing left to convert), it converts back to plain.
-  function fkToggleScript(text, map, revMap) {
-    const chars = Array.from(text);
-    const hasPlain = chars.some(c => map.hasOwnProperty(c));
-    const hasConverted = chars.some(c => revMap.hasOwnProperty(c));
-    if (hasConverted && !hasPlain) return fkMapChars(text, revMap);
-    return fkMapChars(text, map);
-  }
 
   // The actual smart-detection engine (molecular formulas, ions/charges, isotopes, reaction
   // arrows, scientific notation/units -- see formula-format.js's own header for the full false-
@@ -996,12 +1019,18 @@
     el.setSelectionRange(start, start + result.length);
   }
 
+  // Digit/+/- selections still become a real Unicode subscript/superscript glyph; anything with a
+  // letter in it (or any other non-digit content) is wrapped in/out of the "_{...}"/"^{...}"
+  // marker instead -- see FormulaFormat.toggleSub/toggleSup's own header (ffToggleSubSup in
+  // formula-format.js) for the one shared implementation both this editor's own keyboard AND the
+  // "Formula from image" dialog's pop-up keyboard call through (same targetId-driven
+  // fkTransformSelection either way, so this needs no special-casing for which box it's bound to).
   function fkToggleSub(targetId) {
-    fkTransformSelection(targetId, t => fkToggleScript(t, FK_SUB_DIGIT_MAP, FK_SUB_REV_MAP));
+    fkTransformSelection(targetId, t => FormulaFormat.toggleSub(t));
   }
 
   function fkToggleSup(targetId) {
-    fkTransformSelection(targetId, t => fkToggleScript(t, FK_SUP_DIGIT_MAP, FK_SUP_REV_MAP));
+    fkTransformSelection(targetId, t => FormulaFormat.toggleSup(t));
   }
 
   // The smart "Format formula" action: runs on the current selection, or -- if nothing is
@@ -1217,6 +1246,7 @@
     document.getElementById('fkImgSaveFigureBtn').disabled = true;
     document.getElementById('fkImgFigureStep').style.display = 'none';
     document.getElementById('fkImgMainView').style.display = '';
+    fkImgCloseKeyboard();
     overlay.classList.add('open');
     fkImgUpdatePreview();
     const reader = new FileReader();
@@ -1233,10 +1263,26 @@
     reader.readAsDataURL(file);
   }
 
-  async function fkRunFormulaFromImage(base64) {
+  // Guards against overlapping reads (the initial automatic read and a manual Re-read, or two
+  // Re-read clicks) ever both writing into the same Text box at once.
+  let _fkImgReading = false;
+
+  // isReread=true (Re-read button, see fkImgReRead): the box keeps its CURRENT text/disabled
+  // state untouched while the request is in flight (never shows the "Reading image..." placeholder
+  // over the admin's own reviewed/edited text), and -- per this dialog's own spec -- is left
+  // completely alone on failure too, so a failed Re-read never loses what was already there.
+  // isReread=false (the first, automatic read right after a paste/drop): unchanged from before,
+  // since there is nothing meaningful in the box yet to preserve.
+  async function fkRunFormulaFromImage(base64, opts) {
+    const isReread = !!(opts && opts.isReread);
+    _fkImgReading = true;
     const textEl = document.getElementById('fkImgTextInput');
-    textEl.disabled = true;
-    textEl.value = 'Reading image...';
+    const rereadBtn = document.getElementById('fkImgRereadBtn');
+    if (rereadBtn) { rereadBtn.disabled = true; rereadBtn.textContent = isReread ? 'Re-reading…' : 'Re-read'; }
+    if (!isReread) {
+      textEl.disabled = true;
+      textEl.value = 'Reading image...';
+    }
     _fkImgCompletenessWarning = false;
     document.getElementById('fkImgNotice').style.display = 'none';
     fkImgUpdatePreview();
@@ -1250,17 +1296,20 @@
       data = await res.json().catch(() => ({}));
       if (!res.ok || data.error) {
         textEl.disabled = false;
-        textEl.value = '';
+        if (!isReread) textEl.value = '';
         fkImgShowNotice(data.error || 'Something went wrong reading this image. Try again.');
         fkImgUpdatePreview();
         return;
       }
     } catch (e) {
       textEl.disabled = false;
-      textEl.value = '';
+      if (!isReread) textEl.value = '';
       fkImgShowNotice('Could not reach the server. Try again.');
       fkImgUpdatePreview();
       return;
+    } finally {
+      _fkImgReading = false;
+      if (rereadBtn) { rereadBtn.disabled = false; rereadBtn.textContent = 'Re-read'; }
     }
     _fkImgLastData = data;
     // "kind" is new (older/mocked responses that only ever had {text, uncertain} are still read
@@ -1297,6 +1346,64 @@
     const notice = document.getElementById('fkImgNotice');
     notice.textContent = msg;
     notice.style.display = 'flex';
+  }
+
+  // Re-reads the SAME pasted image again (fresh reads, never a stale/cached result) without
+  // closing the dialog -- see fkRunFormulaFromImage's own isReread handling for the loading state
+  // and why a failure here leaves the box exactly as the admin left it. Guarded against firing
+  // with no image yet, or while a read (initial or another Re-read) is already in flight.
+  function fkImgReRead() {
+    if (_fkImgReading || !_fkImgState || !_fkImgState.imageBase64) return;
+    fkRunFormulaFromImage(_fkImgState.imageBase64, { isReread: true });
+  }
+
+  // ---------------- Dialog pop-up Formula keyboard ----------------
+  // Opens the SAME Formula keyboard (Sub/Sup, arrows, symbols, Greek, common formulas -- see
+  // renderFormulaKeyboardPanel in the Formula keyboard section above) as a floating pop-up over
+  // this dialog, bound to fkImgTextInput, instead of the inline panel every section box gets --
+  // see fkImgKbPopup's own CSS for why this needs to be a separate, position:fixed, higher-
+  // z-index box rather than that inline panel. Every button inside already uses
+  // onmousedown="event.preventDefault()" (the same convention the inline panel's own buttons use),
+  // so opening/using it never steals focus or the current selection away from fkImgTextInput.
+  let _fkImgKbOpen = false;
+
+  function fkImgToggleKeyboard() {
+    if (_fkImgKbOpen) fkImgCloseKeyboard();
+    else fkImgOpenKeyboard();
+  }
+
+  function fkImgOpenKeyboard() {
+    const popup = document.getElementById('fkImgKbPopup');
+    const body = document.getElementById('fkImgKbPopupBody');
+    if (!popup || !body) return;
+    body.innerHTML = renderFormulaKeyboardPanel('fkImgTextInput', 'full');
+    popup.classList.add('open');
+    _fkImgKbOpen = true;
+    // Capture phase, so Esc closes just the keyboard pop-up (stopped here) rather than also
+    // reaching fkImgTextInput's own keydown handler and closing the whole dialog underneath it.
+    document.addEventListener('mousedown', fkImgKbOutsideMousedown, true);
+    document.addEventListener('keydown', fkImgKbEscKeydown, true);
+  }
+
+  function fkImgCloseKeyboard() {
+    const popup = document.getElementById('fkImgKbPopup');
+    if (popup) popup.classList.remove('open');
+    _fkImgKbOpen = false;
+    document.removeEventListener('mousedown', fkImgKbOutsideMousedown, true);
+    document.removeEventListener('keydown', fkImgKbEscKeydown, true);
+  }
+
+  function fkImgKbOutsideMousedown(e) {
+    const popup = document.getElementById('fkImgKbPopup');
+    const btn = document.getElementById('fkImgKbBtn');
+    if (!popup || popup.contains(e.target) || (btn && btn.contains(e.target))) return;
+    fkImgCloseKeyboard();
+  }
+
+  function fkImgKbEscKeydown(e) {
+    if (e.key !== 'Escape') return;
+    e.stopPropagation();
+    fkImgCloseKeyboard();
   }
 
   // Mirrors renderPreviewBlocksHtml exactly, with one addition: a "[?...?]" uncertain span (see
@@ -1359,6 +1466,7 @@
 
   function fkImgCancel() {
     document.getElementById('fkImgOverlay').classList.remove('open');
+    fkImgCloseKeyboard();
     _fkImgState = null;
   }
 

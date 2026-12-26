@@ -97,6 +97,7 @@ function makeFkModule() {
   const wrapped = `(function() {\n${fkSource}\nreturn { FK_ARROWS, FK_SYMBOLS, FK_SUB_DIGIT_MAP, FK_SUP_DIGIT_MAP, ` +
     `fkFormatFormulaText, fkFormatSelection, fkPaste, fkUndoLast, fkSetAutoFormatPaste, fkAutoFormatPasteEnabled, fkInsert, fkInsertFigureLine, fkOpenPanel, fkTogglePanel, FK_FIGURE_LINE_LABEL, ` +
     `fkInsertFraction, fkFracClose, fkFracConfirm, fkFracUpdatePreview, fkFracFieldInput, fkFracFieldKeydown, fkKeydown, fkConvertFractionsSelection, fkTidySelection, ` +
+    `fkToggleSub, fkToggleSup, ` +
     `smartTypingEnabled, setSmartTypingEnabled, fkSmartTypingOnInput, fkSmartTypingApplyAt }; })()`;
   const mod = vm.runInContext(wrapped, sandbox, { filename: 'admin-ncert-content.html (extracted formula-keyboard block)' });
   return {
@@ -678,6 +679,61 @@ console.log('fkInsertFraction -- opens the Numerator/Denominator pop-up instead 
     const caretAfterBlock = structText.length - 1;
     fk.fkSmartTypingApplyAt(el, caretAfterBlock);
     assert.strictEqual(el.value, '[[struct]]\n CH3\n[[/struct]]\n(3 / 4) ', 'text outside the struct block must still convert as normal');
+  });
+}
+
+console.log('Sub/Sup toggle: digits keep the Unicode glyph, letters use "_{...}"/"^{...}" markers');
+{
+  test('a digit selection still becomes a real Unicode subscript (today\'s existing behavior, unchanged)', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'x2y', 1, 2); // "2" selected
+    fk.fkToggleSub('q');
+    assert.strictEqual(el.value, 'x\u2082y');
+  });
+  test('a charge-sign digit selection still becomes a real Unicode superscript (today\'s existing behavior, unchanged)', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'Ca2+ ion', 2, 4); // "2+" selected
+    fk.fkToggleSup('q');
+    assert.strictEqual(el.value, 'Ca\u00b2\u207a ion');
+  });
+  test('a single-letter selection becomes a "_{...}" marker, not left unchanged', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'nA is a mole fraction', 1, 2); // "A" selected
+    fk.fkToggleSub('q');
+    assert.strictEqual(el.value, 'n_{A} is a mole fraction');
+  });
+  test('clicking Sub again on the just-inserted "_{A}" (re-selected whole) toggles it back to "A"', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'nA is a mole fraction', 1, 2);
+    fk.fkToggleSub('q'); // -> "n_{A} is a mole fraction", selection covers "_{A}"
+    assert.strictEqual(el.value, 'n_{A} is a mole fraction');
+    fk.fkToggleSub('q'); // selection is still "_{A}" (fkTransformSelection re-selects the result)
+    assert.strictEqual(el.value, 'nA is a mole fraction');
+  });
+  test('Sup on a word-length selection wraps the whole thing, no character limit', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'kg EXPONENT', 3, 11); // "EXPONENT" selected
+    fk.fkToggleSup('q');
+    assert.strictEqual(el.value, 'kg ^{EXPONENT}');
+  });
+  test('a mixed letter+digit selection also uses the marker, not the Unicode digit path', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'xA2 ', 1, 3); // "A2" selected
+    fk.fkToggleSub('q');
+    assert.strictEqual(el.value, 'x_{A2} ');
+  });
+  test('a selection already wrapped in the OTHER marker is wrapped afresh, not unwrapped', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'x^{B}', 1, 5); // "^{B}" selected, Sub (not Sup) clicked
+    fk.fkToggleSub('q');
+    assert.strictEqual(el.value, 'x_{^{B}}');
+  });
+  test('with no selection, today\'s existing no-op-into-hint behavior is unchanged', () => {
+    const fk = makeFkModule();
+    const el = fk.registerField('q', 'plain text', 3, 3); // caret only, nothing selected
+    fk.registerHint('q');
+    fk.fkToggleSub('q');
+    assert.strictEqual(el.value, 'plain text', 'no selection must never insert a marker');
   });
 }
 

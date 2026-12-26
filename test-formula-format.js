@@ -202,6 +202,17 @@ console.log('Editing aids -- subscript/superscript toggle');
   test('toggleSub converts back to plain when already subscript', () => assert.strictEqual(FormulaFormat.toggleSub('₂'), '2'));
   test('toggleSup converts digits to superscript', () => assert.strictEqual(FormulaFormat.toggleSup('3+'), '³⁺'));
   test('toggleSup converts back to plain when already superscript', () => assert.strictEqual(FormulaFormat.toggleSup('³⁺'), '3+'));
+
+  // A letter (or anything else a Unicode digit glyph can't cover) has no subscript/superscript
+  // character to convert to -- it uses the "_{...}"/"^{...}" marker instead (see FF_MARKER_RE's
+  // own header in formula-format.js). admin-ncert-content.html's fkToggleSub/fkToggleSup call
+  // these same two functions directly, so this is also what the editor's own Sub/Sup buttons do.
+  test('toggleSub wraps a letter in the "_{...}" marker, never leaves it unchanged', () => assert.strictEqual(FormulaFormat.toggleSub('A'), '_{A}'));
+  test('toggleSub unwraps a selection already wrapped end-to-end in "_{...}"', () => assert.strictEqual(FormulaFormat.toggleSub('_{A}'), 'A'));
+  test('toggleSup wraps a word in the "^{...}" marker, no character limit', () => assert.strictEqual(FormulaFormat.toggleSup('EXPONENT'), '^{EXPONENT}'));
+  test('toggleSup unwraps a selection already wrapped end-to-end in "^{...}"', () => assert.strictEqual(FormulaFormat.toggleSup('^{EXPONENT}'), 'EXPONENT'));
+  test('a mixed letter+digit selection uses the marker, not the Unicode digit path', () => assert.strictEqual(FormulaFormat.toggleSub('A2'), '_{A2}'));
+  test('a selection wrapped in the OTHER marker is wrapped afresh by toggleSub, not unwrapped', () => assert.strictEqual(FormulaFormat.toggleSub('^{B}'), '_{^{B}}'));
 }
 
 console.log('Editing aids -- symbol/arrow tables required characters');
