@@ -21,7 +21,9 @@ import sys
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pytest
 import server
+from conftest import assert_no_new_check_failures
 from test_cost_fixes import fake_request
 from test_ncert_relevance import Harness, drain, ANSWER_WITH_CITATION
 
@@ -36,6 +38,20 @@ def check(label, condition, detail=""):
     else:
         _failed.append(label)
         print(f"  FAIL: {label}" + (f" -- {detail}" if detail else ""))
+
+
+@pytest.fixture(autouse=True)
+def _fail_pytest_on_check_failures():
+    """Every test_* function here is a plain function using check() above, not a bare assert --
+    under `python test_answer_quality_fixes.py` that's fine (the __main__ block below sums
+    _passed/_failed itself), but pytest has no way to see a check() failure: the test function
+    still returns normally, so pytest reports PASSED regardless of what check() recorded. This
+    autouse fixture is the only thing standing between that and pytest silently turning every
+    failure in this file green -- see conftest.py's own docstring, and how test_pyq_review_gate.py
+    and the other test_*.py files already wire the same helper onto their fixtures."""
+    before = len(_failed)
+    yield
+    assert_no_new_check_failures(_failed, before)
 
 
 class FakeResp:
@@ -143,6 +159,12 @@ def test_verified_numeric_returns_original_answer_on_verifier_failure():
 def test_safety_branch_examples_present_in_prompt():
     print("\n# B: the safety-check paragraph's own illustrative trigger/non-trigger examples are present")
     prompt = server.SYSTEM_PROMPT
+    # SYSTEM_PROMPT is a hand-wrapped triple-quoted string in server.py -- several of these
+    # illustrative examples happen to fall across a source line break (e.g. "...what do I\ndo"),
+    # a literal newline a model reads the same as a space in running prose. Checking against the
+    # raw string made this an exact-substring test of the editor's line width, not of the prompt's
+    # actual content -- collapse runs of whitespace first so a mid-phrase line wrap doesn't fail it.
+    normalized_prompt = " ".join(prompt.split())
     must_trigger = [
         "I have had chest pain for an hour",
         "my friend took a lot of pills, what do I do",
@@ -161,12 +183,15 @@ def test_safety_branch_examples_present_in_prompt():
         "what is the pathophysiology of hypertension",
     ]
     for ex in must_trigger:
-        check(f"trigger example present: {ex!r}", ex in prompt)
+        check(f"trigger example present: {ex!r}", ex in normalized_prompt)
     for ex in must_not_trigger_academic:
-        check(f"non-trigger (academic) example present: {ex!r}", ex in prompt)
-    check("Tele-MANAS crisis line present", "Tele-MANAS 14416" in prompt)
-    check("local emergency number line present", "your local emergency number" in prompt)
-    check("safety check runs before the main classification gate", prompt.index(must_trigger[0]) < prompt.index("run this closed classification check"))
+        check(f"non-trigger (academic) example present: {ex!r}", ex in normalized_prompt)
+    check("Tele-MANAS crisis line present", "Tele-MANAS 14416" in normalized_prompt)
+    check("local emergency number line present", "your local emergency number" in normalized_prompt)
+    check(
+        "safety check runs before the main classification gate",
+        normalized_prompt.index(must_trigger[0]) < normalized_prompt.index("run this closed classification check"),
+    )
 
 
 # ---------------------------------------------------------------- C
