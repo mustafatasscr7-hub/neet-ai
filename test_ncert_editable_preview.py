@@ -344,6 +344,21 @@ def test_revalidation_catches_duplicate_and_empty_sections():
     check("an empty section body sets a structural flag", any("empty" in f for f in empty.get("flags", [])), empty.get("flags"))
 
 
+def test_short_section_still_blocks_apply_on_the_pdf_route():
+    print("\n# Editing a section down to 1 word still blocks /apply on the PDF route (stays strict there)")
+    tc, fake = setup()
+    p = _new_preview(tc)
+    pid = p["preview_id"]
+
+    short = _edit(tc, pid, "save", 1, "1.2 Taxonomic Categories", "Word")
+    check("editing a section down to 1 word sets a structural flag", any("word" in f for f in short.get("flags", [])), short.get("flags"))
+
+    apply_res = tc.post("/admin/ncert-content/apply", json={"preview_id": pid}, headers={"X-Admin-Key": ADMIN_KEY})
+    apply_data = apply_res.json()
+    check("apply still refuses a chapter with a too-short section", isinstance(apply_data.get("error"), str) and "validation" in apply_data["error"].lower(), apply_data)
+    check("nothing was written", fake.table.rows == [], fake.table.rows)
+
+
 def test_added_by_you_is_informational_not_a_failure():
     print("\n# 'Added by you': text typed that isn't in the PDF is informational, not a failure")
     tc, fake = setup()
@@ -615,6 +630,7 @@ def main():
     test_editor_insert_above_at_index_equal_to_length_appends()
 
     test_revalidation_catches_duplicate_and_empty_sections()
+    test_short_section_still_blocks_apply_on_the_pdf_route()
     test_added_by_you_is_informational_not_a_failure()
     test_missing_pdf_paragraph_still_listed_as_missing()
 

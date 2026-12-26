@@ -579,7 +579,18 @@ def validate_chapter(chapter_num, chapter_title, blocks, sections, pages):
 MIN_SECTION_WORDS = 3
 
 
-def validate_sections(sections):
+def short_section_headings(sections):
+    """Headings of non-empty sections under MIN_SECTION_WORDS words. Pulled out of
+    validate_sections so the manual chapter-save endpoint (server.py's /chapter/create) can build
+    its own warning text from the exact same list that validate_sections would otherwise block on,
+    without duplicating the word-count logic."""
+    return [
+        s.get("heading") or "(no heading)" for s in sections
+        if (s.get("text") or "").strip() and len((s.get("text") or "").split()) < MIN_SECTION_WORDS
+    ]
+
+
+def validate_sections(sections, short_sections_warn_only=False):
     """Deterministic, PDF-independent revalidation for a hand-edited list of sections (the
     editable-preview flow in server.py, both for a not-yet-applied preview and for a chapter
     already loaded into ncert_sections). Mirrors validate_chapter's own rules (too few headings,
@@ -587,7 +598,13 @@ def validate_sections(sections):
     garbled characters) but works directly off {"heading", "text"} dicts instead of the PDF's own
     blocks/pages -- an edit has no PDF page structure to re-check. Any flag means the edited
     sections can't be applied/saved yet. Never raises on malformed input; a missing field is just
-    treated as empty."""
+    treated as empty.
+
+    short_sections_warn_only: when True, leaves the "section(s) under N words" check out of the
+    returned (blocking) flags entirely -- the caller is expected to call short_section_headings
+    itself and treat that as a non-blocking warning instead. Only server.py's manual
+    /chapter/create endpoint passes this; every other caller leaves it False and keeps today's
+    exact strict behavior, unchanged."""
     flags = []
     if len(sections) < MIN_HEADINGS:
         flags.append(f"only {len(sections)} heading(s) found (minimum {MIN_HEADINGS})")
@@ -596,12 +613,10 @@ def validate_sections(sections):
     if empty:
         flags.append("empty section(s): " + ", ".join(empty))
 
-    too_short = [
-        s.get("heading") or "(no heading)" for s in sections
-        if (s.get("text") or "").strip() and len((s.get("text") or "").split()) < MIN_SECTION_WORDS
-    ]
-    if too_short:
-        flags.append(f"section(s) under {MIN_SECTION_WORDS} words: " + ", ".join(too_short))
+    if not short_sections_warn_only:
+        too_short = short_section_headings(sections)
+        if too_short:
+            flags.append(f"section(s) under {MIN_SECTION_WORDS} words: " + ", ".join(too_short))
 
     seen = set()
     dupes = []

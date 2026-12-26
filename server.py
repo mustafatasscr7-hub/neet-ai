@@ -23100,11 +23100,17 @@ async def admin_ncert_content_chapter_create(request: Request, _: None = Depends
     Reuses _sanitize_client_sections for the same structural checks the stateless /apply fallback
     already runs (chapter name + at least one section required, required heading, duplicate
     ordinals, size limit) and validate_sections for the rest (empty heading/text, duplicate
-    headings, minimum section count/words) before ever writing, then _write_chapter_sections_safely
+    headings, minimum section count) before ever writing, then _write_chapter_sections_safely
     -- the same safe-replace helper /chapter/save-all uses -- for the actual write. That helper
     works unchanged whether chapter_title already has rows or not: the delete-old-rows step is
     simply a no-op when there are none, so one code path creates a brand new chapter and replaces
-    an existing one (when overwrite is ticked)."""
+    an existing one (when overwrite is ticked).
+
+    Unlike every other validate_sections caller, a section under MIN_SECTION_WORDS words here is a
+    warning, not a block: passes short_sections_warn_only=True so that one check never ends up in
+    the blocking flags, then adds its own "warning" key to the response (success responses only)
+    built from short_section_headings. A genuinely empty (zero-word) section still blocks, same as
+    always -- only 1..(MIN_SECTION_WORDS - 1)-word sections are affected."""
     try:
         body = await request.json()
     except Exception:
@@ -23128,11 +23134,17 @@ async def admin_ncert_content_chapter_create(request: Request, _: None = Depends
     if exists and not overwrite:
         return {"error": 'A chapter with this class, subject and title already exists. Check "Overwrite the existing chapter" to replace it.'}
 
-    flags = ncert_ingest_core_mod.validate_sections(sections)
+    flags = ncert_ingest_core_mod.validate_sections(sections, short_sections_warn_only=True)
     if flags:
         return {"error": "This chapter failed validation and cannot be saved: " + "; ".join(flags)}
 
-    return await _write_chapter_sections_safely(cls, subject, chapter_title, sections, flags)
+    short_sections = ncert_ingest_core_mod.short_section_headings(sections)
+    result = await _write_chapter_sections_safely(cls, subject, chapter_title, sections, flags)
+    if "error" not in result and short_sections:
+        result["warning"] = (
+            f"section(s) under {ncert_ingest_core_mod.MIN_SECTION_WORDS} words: " + ", ".join(short_sections)
+        )
+    return result
 
 
 @app.post("/admin/ncert-content/apply")

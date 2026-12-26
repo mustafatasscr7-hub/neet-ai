@@ -87,7 +87,7 @@ console.log('\nblocking (default/true) -- the upload-preview Apply flow, genuine
   });
 }
 
-console.log('\nblocking: false -- Save all (chapter and manual editors), never actually gated');
+console.log('\nblocking: false -- the loaded-chapter editor\'s Save all, never actually gated');
 {
   test('never says "disabled"', () => {
     const el = render(['duplicate heading(s): 9.1 One'], false);
