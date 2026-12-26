@@ -313,12 +313,25 @@ _LOCALHOST_OR_PREVIEW_ORIGIN_REGEX = (
     r"^(http://(localhost|127\.0\.0\.1)(:\d+)?"
     r"|https://neet-ai-git-[a-z0-9-]+-tass7\.vercel\.app)$"
 )
+
+# https://dev.neet-ai.com, https://neet-ai-staging.vercel.app and its own preview-deploy pattern
+# are the staging frontend's origins -- added only when APP_ENV=staging, so a non-staging run of
+# this exact file (APP_ENV unset or "production") sends allow_origins/allow_origin_regex with the
+# exact same values as main's copy of this file, byte-for-byte.
+_CORS_ALLOW_ORIGINS = ["https://neet-ai-jet.vercel.app"]
+_CORS_ALLOW_ORIGIN_REGEX = _LOCALHOST_OR_PREVIEW_ORIGIN_REGEX
+if APP_ENV == "staging":
+    _CORS_ALLOW_ORIGINS = _CORS_ALLOW_ORIGINS + ["https://dev.neet-ai.com", "https://neet-ai-staging.vercel.app"]
+    _CORS_ALLOW_ORIGIN_REGEX = (
+        r"^(http://(localhost|127\.0\.0\.1)(:\d+)?"
+        r"|https://neet-ai-git-[a-z0-9-]+-tass7\.vercel\.app"
+        r"|https://neet-ai-staging-git-[a-z0-9-]+-tass7\.vercel\.app)$"
+    )
+
 app.add_middleware(
     CORSMiddleware,
-    # https://dev.neet-ai.com: the staging frontend. Only on the staging branch -- main's copy
-    # of this file keeps the production-only origin list above unchanged.
-    allow_origins=["https://neet-ai-jet.vercel.app", "https://dev.neet-ai.com"],
-    allow_origin_regex=_LOCALHOST_OR_PREVIEW_ORIGIN_REGEX,
+    allow_origins=_CORS_ALLOW_ORIGINS,
+    allow_origin_regex=_CORS_ALLOW_ORIGIN_REGEX,
     # PUT: PUT /me/settings (added later than this list) was never added here, so every
     # cross-origin PUT to it has failed preflight with "Disallowed CORS method" since that route
     # shipped.

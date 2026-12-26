@@ -1,7 +1,12 @@
 """Staging-environment markers added for the `staging` branch:
   - APP_ENV=staging adds `X-Robots-Tag: noindex` to every response (see
     server._StagingRobotsMiddleware) and makes /health/ready report {"env": "staging"}.
-  - https://dev.neet-ai.com is in CORSMiddleware's allow_origins.
+  - APP_ENV=staging adds https://dev.neet-ai.com, https://neet-ai-staging.vercel.app and the
+    https://neet-ai-staging-git-<slug>-tass7.vercel.app preview pattern to CORSMiddleware's
+    allow_origins/allow_origin_regex. With APP_ENV not staging (the default), both stay
+    byte-for-byte identical to main's -- this is what fixed the staging frontend's CORS
+    preflight (OPTIONS) failing with 400 on /chat, /chats/sync, /title, /me/settings,
+    /usage/summary, /shares, /session/heartbeat and /merge-guest-usage.
   - vercel.json's CSP connect-src (both header blocks) includes the staging backend and the
     staging Supabase project, alongside every production address.
 
@@ -38,11 +43,104 @@ def get_cors_kwargs():
     raise AssertionError("CORSMiddleware not found on server.app")
 
 
-def test_dev_origin_in_cors_allowlist():
+_MAIN_ALLOW_ORIGIN_REGEX = (
+    r"^(http://(localhost|127\.0\.0\.1)(:\d+)?"
+    r"|https://neet-ai-git-[a-z0-9-]+-tass7\.vercel\.app)$"
+)
+
+_CORS_PREFLIGHT_HEADERS = "Authorization, Content-Type, X-Device-Id"
+
+# The exact endpoints the reported bug named: the staging frontend's preflight (OPTIONS) to
+# each of these returned 400, so chat failed with "Something went wrong".
+_BUG_REPORT_PATHS = [
+    "/chat", "/chats/sync", "/title", "/me/settings", "/usage/summary",
+    "/shares", "/session/heartbeat", "/merge-guest-usage",
+]
+
+# The two origins this fix adds, plus dev.neet-ai.com (already there, now gated the same way).
+_STAGING_ONLY_ORIGINS = [
+    "https://dev.neet-ai.com",
+    "https://neet-ai-staging.vercel.app",
+    "https://neet-ai-staging-git-some-branch-tass7.vercel.app",
+]
+
+
+def _preflight(client, origin, path="/chat"):
+    return client.options(path, headers={
+        "Origin": origin,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": _CORS_PREFLIGHT_HEADERS,
+    })
+
+
+def test_cors_allowlist_in_production_mode_matches_main_exactly():
+    """This test process's own APP_ENV is the non-staging default (see
+    test_robots_middleware_not_registered_outside_staging's own sanity check), so the
+    CORSMiddleware FastAPI already built for server.app at import time must carry exactly
+    main's own allow_origins/allow_origin_regex values -- no staging-only addition at all."""
+    assert server.APP_ENV != "staging"
     kwargs = get_cors_kwargs()
-    assert "https://dev.neet-ai.com" in kwargs["allow_origins"]
-    # The production origin must still be there too -- this is additive, not a replacement.
-    assert "https://neet-ai-jet.vercel.app" in kwargs["allow_origins"]
+    assert kwargs["allow_origins"] == ["https://neet-ai-jet.vercel.app"]
+    assert kwargs["allow_origin_regex"] == _MAIN_ALLOW_ORIGIN_REGEX
+
+
+def test_staging_origins_rejected_in_production_mode():
+    """None of the staging-only origins are allowed when this process's own APP_ENV is
+    production -- a real preflight from each one still fails exactly like the reported bug."""
+    client = TestClient(server.app)
+    for origin in _STAGING_ONLY_ORIGINS:
+        resp = _preflight(client, origin)
+        assert resp.status_code == 400, (origin, resp.status_code, resp.text)
+        assert "origin" in resp.text.lower(), (origin, resp.text)
+        assert "access-control-allow-origin" not in {h.lower() for h in resp.headers}, (origin, dict(resp.headers))
+
+
+def test_staging_origins_and_headers_allowed_in_staging_mode():
+    """End-to-end, in a fresh process with APP_ENV=staging: a real preflight (OPTIONS) from
+    every staging-only origin, carrying Authorization/Content-Type/X-Device-Id, is allowed on
+    every endpoint the original bug report named."""
+    script = """
+import server
+from fastapi.testclient import TestClient
+
+client = TestClient(server.app)
+paths = {paths!r}
+origins = {origins!r}
+req_headers = {headers!r}
+
+failures = []
+for path in paths:
+    for origin in origins:
+        resp = client.options(path, headers={{
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": req_headers,
+        }})
+        if resp.status_code != 200 or resp.headers.get("access-control-allow-origin") != origin:
+            failures.append((path, origin, resp.status_code, resp.text))
+
+assert not failures, failures
+print("STAGING_CORS_OK")
+""".format(paths=_BUG_REPORT_PATHS, origins=_STAGING_ONLY_ORIGINS, headers=_CORS_PREFLIGHT_HEADERS)
+    env = dict(os.environ)
+    env.update({
+        "APP_ENV": "staging",
+        "OPENAI_KEY": "test-dummy-key",  # pragma: allowlist secret
+        "QWEN_API_KEY": "test-dummy-key",  # pragma: allowlist secret
+        "GEMINI_API_KEY": "test-dummy-key",  # pragma: allowlist secret
+        "DEEPSEEK_KEY": "test-dummy-key",  # pragma: allowlist secret
+        "SUPABASE_URL": "https://test-dummy.supabase.co",
+        "SUPABASE_KEY": "test-dummy-anon-key",  # pragma: allowlist secret
+        "SUPABASE_SERVICE_KEY": "test-dummy-service-key",  # pragma: allowlist secret
+        "ADMIN_PASSWORD": "test-dummy-admin-password",  # pragma: allowlist secret
+    })
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT, capture_output=True, text=True, env=env,
+    )
+    assert "STAGING_CORS_OK" in result.stdout, (
+        f"stdout={result.stdout!r}\nstderr={result.stderr[-4000:]!r}"
+    )
 
 
 def _vercel_csp_connect_src_values():
