@@ -21672,6 +21672,15 @@ class NcertFormulaAllModelsUnavailableError(Exception):
     image reader model is unavailable, try again later." instead of a generic error."""
 
 
+class NcertFormulaTruncatedError(Exception):
+    """One read's response was cut off (MAX_TOKENS finish reason) or came back as JSON that
+    doesn't parse -- the same failure mode a cut-off response produces, since response_mime_type
+    "application/json" guarantees valid JSON only when the model actually finished -- even after
+    one same-model retry (see _ncert_formula_call_and_parse). Caught once, at the top of the
+    endpoint, to return "Reading was cut off, try again or crop smaller" instead of ever showing
+    partial/garbled text as if it were a real transcription."""
+
+
 def _ncert_formula_is_model_not_found_error(exc: Exception) -> bool:
     """True for a 404 NOT_FOUND / "not supported for generateContent" error -- the fallback-
     chain trigger. Checked on the real google-genai SDK error's own .code/.status attributes
@@ -21696,6 +21705,18 @@ def _ncert_formula_is_rate_limit_error(exc: Exception) -> bool:
         return True
     msg = str(exc).upper()
     return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "RATE LIMIT" in msg or "QUOTA" in msg
+
+
+def _ncert_formula_is_thinking_unsupported_error(exc: Exception) -> bool:
+    """True for a provider error that rejects thinking_config outright (a model that can't take a
+    reduced/disabled thinking budget) -- the trigger for a one-time, SAME-model retry without
+    thinking_config in _ncert_formula_generate, never a reason to advance the model-fallback chain
+    itself (that is _ncert_formula_is_model_not_found_error's own, separate, job) or to treat it as
+    a rate limit."""
+    if _ncert_formula_is_model_not_found_error(exc) or _ncert_formula_is_rate_limit_error(exc):
+        return False
+    msg = str(exc).lower()
+    return "thinking" in msg and ("not support" in msg or "unsupported" in msg or "invalid" in msg)
 
 
 # ---------------- Available-model cache + fallback/known-bad state ----------------
@@ -21805,31 +21826,57 @@ async def _ncert_formula_candidates(preferred: str, exclude: Optional[str] = Non
 # spans this finds get highlighted and used to gate the Insert button.
 _NCERT_FORMULA_UNCERTAIN_RE = re.compile(r"\[\?(.*?)\?\]", re.S)
 
-# The model's own self-reported counts, on the final line of its response -- see the prompt's own
-# "COUNTS:" instruction. Parsed out before anything else touches the text (the admin never sees
-# this line at all), then compared against what the server itself counts in the transcription --
-# see _ncert_formula_completeness_check/_ncert_formula_actual_struct_counts below for why this
-# line exists. One shape for every response kind (equals/fractions/arrows/lines for a plain
-# equation, atoms/bonds for a structure, the fields irrelevant to that kind always reported as 0
-# -- see the prompt's own instruction) rather than a different COUNTS shape per kind, to keep both
-# the instruction and this regex simple. Group order: equals, fractions, arrows, lines, atoms, bonds.
-_NCERT_FORMULA_COUNTS_RE = re.compile(
-    r"\n?COUNTS:\s*equals\s*=\s*(\d+)\s+fractions\s*=\s*(\d+)\s+arrows\s*=\s*(\d+)\s+lines\s*=\s*(\d+)\s+atoms\s*=\s*(\d+)\s+bonds\s*=\s*(\d+)\s*$",
-    re.I,
+# The model's own self-reported counts now live in the response JSON's own "counts" object (see
+# the prompt's own closing instruction) -- read directly as structured fields by
+# _ncert_formula_extract_counts below, never parsed out of free text any more. The two loose
+# helpers right after it are a defense-in-depth fallback only, for the case a model still manages
+# to leak a "COUNTS: ..." line into a "lines" array entry despite the schema: tolerant of any
+# spacing and of the whole line (or just part of it, e.g. one dropped field) being wrapped in
+# "[?...?]" by the model's own uncertainty marking -- the exact leak this replaces a fragile strict
+# regex for. Order: equals, fractions, arrows, lines, atoms, bonds.
+_NCERT_FORMULA_COUNTS_FIELD_ORDER = ("equals", "fractions", "arrows", "lines", "atoms", "bonds")
+_NCERT_FORMULA_COUNTS_FIELD_RE = re.compile(
+    r"(equals|fractions|arrows|lines|atoms|bonds)\s*=\s*(\d+)", re.I,
 )
 
-# A figure/diagram image never gets transcribed as text at all (see the prompt's own "FIGURE:"
-# instruction) -- this is the sentinel that tells the two apart. Reason text kept short on
-# purpose (shown verbatim in the dialog).
-_NCERT_FORMULA_FIGURE_RE = re.compile(r"^\s*FIGURE:\s*(.*)$", re.I | re.S)
 
-# A simple skeletal/zigzag structure drawing -- see _ncert_struct_layout's own header for the
-# exact atoms/bonds JSON schema this introduces, and admin-ncert-content.html's
-# ffRenderStructBlockHtml for how the resulting "[[struct]]" block it produces gets displayed.
-_NCERT_FORMULA_STRUCT_RE = re.compile(r"^\s*STRUCT:\s*", re.I | re.S)
-# A ring/heterocycle/sugar-ring or anything else too intricate to lay out as a simple atom/bond
-# grid -- never drawn (see _ncert_formula_render_ring for why), just its formula/name if read.
-_NCERT_FORMULA_RING_RE = re.compile(r"^\s*RING:\s*", re.I | re.S)
+def _ncert_formula_is_stray_counts_line(line: str) -> bool:
+    """True for a "lines" entry that is really a leaked self-count line, no matter how it got
+    mangled -- any spacing around "COUNTS:", and/or any part of the line wrapped in "[?...?]" (the
+    exact shape of the observed production leak: "...atoms = 0 [?bonds?]"). Stripping every "[?"/
+    "?]" marker before checking means the check never cares where in the line they landed."""
+    cleaned = (line or "").replace("[?", "").replace("?]", "").strip()
+    return cleaned.upper().startswith("COUNTS:")
+
+
+def _ncert_formula_parse_stray_counts_line(line: str):
+    """Best-effort recovery of a stray COUNTS line's own numbers (see
+    _ncert_formula_is_stray_counts_line above) -- "parsed when possible", never required to
+    succeed. Returns the 6-tuple only if every one of the six fields is actually present with a
+    number; a field dropped entirely by the model's own uncertainty-bracket corruption (no "=N" at
+    all, not just a mangled one) returns None rather than guessing a 0 for it."""
+    cleaned = (line or "").replace("[?", "").replace("?]", "")
+    fields = {k.lower(): int(v) for k, v in _NCERT_FORMULA_COUNTS_FIELD_RE.findall(cleaned)}
+    if not all(k in fields for k in _NCERT_FORMULA_COUNTS_FIELD_ORDER):
+        return None
+    return tuple(fields[k] for k in _NCERT_FORMULA_COUNTS_FIELD_ORDER)
+
+
+def _ncert_formula_extract_counts(data: dict):
+    """Reads the response JSON's own "counts" object into the same 6-tuple shape
+    (equals, fractions, arrows, lines, atoms, bonds) _ncert_formula_completeness_check/
+    _ncert_formula_actual_struct_counts already compare against -- None if "counts" is missing or
+    not an object, never a 0-filled guess (a missing self-report is "nothing to disagree with",
+    not a mismatch -- see _ncert_formula_completeness_check)."""
+    counts = data.get("counts") if isinstance(data, dict) else None
+    if not isinstance(counts, dict):
+        return None
+    try:
+        return tuple(int(counts.get(k) or 0) for k in _NCERT_FORMULA_COUNTS_FIELD_ORDER)
+    except (TypeError, ValueError):
+        return None
+
+
 _NCERT_FORMULA_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```\s*$", re.I)
 
 
@@ -21840,23 +21887,18 @@ def _ncert_formula_strip_fences(s: str) -> str:
     return _NCERT_FORMULA_CODE_FENCE_RE.sub("", s.strip()).strip()
 
 
-_NCERT_FORMULA_IMAGE_PROMPT = """You are looking at one cropped image from an NCERT textbook page. First decide what kind of image this is.
+_NCERT_FORMULA_IMAGE_PROMPT = """You are looking at one cropped image from an NCERT textbook page. Respond with ONLY a single JSON object -- no markdown code fence, no commentary before or after it -- matching this shape: {"kind": "text" | "struct" | "ring" | "figure", "lines": [string, ...], "counts": {"equals": int, "fractions": int, "arrows": int, "lines": int, "atoms": int, "bonds": int}, "structures": [...], "ring_info": {...}, "reason": string}. Fill in only the fields that apply to the "kind" you choose; leave the rest as an empty array/object/string/0. First decide what kind of image this is.
 
-If the image is a skeletal/zigzag organic structure drawing -- a chain of atoms (drawn as plain atoms with labels like "CH3"/"CH2"/"CH"/"OH", not implicit unlabelled vertices) connected by straight bonds, with at most simple straight branches, and NO ring anywhere in it -- respond with ONLY this, nothing else:
-STRUCT:
-{"structures": [{"caption": "<the printed label under/beside it, e.g. \\"(b)\\" or \\"Ethane\\", or null>", "group": <int>, "atoms": [{"id": "<short unique id>", "label": "<e.g. CH\\u2083, CH\\u2082, CH, OH -- Unicode subscripts, same convention as everywhere else>", "row": <int>, "col": <int>}, ...], "bonds": [{"a": "<atom id>", "b": "<atom id>", "order": 1|2|3}, ...]}, ...]}
-Coordinate rules, read carefully -- these are what keep the final drawing from drifting out of alignment, since a deterministic layout (never your own free-hand text) renders this data: col is the left-to-right position along the chain, starting at 0, incrementing by exactly 1 per atom, left to right, with NO gaps. row 0 and row 1 are the two alternating zigzag positions (a "peak" atom and a "valley" atom next to each other always differ by exactly 1 in both row and col). A branch hanging straight down from a row-1 atom is its own atom at row 2, SAME col, joined by a bond with no row/col change needed on the branch atom's own neighbors; a branch hanging straight up from a row-0 atom is row -1, same col. Every bond's two atoms must differ by exactly 1 in col and by exactly 1 in row (a diagonal zigzag bond), or by exactly 1 in row with the SAME col (a vertical branch bond), or by exactly 1 in col with the SAME row (a rare flat/horizontal segment, e.g. a C=O off the end of a chain) -- never anything else. Several structures shown together keep their own left-to-right order: give structures meant to appear SIDE BY SIDE the SAME "group" number, and ones stacked one below the other DIFFERENT "group" numbers, in the order they appear in the image.
+If the image is a skeletal/zigzag organic structure drawing -- a chain of atoms (drawn as plain atoms with labels like "CH3"/"CH2"/"CH"/"OH", not implicit unlabelled vertices) connected by straight bonds, with at most simple straight branches, and NO ring anywhere in it -- set "kind" to "struct" and fill "structures" with exactly this shape, nothing else: [{"caption": "<the printed label under/beside it, e.g. \\"(b)\\" or \\"Ethane\\", or null>", "group": <int>, "atoms": [{"id": "<short unique id>", "label": "<e.g. CH\\u2083, CH\\u2082, CH, OH -- Unicode subscripts, same convention as everywhere else>", "row": <int>, "col": <int>}, ...], "bonds": [{"a": "<atom id>", "b": "<atom id>", "order": 1|2|3}, ...]}, ...]
+Coordinate rules, read carefully -- these are what keep the final drawing from drifting out of alignment, since a deterministic layout (never your own free-hand text) renders this data: col is the left-to-right position along the chain, starting at 0, incrementing by exactly 1 per atom, left to right, with NO gaps. row 0 and row 1 are the two alternating zigzag positions (a "peak" atom and a "valley" atom next to each other always differ by exactly 1 in both row and col). A branch hanging straight down from a row-1 atom is its own atom at row 2, SAME col, joined by a bond with no row/col change needed on the branch atom's own neighbors; a branch hanging straight up from a row-0 atom is row -1, same col. Every bond's two atoms must differ by exactly 1 in col and by exactly 1 in row (a diagonal zigzag bond), or by exactly 1 in row with the SAME col (a vertical branch bond), or by exactly 1 in col with the SAME row (a rare flat/horizontal segment, e.g. a C=O off the end of a chain) -- never anything else. Several structures shown together keep their own left-to-right order: give structures meant to appear SIDE BY SIDE the SAME "group" number, and ones stacked one below the other DIFFERENT "group" numbers, in the order they appear in the image. Leave "lines" empty and leave every "counts" field at 0 except "atoms"/"bonds" (see the counts rule at the end).
 
-If the image is a ring (benzene, cyclohexane, a heterocycle, a sugar ring, fused rings) or any other structure too intricate to reduce to the simple atom/bond grid above -- respond with ONLY this, nothing else:
-RING:
-{"molecular_formula": "<e.g. C6H12O6, Unicode subscripts>", "condensed_formula": "<a condensed/line formula if one is shown or obviously derivable, else empty string>", "name": "<the printed name if shown, else null>"}
-Never force a ring or a fused/complex structure into the STRUCT shape above -- a wrong ring drawn as confident-looking text is worse than admitting it needs a human to check it against the book.
+If the image is a ring (benzene, cyclohexane, a heterocycle, a sugar ring, fused rings) or any other structure too intricate to reduce to the simple atom/bond grid above -- set "kind" to "ring" and fill "ring_info" with exactly this shape, nothing else: {"molecular_formula": "<e.g. C6H12O6, Unicode subscripts>", "condensed_formula": "<a condensed/line formula if one is shown or obviously derivable, else empty string>", "name": "<the printed name if shown, else null>"}. Leave "lines"/"structures" empty and every "counts" field at 0.
+Never force a ring or a fused/complex structure into the "struct" shape above -- a wrong ring drawn as confident-looking text is worse than admitting it needs a human to check it against the book.
 
-If the image is some OTHER kind of non-text figure entirely -- a graph/plot, a circuit diagram, an apparatus sketch, a photograph, or a reaction mechanism shown with curved arrows -- respond with ONLY this single line and nothing else:
-FIGURE: <one short plain-English reason, e.g. "This is a graph, it cannot be typed as text.">
+If the image is some OTHER kind of non-text figure entirely -- a graph/plot, a circuit diagram, an apparatus sketch, a photograph, or a reaction mechanism shown with curved arrows -- set "kind" to "figure" and put one short plain-English reason in "reason", e.g. "This is a graph, it cannot be typed as text." Leave every other field empty/0.
 Do this even if a short text label or caption appears under or beside the drawing -- only transcribe that label on its own if the ENTIRE image is that text with no drawing at all.
 
-Otherwise, transcribe the mathematical or chemical equation/formula/reaction shown EXACTLY as written, left to right, top to bottom. Go term by term: every number, every variable, every "=" sign, every operator, every fraction, every arrow -- nothing skipped, nothing added, nothing solved, nothing simplified, nothing explained. Do not evaluate it. Do not add any commentary of your own.
+Otherwise, set "kind" to "text" and transcribe the mathematical or chemical equation/formula/reaction shown EXACTLY as written, left to right, top to bottom. Go term by term: every number, every variable, every "=" sign, every operator, every fraction, every arrow -- nothing skipped, nothing added, nothing solved, nothing simplified, nothing explained. Do not evaluate it. Do not add any commentary of your own.
 
 Use exactly this stored plain-text format -- the same one this content editor already stores and renders:
 - A fraction is "(numerator / denominator)" -- exactly one space on each side of the slash. A numerator or denominator that is itself another fraction is simply wrapped the same way, nested as deep as the image actually shows, e.g. "(e / (e / m_{e}))" for a fraction inside a fraction -- never drop or flatten an inner fraction, and never substitute a different term for one you could not read (if a part is unreadable, mark that exact part "[?...?]" per the rule below instead of omitting it). If a numerator or denominator has more than one term (e.g. a sum), write every term as ordinary plain text inside that same slot, e.g. "(n_{A} / n_{A} + n_{B})".
@@ -21867,18 +21909,16 @@ Use exactly this stored plain-text format -- the same one this content editor al
 - A heat symbol (delta used for heating) is the real character "\u0394", exactly where it appears (e.g. above an arrow, which uses the arrow-condition marker above: "\u2192{\u0394}").
 - A square root is "\u221A(expression)" -- the radical sign immediately followed by the full expression in one parenthesized group, nested fractions/markers inside it written exactly as they would be anywhere else.
 - A summation or integral is the real character "\u03a3" or "\u222b" with its lower and upper limits written using the SAME "_{...}"/"^{...}" markers as any other subscript/superscript, immediately after the symbol, e.g. "\u03a3_{i=1}^{n}", "\u222b_{0}^{\u221e}".
-- A vector (an arrow or bar drawn over a letter) is written "vec(letter)", e.g. "vec(F)" for a force vector -- never a combining accent character.
+- A vector (an arrow or bar drawn over a letter, OR a bold upright letter used as a vector in a physics figure, e.g. a bold F or r) is written "vec(letter)", e.g. "vec(F)" for a force vector -- never a combining accent character. "d r" written with a bold upright r inside an integral (e.g. a line/path integral) is "dvec(r)", with no space between "d" and "vec(r)".
 - Absolute value bars are a plain "|" immediately against the expression with no space touching either bar, e.g. "|x - 3|" -- never a space right after the opening bar or right before the closing one (that exact shape is reserved for this editor's table-row convention elsewhere and must stay distinct).
 - Other mathematical symbols are the real Unicode character, never an ASCII approximation: "\u2248" (approximately), "\u2260" (not equal), "\u2264"/"\u2265" (less/greater-or-equal), "\u221d" (proportional to), "\u221e" (infinity), "\u00b1" (plus-minus), "\u00d7" (multiply), "\u00f7" (divide), "\u00b0" (degree). Greek letters are the real Greek character (\u03b1, \u03b2, \u03b3, \u03c0, \u03c3, etc.), never spelled out in Latin letters.
 - A table or multi-column layout is written as one line per row, cells separated by " | " (a space, a pipe, a space) -- the exact same convention this editor already uses, and never used for anything else (an absolute-value bar never has a space touching it, so the two never collide).
 - Every word stays a normal word -- never translate, abbreviate, or expand it.
-- Exactly one line of text for each visually distinct line/row in the image -- never merge two displayed lines into one, never split one displayed line into two. A multi-step reaction scheme (several reactions, or reagent steps) is one line per displayed line, in order.
+- Exactly one "lines" array entry for each visually distinct line/row in the image -- never merge two displayed lines into one entry, never split one displayed line into two entries. A multi-step reaction scheme (several reactions, or reagent steps) is one entry per displayed line, in order.
 
-If any single part of the image is blurry, ambiguous, cut off, or you are not genuinely certain of it, wrap ONLY that part in "[?" and "?]", for example "[?NAD?]" if you cannot be fully sure a word is "NAD". Never guess silently and present a guess as certain -- when in doubt, mark it. Leave every part you ARE certain of outside the brackets, written normally. If something cannot be represented in plain text at all by any rule above, mark that part "[?...?]" with a short reason instead of guessing a stand-in.
+If any single part of a "lines" entry is blurry, ambiguous, cut off, or you are not genuinely certain of it, wrap ONLY that part in "[?" and "?]", for example "[?NAD?]" if you cannot be fully sure a word is "NAD". Never guess silently and present a guess as certain -- when in doubt, mark it. Leave every part you ARE certain of outside the brackets, written normally. If something cannot be represented in plain text at all by any rule above, mark that part "[?...?]" with a short reason instead of guessing a stand-in. Never wrap any part of "reason" or "counts" this way -- "[?...?]" belongs only inside "lines" entries.
 
-Return ONLY the transcribed text, or the single "FIGURE:"/"RING:" line, or the "STRUCT:"/"RING:" JSON, nothing else -- no preamble, no markdown code fences, no explanation of what you did. UNLESS you returned a "FIGURE:" line, end your response with exactly one more line, on its own, with no other text after it:
-COUNTS: equals=<N> fractions=<M> arrows=<K> lines=<L> atoms=<P> bonds=<Q>
-N/M/K are how many "=" signs, fraction bars/divisions (count a fraction nested inside another fraction as 2), and reaction/equilibrium arrows you can see in the image -- use 0 0 0 for a STRUCT or RING response, since those don't apply. L is how many separate visually-distinct lines/rows the image shows (the same count the "one line of text per visually distinct line" rule above refers to) -- use 0 for a RING response, since there is no line-by-line text being produced there. P/Q are how many atoms and bonds you can see in the image -- use 0 0 for a plain equation/reaction or a RING response, since those don't apply either. Count what is actually in the IMAGE, not what you ended up typing."""
+Put NOTHING else in "lines" beyond the exact transcribed content of each line -- no preamble, no notes to yourself, no explanation of what you are doing, no running count or tally. Finally, fill "counts" with your own count of what the IMAGE itself shows (not what you ended up writing): "equals"/"fractions"/"arrows" are how many "=" signs, fraction bars/divisions (count a fraction nested inside another fraction as 2), and reaction/equilibrium arrows you can see -- 0 0 0 for a "struct" or "ring" response, since those don't apply. "lines" is how many separate visually-distinct lines/rows the image shows (the same count the "one 'lines' array entry per visually distinct line" rule above refers to) -- 0 for a "ring" or "figure" response. "atoms"/"bonds" are how many atoms and bonds you can see -- 0 for a plain equation/reaction, "ring", or "figure" response. Every "counts" field is a plain integer, counting what is actually in the IMAGE, never what you ended up writing, and never wrapped in "[?...?]"."""
 
 # A second, independent pass over the exact same image -- cheap insurance against a single bad
 # read silently reaching the admin, per this feature's own "never guess silently" rule. Normally
@@ -21899,17 +21939,75 @@ _NCERT_FORMULA_IMAGE_PROMPT_ALT_PREFIX = (
     "character by character, without assuming anything from an earlier attempt.\n\n"
 )
 
+# ---------------- Structured (response_schema) output ----------------
+# The whole point of switching this endpoint to Gemini's own JSON response mode: a free-text reply
+# left room for the model's own scratch thinking ("Wait, line 2 has:", stray backticks) and a
+# self-reported "COUNTS: ..." line to both leak into what the admin sees, and for a truncated reply
+# to silently lose its first line (see this module's own "far more reliable" rework). With a real
+# schema, every one of those is a distinct, typed field the model fills in -- there is no free-text
+# channel left for scratch commentary to hide in. One schema for all four "kind"s (never a
+# different response_mime_type/response_schema per call) because the call itself doesn't know which
+# kind the image is until the model decides -- see admin_ncert_formula_from_image's own read_plan
+# for where every candidate model/prompt pair still goes through this exact same schema.
+_NCERT_FORMULA_ATOM_SCHEMA = genai_types.Schema(
+    type=genai_types.Type.OBJECT,
+    properties={
+        "id": genai_types.Schema(type=genai_types.Type.STRING),
+        "label": genai_types.Schema(type=genai_types.Type.STRING),
+        "row": genai_types.Schema(type=genai_types.Type.INTEGER),
+        "col": genai_types.Schema(type=genai_types.Type.INTEGER),
+    },
+    required=["id", "label", "row", "col"],
+)
+_NCERT_FORMULA_BOND_SCHEMA = genai_types.Schema(
+    type=genai_types.Type.OBJECT,
+    properties={
+        "a": genai_types.Schema(type=genai_types.Type.STRING),
+        "b": genai_types.Schema(type=genai_types.Type.STRING),
+        "order": genai_types.Schema(type=genai_types.Type.INTEGER),
+    },
+    required=["a", "b", "order"],
+)
+_NCERT_FORMULA_STRUCTURE_SCHEMA = genai_types.Schema(
+    type=genai_types.Type.OBJECT,
+    properties={
+        "caption": genai_types.Schema(type=genai_types.Type.STRING, nullable=True),
+        "group": genai_types.Schema(type=genai_types.Type.INTEGER),
+        "atoms": genai_types.Schema(type=genai_types.Type.ARRAY, items=_NCERT_FORMULA_ATOM_SCHEMA),
+        "bonds": genai_types.Schema(type=genai_types.Type.ARRAY, items=_NCERT_FORMULA_BOND_SCHEMA),
+    },
+    required=["atoms", "bonds"],
+)
+_NCERT_FORMULA_RING_INFO_SCHEMA = genai_types.Schema(
+    type=genai_types.Type.OBJECT,
+    properties={
+        "molecular_formula": genai_types.Schema(type=genai_types.Type.STRING),
+        "condensed_formula": genai_types.Schema(type=genai_types.Type.STRING),
+        "name": genai_types.Schema(type=genai_types.Type.STRING, nullable=True),
+    },
+)
+_NCERT_FORMULA_COUNTS_SCHEMA = genai_types.Schema(
+    type=genai_types.Type.OBJECT,
+    properties={k: genai_types.Schema(type=genai_types.Type.INTEGER) for k in _NCERT_FORMULA_COUNTS_FIELD_ORDER},
+)
+_NCERT_FORMULA_RESPONSE_SCHEMA = genai_types.Schema(
+    type=genai_types.Type.OBJECT,
+    properties={
+        "kind": genai_types.Schema(type=genai_types.Type.STRING, enum=["text", "struct", "ring", "figure"]),
+        "lines": genai_types.Schema(type=genai_types.Type.ARRAY, items=genai_types.Schema(type=genai_types.Type.STRING)),
+        "counts": _NCERT_FORMULA_COUNTS_SCHEMA,
+        "structures": genai_types.Schema(type=genai_types.Type.ARRAY, items=_NCERT_FORMULA_STRUCTURE_SCHEMA),
+        "ring_info": _NCERT_FORMULA_RING_INFO_SCHEMA,
+        "reason": genai_types.Schema(type=genai_types.Type.STRING),
+    },
+    required=["kind"],
+)
 
-def _ncert_formula_strip_counts(text: str):
-    """Splits the model's own trailing "COUNTS: equals=N fractions=M arrows=K lines=L atoms=P
-    bonds=Q" line off `text`, returning (text_without_counts_line, (N, M, K, L, P, Q) or None if
-    the line was missing/malformed -- a missing/malformed line is just treated as "no self-reported
-    counts", not an error, since a transcription/structure is still useful without it."""
-    m = _NCERT_FORMULA_COUNTS_RE.search(text)
-    if not m:
-        return text.strip(), None
-    body = text[: m.start()].rstrip()
-    return body, tuple(int(g) for g in m.groups())
+# Generous headroom for a long multi-line transcription plus the JSON envelope around it -- the
+# previous 1400 is what produced the observed "whole first line missing" truncation bug when
+# combined with thinking tokens eating into the same budget (see _ncert_formula_generate's own
+# thinking_config=0 for the other half of that fix).
+_NCERT_FORMULA_MAX_OUTPUT_TOKENS = 4096
 
 
 def _ncert_formula_actual_counts(text: str):
@@ -22208,13 +22306,48 @@ def _ncert_formula_mark_differences(primary: str, secondary: str) -> str:
     return "".join(out)
 
 
+async def _ncert_formula_generate(model: str, contents: list, temperature: float):
+    """The one real generate_content call for a read attempt: structured JSON output
+    (_NCERT_FORMULA_RESPONSE_SCHEMA), a generous output cap, and thinking off -- in that order, the
+    JSON-schema, token-budget and no-thinking fixes this endpoint's own reliability rework is built
+    on (see _NCERT_FORMULA_RESPONSE_SCHEMA/_NCERT_FORMULA_MAX_OUTPUT_TOKENS's own comments for each
+    one's reasoning). If the model rejects thinking_config outright (see
+    _ncert_formula_is_thinking_unsupported_error), retried ONCE, same model/prompt/temperature,
+    with thinking_config left out entirely -- never a reason to advance the model-fallback chain in
+    the caller, which is a different, separate trigger (model-not-found)."""
+    def _config(with_thinking: bool):
+        kwargs = dict(
+            max_output_tokens=_NCERT_FORMULA_MAX_OUTPUT_TOKENS, temperature=temperature,
+            response_mime_type="application/json", response_schema=_NCERT_FORMULA_RESPONSE_SCHEMA,
+        )
+        if with_thinking:
+            kwargs["thinking_config"] = genai_types.ThinkingConfig(thinking_budget=0)
+        return genai_types.GenerateContentConfig(**kwargs)
+
+    try:
+        return await asyncio.wait_for(
+            gemini_client.aio.models.generate_content(model=model, contents=contents, config=_config(True)),
+            timeout=30,
+        )
+    except asyncio.TimeoutError:
+        raise
+    except Exception as e:
+        if not _ncert_formula_is_thinking_unsupported_error(e):
+            raise
+        print(f"NCERT FORMULA FROM IMAGE: model '{model}' rejected thinking_config, retrying without it", flush=True)
+        return await asyncio.wait_for(
+            gemini_client.aio.models.generate_content(model=model, contents=contents, config=_config(False)),
+            timeout=30,
+        )
+
+
 async def _ncert_formula_call_with_fallback(file_bytes: bytes, media_type: str, temperature: float,
                                               prompt: str, preferred: str, exclude: Optional[str]):
-    """Calls generate_content, advancing through _ncert_formula_candidates(preferred, exclude) on
-    a model-not-found/unsupported error (see _ncert_formula_is_model_not_found_error) -- never on
-    a timeout or a rate limit, neither of which is a reason to model-hop. Returns (model_used,
-    resp). Raises NcertFormulaAllModelsUnavailableError once every candidate has 404'd/been
-    rejected, or re-raises the original exception for anything else."""
+    """Calls _ncert_formula_generate, advancing through _ncert_formula_candidates(preferred,
+    exclude) on a model-not-found/unsupported error (see _ncert_formula_is_model_not_found_error)
+    -- never on a timeout or a rate limit, neither of which is a reason to model-hop. Returns
+    (model_used, resp). Raises NcertFormulaAllModelsUnavailableError once every candidate has
+    404'd/been rejected, or re-raises the original exception for anything else."""
     candidates = await _ncert_formula_candidates(preferred, exclude=exclude)
     if not candidates:
         # Every real candidate is either excluded (the other read already claimed it) or already
@@ -22227,12 +22360,8 @@ async def _ncert_formula_call_with_fallback(file_bytes: bytes, media_type: str, 
             genai_types.Part.from_bytes(data=file_bytes, mime_type=media_type),
             genai_types.Part.from_text(text=prompt),
         ])]
-        config = genai_types.GenerateContentConfig(max_output_tokens=1400, temperature=temperature)
         try:
-            resp = await asyncio.wait_for(
-                gemini_client.aio.models.generate_content(model=model, contents=contents, config=config),
-                timeout=30,
-            )
+            resp = await _ncert_formula_generate(model, contents, temperature)
             if model not in _NCERT_FORMULA_CONFIRMED_WORKING_MODELS:
                 _NCERT_FORMULA_CONFIRMED_WORKING_MODELS.add(model)
                 print(f"NCERT FORMULA FROM IMAGE: model '{model}' confirmed working", flush=True)
@@ -22249,48 +22378,84 @@ async def _ncert_formula_call_with_fallback(file_bytes: bytes, media_type: str, 
     raise NcertFormulaAllModelsUnavailableError(str(last_exc) if last_exc else "no candidate model available")
 
 
+async def _ncert_formula_call_and_parse(file_bytes: bytes, media_type: str, temperature: float,
+                                         prompt: str, preferred: str, exclude: Optional[str]):
+    """_ncert_formula_call_with_fallback plus the JSON parse, retried ONCE (same model/prompt/
+    temperature -- calling _ncert_formula_candidates again naturally picks the same preferred model
+    first, since nothing was marked bad) when the result is truncated (MAX_TOKENS finish reason,
+    reused from _gemini_output_capped) or the JSON doesn't parse -- the same failure mode a
+    truncated reply produces in JSON mode. Returns (model, resp, data). Raises
+    NcertFormulaTruncatedError if the retry is ALSO truncated/malformed, never passing partial text
+    through to the caller."""
+    model = resp = data = None
+    for attempt in range(2):
+        model, resp = await _ncert_formula_call_with_fallback(file_bytes, media_type, temperature, prompt, preferred, exclude)
+        truncated = _gemini_output_capped(resp)
+        if not truncated:
+            try:
+                data = json.loads(_ncert_formula_strip_fences((resp.text or "").strip()))
+                if not isinstance(data, dict):
+                    raise ValueError("response JSON is not an object")
+            except Exception:
+                truncated = True
+        if not truncated:
+            return model, resp, data
+        if attempt == 0:
+            print(f"NCERT FORMULA FROM IMAGE: read truncated/malformed on model '{model}', retrying once", flush=True)
+    raise NcertFormulaTruncatedError(f"truncated after retry (model={model})")
+
+
 async def _ncert_formula_one_read(file_bytes: bytes, media_type: str, temperature: float,
                                    prompt: str, preferred: str, exclude: Optional[str] = None) -> dict:
-    """One independent Gemini read of the image, via the model-fallback chain (see
-    _ncert_formula_call_with_fallback). Always returns a dict with a "kind" key: "figure" (+
+    """One independent Gemini read of the image, via the model-fallback chain plus the truncation
+    retry (see _ncert_formula_call_and_parse). Always returns a dict with a "kind" key: "figure" (+
     reason), "struct" (+ structures, reported_counts), "ring" (+ ring_info), or "text" (+ text,
     reported_counts) -- "usage" and "model" (whichever one actually answered) are always included.
-    A "STRUCT:" response whose JSON doesn't even parse, or has no structures, is folded into
-    "ring" with an empty ring_info (the same conservative "can't trust this, don't guess" path a
-    real ring gets) rather than raised as an error -- see admin_ncert_formula_from_image for how a
-    "ring" kind is rendered. Propagates NcertFormulaAllModelsUnavailableError/TimeoutError/any
-    other exception from _ncert_formula_call_with_fallback unchanged."""
-    model, resp = await _ncert_formula_call_with_fallback(file_bytes, media_type, temperature, prompt, preferred, exclude)
-    raw = (resp.text or "").strip()
+    A "struct" response with no structures at all is folded into "ring" with an empty ring_info
+    (the same conservative "can't trust this, don't guess" path a real ring gets) rather than
+    raised as an error -- see admin_ncert_formula_from_image for how a "ring" kind is rendered.
+    Propagates NcertFormulaAllModelsUnavailableError/NcertFormulaTruncatedError/TimeoutError/any
+    other exception from _ncert_formula_call_and_parse unchanged."""
+    model, resp, data = await _ncert_formula_call_and_parse(file_bytes, media_type, temperature, prompt, preferred, exclude)
     usage = resp.usage_metadata
+    kind = str(data.get("kind") or "text").strip().lower()
 
-    fm = _NCERT_FORMULA_FIGURE_RE.match(raw)
-    if fm:
-        reason = fm.group(1).strip() or "This looks like a diagram or structure drawing, not a formula -- it cannot be typed as text."
+    if kind == "figure":
+        reason = str(data.get("reason") or "").strip() or "This looks like a diagram or structure drawing, not a formula -- it cannot be typed as text."
         return {"kind": "figure", "reason": reason, "usage": usage, "model": model}
 
-    sm = _NCERT_FORMULA_STRUCT_RE.match(raw)
-    if sm:
-        rest, counts = _ncert_formula_strip_counts(raw[sm.end():])
-        try:
-            parsed = json.loads(_ncert_formula_strip_fences(rest))
-            structures = parsed["structures"]
-            if not structures:
-                raise ValueError("empty structures list")
-        except Exception:
+    if kind == "struct":
+        structures = data.get("structures")
+        if not isinstance(structures, list) or not structures:
             return {"kind": "ring", "ring_info": {}, "usage": usage, "model": model}
-        return {"kind": "struct", "structures": structures, "reported_counts": counts, "usage": usage, "model": model}
+        return {"kind": "struct", "structures": structures, "reported_counts": _ncert_formula_extract_counts(data), "usage": usage, "model": model}
 
-    rm = _NCERT_FORMULA_RING_RE.match(raw)
-    if rm:
-        rest, _counts = _ncert_formula_strip_counts(raw[rm.end():])
-        try:
-            ring_info = json.loads(_ncert_formula_strip_fences(rest))
-        except Exception:
+    if kind == "ring":
+        ring_info = data.get("ring_info")
+        if not isinstance(ring_info, dict):
             ring_info = {}
         return {"kind": "ring", "ring_info": ring_info, "usage": usage, "model": model}
 
-    text, counts = _ncert_formula_strip_counts(raw)
+    # "text" -- the default/fallback kind, same conservative choice the old prefix-matching code
+    # made by falling through to the text branch when nothing more specific matched.
+    raw_lines = data.get("lines")
+    if not isinstance(raw_lines, list):
+        raw_lines = [] if raw_lines is None else [raw_lines]
+    clean_lines, stray_counts = [], None
+    for line in raw_lines:
+        line = "" if line is None else str(line)
+        # Defense in depth: a COUNTS line is never trusted to reach the admin's text, even if the
+        # model ignored the schema's own separate "counts" field and stuffed a leaked self-count
+        # string into "lines" instead -- see _ncert_formula_is_stray_counts_line's own header.
+        if _ncert_formula_is_stray_counts_line(line):
+            if stray_counts is None:
+                stray_counts = _ncert_formula_parse_stray_counts_line(line)
+            continue
+        clean_lines.append(line)
+    text = "\n".join(clean_lines).strip()
+    counts = _ncert_formula_extract_counts(data)
+    if counts is None:
+        counts = stray_counts
     return {"kind": "text", "text": text, "reported_counts": counts, "usage": usage, "model": model}
 
 
@@ -22350,6 +22515,9 @@ async def admin_ncert_formula_from_image(request: Request, _: None = Depends(ver
     except NcertFormulaAllModelsUnavailableError as e:
         print(f"NCERT FORMULA FROM IMAGE: every candidate model unavailable: {e}", flush=True)
         return {"error": "The image reader model is unavailable, try again later."}
+    except NcertFormulaTruncatedError as e:
+        print(f"NCERT FORMULA FROM IMAGE: {e}", flush=True)
+        return {"error": "Reading was cut off, try again or crop smaller"}
     except Exception as e:
         if _ncert_formula_is_rate_limit_error(e):
             return {"error": "Too many requests, wait a minute."}

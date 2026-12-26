@@ -6,17 +6,27 @@ is a fake client (no real API call, no real spend, no real image sent anywhere).
 here is a small, real, synthetically-generated PNG/JPEG built in-process with Pillow -- never a
 real NCERT page or formula.
 
+The model's own reply is now a single structured JSON object (response_mime_type="application/
+json" + a response_schema -- see server.py's _NCERT_FORMULA_RESPONSE_SCHEMA), not free text with a
+"STRUCT:"/"RING:"/"FIGURE:" prefix and a trailing "COUNTS: ..." line. text_json/struct_json/
+ring_json/figure_json below build that JSON the way a real model reply now looks; every fixture in
+this file goes through them rather than hand-writing JSON strings, so there is exactly one place to
+update if the wire shape ever changes again.
+
 Covers: admin auth required, CONTRACTOR_PDF_KEY rejected, no key rejected, wrong file type
 rejected, oversize rejected, a corrupt/non-image payload rejected, a successful transcription
 returns {text, uncertain} with the uncertain spots correctly extracted, nothing is written to
-Supabase and nothing is logged beyond lengths (checked via a print-capture), and the rate limiter
-is wired.
+Supabase and nothing is logged beyond lengths (checked via a print-capture), the rate limiter is
+wired, truncated/malformed reads are retried once then cleanly reported, a thinking-config-
+rejecting model is retried once without it, and the bold-vector prompt rule is present.
 
 Run with: python test_ncert_formula_from_image.py
 Plain pass/fail harness like test_admin_ncert_content.py.
 """
+import asyncio
 import base64
 import io
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -55,6 +65,41 @@ def make_jpeg_b64(size=(80, 40)):
     return make_png_b64(size, fmt="JPEG")
 
 
+# ---------------- New JSON wire-format fixture builders ----------------
+# A sentinel, not None -- None is itself a valid JSON value some tests deliberately pass, so
+# "counts omitted entirely" (a model that never filled the field in at all) needs its own marker.
+_NO_COUNTS = object()
+
+
+def counts(equals=0, fractions=0, arrows=0, lines=0, atoms=0, bonds=0):
+    return {"equals": equals, "fractions": fractions, "arrows": arrows, "lines": lines, "atoms": atoms, "bonds": bonds}
+
+
+def text_json(text, counts_dict=_NO_COUNTS):
+    """A "kind":"text" response: `text` is split on "\\n" into the "lines" array, same convention
+    the real endpoint re-joins with "\\n". Omits "counts" by default (a model that never reported
+    them), same as a real response with no self-report."""
+    payload = {"kind": "text", "lines": text.split("\n") if text else []}
+    if counts_dict is not _NO_COUNTS:
+        payload["counts"] = counts_dict
+    return json.dumps(payload)
+
+
+def struct_json(structures, counts_dict=_NO_COUNTS):
+    payload = {"kind": "struct", "structures": structures}
+    if counts_dict is not _NO_COUNTS:
+        payload["counts"] = counts_dict
+    return json.dumps(payload)
+
+
+def ring_json(ring_info):
+    return json.dumps({"kind": "ring", "ring_info": ring_info})
+
+
+def figure_json(reason):
+    return json.dumps({"kind": "figure", "reason": reason})
+
+
 class RecordingSupabaseClient:
     """Any call at all here is itself a test failure -- this endpoint must never touch Supabase."""
     def __init__(self):
@@ -80,6 +125,13 @@ class FakeGeminiResponse:
         self.text = text
         self.usage_metadata = usage if usage is not None else FakeUsage()
         self.candidates = candidates or []
+
+
+def max_tokens_response(text=""):
+    """A response whose own finish_reason is MAX_TOKENS -- _gemini_output_capped's trigger,
+    reused by _ncert_formula_call_and_parse to detect a cut-off read regardless of whether `text`
+    (often leftover partial JSON) happens to parse."""
+    return FakeGeminiResponse(text, candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")])
 
 
 class FakeModel:
@@ -111,7 +163,8 @@ class FakeModelsPager:
 
 
 class FakeGeminiModels:
-    def __init__(self, response=None, exc=None, responses=None, exc_by_model=None, list_models=None, list_exc=None):
+    def __init__(self, response=None, exc=None, responses=None, exc_by_model=None, list_models=None, list_exc=None,
+                 thinking_unsupported=False):
         self._response = response
         self._exc = exc
         # Lets a test give the two independent reads (see _NCERT_FORMULA_READ_TEMPERATURES in
@@ -123,12 +176,22 @@ class FakeGeminiModels:
         self._exc_by_model = exc_by_model or {}
         self._list_models = list_models  # list[FakeModel] | None -- None means "not configured"
         self._list_exc = list_exc
+        # When True, any call whose config still carries thinking_config raises the "thinking not
+        # supported" error _ncert_formula_is_thinking_unsupported_error recognizes -- exercises
+        # _ncert_formula_generate's own same-model, same-prompt retry without it.
+        self._thinking_unsupported = thinking_unsupported
         self.calls = []
         self.list_calls = 0
 
     async def generate_content(self, model, contents, config):
         idx = len(self.calls)
         self.calls.append({"model": model, "contents": contents, "config": config})
+        if self._thinking_unsupported and getattr(config, "thinking_config", None) is not None:
+            # Deliberately NOT phrased "is not supported" -- that exact substring is also
+            # _ncert_formula_is_model_not_found_error's own fallback string match (see
+            # _fake_not_found_error's literal production text), and this is a 400 INVALID_ARGUMENT
+            # thinking-config rejection, a genuinely different error than a 404 model-not-found one.
+            raise RuntimeError("400 INVALID_ARGUMENT: thinking_config is unsupported for this model")
         if model in self._exc_by_model:
             raise self._exc_by_model[model]
         if self._exc:
@@ -141,7 +204,15 @@ class FakeGeminiModels:
         self.list_calls += 1
         if self._list_exc:
             raise self._list_exc
-        return FakeModelsPager(self._list_models or [])
+        # "not configured" (the class's own docstring) must mean "every real candidate is listed
+        # as available", never "ListModels returned zero models" -- the latter is what
+        # _ncert_formula_usable_models reads as "nothing is usable, fall everything back to the
+        # one preferred model", which is a completely different scenario than "this test doesn't
+        # care about ListModels filtering at all". A test that DOES want to restrict the list
+        # passes list_models explicitly instead.
+        if self._list_models is None:
+            return FakeModelsPager([FakeModel(f"models/{m}") for m in server.NCERT_FORMULA_MODEL_FALLBACK_CHAIN])
+        return FakeModelsPager(self._list_models)
 
 
 class FakeGeminiAio:
@@ -150,14 +221,17 @@ class FakeGeminiAio:
 
 
 class FakeGeminiClient:
-    def __init__(self, response=None, exc=None, responses=None, exc_by_model=None, list_models=None, list_exc=None):
+    def __init__(self, response=None, exc=None, responses=None, exc_by_model=None, list_models=None, list_exc=None,
+                 thinking_unsupported=False):
         self.models_sync = SimpleNamespace()
         self._fake_models = FakeGeminiModels(response=response, exc=exc, responses=responses,
-                                              exc_by_model=exc_by_model, list_models=list_models, list_exc=list_exc)
+                                              exc_by_model=exc_by_model, list_models=list_models, list_exc=list_exc,
+                                              thinking_unsupported=thinking_unsupported)
         self.aio = FakeGeminiAio(self._fake_models)
 
 
-def setup(response=None, exc=None, responses=None, exc_by_model=None, list_models=None, list_exc=None):
+def setup(response=None, exc=None, responses=None, exc_by_model=None, list_models=None, list_exc=None,
+          thinking_unsupported=False):
     server.ADMIN_PASSWORD = ADMIN_KEY
     server.CONTRACTOR_PDF_KEY = CONTRACTOR_KEY
     server._admin_login_attempts.clear()
@@ -174,7 +248,8 @@ def setup(response=None, exc=None, responses=None, exc_by_model=None, list_model
     recording = RecordingSupabaseClient()
     server.async_client = recording
     fake_gemini = FakeGeminiClient(response=response, exc=exc, responses=responses,
-                                    exc_by_model=exc_by_model, list_models=list_models, list_exc=list_exc)
+                                    exc_by_model=exc_by_model, list_models=list_models, list_exc=list_exc,
+                                    thinking_unsupported=thinking_unsupported)
     server.gemini_client = fake_gemini
     return TestClient(server.app), fake_gemini, recording
 
@@ -186,7 +261,7 @@ def post_image(client, data_b64, admin_key=ADMIN_KEY):
 
 def test_admin_auth_required():
     print("\n# Admin auth: no key / wrong key / contractor key are all rejected, admin key works")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("n_{A}"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("n_{A}")))
     data_b64 = make_png_b64()
 
     res_nokey = post_image(client, data_b64, admin_key=None)
@@ -199,6 +274,10 @@ def test_admin_auth_required():
     check("CONTRACTOR_PDF_KEY does NOT work on this endpoint -> 401", res_contractor.status_code == 401, res_contractor.status_code)
     check("Gemini was never called for any rejected auth attempt", len(fake_gemini._fake_models.calls) == 0, fake_gemini._fake_models.calls)
 
+    # The three deliberate failures just above are exactly verify_admin's own ADMIN_MAX_ATTEMPTS=3
+    # lockout threshold -- clearing it here tests the real admin key on its own merits, not whether
+    # it survives the unrelated 3-strike cooldown this test isn't about.
+    server._admin_login_attempts.clear()
     res_admin = post_image(client, data_b64, admin_key=ADMIN_KEY)
     check("the real admin key works -> 200", res_admin.status_code == 200, res_admin.status_code)
     check("Gemini was called exactly twice for the one accepted request (two independent reads)", len(fake_gemini._fake_models.calls) == 2, fake_gemini._fake_models.calls)
@@ -206,7 +285,7 @@ def test_admin_auth_required():
 
 def test_rejects_oversize_image():
     print("\n# An image over the 2 MB cap is rejected before ever reaching Gemini")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x")))
     oversized_b64 = base64.b64encode(b"0" * (server.MAX_NCERT_FORMULA_IMAGE_BYTES + 1024)).decode()
     res = post_image(client, oversized_b64)
     check("oversize image returns an error, not a 500", res.status_code == 200, res.status_code)
@@ -216,7 +295,7 @@ def test_rejects_oversize_image():
 
 def test_rejects_non_image_payload():
     print("\n# A non-image payload (garbage bytes, or a valid base64 PDF) is rejected, never forwarded to Gemini")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x")))
     garbage_b64 = base64.b64encode(b"this is not an image at all, just plain bytes").decode()
     res = post_image(client, garbage_b64)
     check("garbage bytes return an error", "error" in res.json(), res.json())
@@ -233,7 +312,7 @@ def test_rejects_webp_and_gif():
     buf = io.BytesIO()
     img.save(buf, format="WEBP")
     webp_b64 = base64.b64encode(buf.getvalue()).decode()
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x")))
     res = post_image(client, webp_b64)
     check("a WEBP image is rejected", "error" in res.json(), res.json())
     check("Gemini was never called for a WEBP image", len(fake_gemini._fake_models.calls) == 0)
@@ -241,21 +320,21 @@ def test_rejects_webp_and_gif():
 
 def test_rejects_invalid_base64():
     print("\n# Invalid base64 is rejected cleanly, never a 500")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x")))
     res = post_image(client, "not valid base64 !!! ???")
     check("invalid base64 returns an error, not a crash", res.status_code == 200 and "error" in res.json(), (res.status_code, res.text))
 
 
 def test_missing_data_field():
     print("\n# A request with no 'data' field at all is rejected cleanly")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x")))
     res = client.post("/admin/ncert-formula-from-image", json={}, headers={"X-Admin-Key": ADMIN_KEY})
     check("missing data field returns an error", "error" in res.json(), res.json())
 
 
 def test_successful_transcription_png():
     print("\n# A valid PNG succeeds: real admin auth, JPEG/PNG accepted, {text, uncertain} returned")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("= (n_{A} / n_{A} + n_{B})"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("= (n_{A} / n_{A} + n_{B})")))
     res = post_image(client, make_png_b64())
     check("PNG succeeds with 200", res.status_code == 200, res.status_code)
     data = res.json()
@@ -270,11 +349,19 @@ def test_successful_transcription_png():
     check("the two reads used the configured primary/secondary models, in the task's own real-model defaults",
           {c["model"] for c in fake_gemini._fake_models.calls} == {server.NCERT_FORMULA_MODEL_PRIMARY, server.NCERT_FORMULA_MODEL_SECONDARY},
           fake_gemini._fake_models.calls)
+    check("every call asked for the structured JSON response format",
+          all(c["config"].response_mime_type == "application/json" and c["config"].response_schema is not None
+              for c in fake_gemini._fake_models.calls), fake_gemini._fake_models.calls)
+    check("every call asked for thinking off",
+          all(getattr(c["config"].thinking_config, "thinking_budget", None) == 0 for c in fake_gemini._fake_models.calls),
+          fake_gemini._fake_models.calls)
+    check("the output token cap was raised well past the old 1400 (the observed truncation bug)",
+          all(c["config"].max_output_tokens >= 4096 for c in fake_gemini._fake_models.calls), fake_gemini._fake_models.calls)
 
 
 def test_successful_transcription_jpeg():
     print("\n# A valid JPEG also succeeds")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("H\u2082O"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("H\u2082O")))
     res = post_image(client, make_jpeg_b64())
     check("JPEG succeeds with 200", res.status_code == 200, res.status_code)
     check("JPEG transcription returned", res.json().get("text") == "H\u2082O", res.json())
@@ -283,7 +370,7 @@ def test_successful_transcription_jpeg():
 def test_uncertain_spans_extracted():
     print("\n# [?...?] uncertain spans in the model's output are extracted into the 'uncertain' list, text kept verbatim")
     model_text = "(n_{A} / [?NAD?] + n_{B})"
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json(model_text)))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("the text still carries the [?...?] marker verbatim", data.get("text") == model_text, data)
@@ -293,7 +380,7 @@ def test_uncertain_spans_extracted():
 def test_multiple_uncertain_spans():
     print("\n# More than one uncertain span in the same output is fully extracted")
     model_text = "[?x?] = ([?A?] / [?B?])"
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json(model_text)))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("all three uncertain spans extracted in order", data.get("uncertain") == ["x", "A", "B"], data)
@@ -307,15 +394,18 @@ def test_gemini_failure_returns_clean_error():
 
 
 def test_empty_model_output_returns_error():
-    print("\n# An empty/blank transcription from the model is treated as a failure, not a blank success")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("   "))
+    print("\n# A valid JSON reply with no actual lines is treated as a failure, not a blank success")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("")))
     res = post_image(client, make_png_b64())
-    check("blank model output returns an error", "error" in res.json(), res.json())
+    data = res.json()
+    check("blank model output returns an error", "error" in data, data)
+    check("the specific could-not-be-read message is returned (never the 'cut off' message -- this is valid JSON, just empty)",
+          data.get("error") == "The image could not be read.", data)
 
 
 def test_rate_limited():
     print("\n# The endpoint is genuinely rate-limited (not unmetered)")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x")))
     data_b64 = make_png_b64()
     statuses = [post_image(client, data_b64).status_code for _ in range(25)]
     check("a request past the limit gets a 429 somewhere in the burst", 429 in statuses, statuses)
@@ -324,7 +414,7 @@ def test_rate_limited():
 def test_nothing_logged_beyond_lengths(capsys):
     print("\n# Nothing about the image bytes or the transcribed text is ever printed beyond their lengths")
     canary_text = "THIS_EXACT_STRING_MUST_NEVER_APPEAR_IN_LOGS_n_{CANARY}"
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(canary_text))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json(canary_text)))
     post_image(client, make_png_b64())
     captured = capsys.readouterr()
     check("the transcribed text itself never appears in stdout", canary_text not in captured.out, captured.out)
@@ -333,17 +423,16 @@ def test_nothing_logged_beyond_lengths(capsys):
 def test_struct_and_ring_also_never_logged_beyond_lengths(capsys):
     print("\n# A STRUCT/RING response's own atom labels / molecular formula never appear in stdout either, only lengths")
     canary_label = "CANARY_ATOM_LABEL_MUST_NEVER_APPEAR_IN_LOGS"
-    struct_json = (
-        '{"structures": [{"atoms": [{"id": "A", "label": "' + canary_label + '", "row": 0, "col": 0}, '
-        '{"id": "B", "label": "CH3", "row": 1, "col": 1}], "bonds": [{"a": "A", "b": "B", "order": 1}]}]}'
-    )
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("STRUCT:\n" + struct_json + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"))
+    structures = [{"atoms": [{"id": "A", "label": canary_label, "row": 0, "col": 0},
+                             {"id": "B", "label": "CH3", "row": 1, "col": 1}],
+                   "bonds": [{"a": "A", "b": "B", "order": 1}]}]
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(struct_json(structures, counts(lines=1, atoms=2, bonds=1))))
     post_image(client, make_png_b64())
     captured = capsys.readouterr()
     check("the struct atom label never appears in stdout", canary_label not in captured.out, captured.out)
 
     canary_formula = "CANARY_MOLECULAR_FORMULA_MUST_NEVER_APPEAR_IN_LOGS"
-    client2, fake_gemini2, recording2 = setup(response=FakeGeminiResponse('RING:\n{"molecular_formula": "' + canary_formula + '", "condensed_formula": "", "name": null}'))
+    client2, fake_gemini2, recording2 = setup(response=FakeGeminiResponse(ring_json({"molecular_formula": canary_formula, "condensed_formula": "", "name": None})))
     post_image(client2, make_png_b64())
     captured2 = capsys.readouterr()
     check("the ring molecular formula never appears in stdout", canary_formula not in captured2.out, captured2.out)
@@ -352,7 +441,7 @@ def test_struct_and_ring_also_never_logged_beyond_lengths(capsys):
 def test_nested_fraction_passes_through_untouched():
     print("\n# A nested fraction in the model's own output is returned verbatim (the server never reformats it)")
     model_text = "(e / (e / m_{e}))"
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json(model_text)))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("the nested fraction round-trips byte-for-byte", data.get("text") == model_text, data)
@@ -360,8 +449,8 @@ def test_nested_fraction_passes_through_untouched():
 
 
 def test_figure_detection_from_either_read():
-    print("\n# A 'FIGURE: ...' response is returned as kind=figure, never as invented transcription text")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("FIGURE: This is a structure diagram, it cannot be typed as text."))
+    print("\n# A 'figure' kind response is returned as kind=figure, never as invented transcription text")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(figure_json("This is a structure diagram, it cannot be typed as text.")))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("kind is 'figure'", data.get("kind") == "figure", data)
@@ -372,8 +461,8 @@ def test_figure_detection_from_either_read():
 def test_figure_detection_when_only_one_read_disagrees():
     print("\n# If EITHER of the two independent reads says figure, the result is a figure -- never a guessed transcription")
     client, fake_gemini, recording = setup(responses=[
-        FakeGeminiResponse("FIGURE: This is an apparatus sketch, it cannot be typed as text."),
-        FakeGeminiResponse("(a / b)\nCOUNTS: equals=0 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+        FakeGeminiResponse(figure_json("This is an apparatus sketch, it cannot be typed as text.")),
+        FakeGeminiResponse(text_json("(a / b)", counts(fractions=1, lines=1))),
     ])
     res = post_image(client, make_png_b64())
     data = res.json()
@@ -384,8 +473,8 @@ def test_figure_detection_when_only_one_read_disagrees():
 def test_two_reads_that_differ_are_marked_uncertain():
     print("\n# Two independent reads that disagree on a word produce a [?...?] span and block Insert client-side")
     client, fake_gemini, recording = setup(responses=[
-        FakeGeminiResponse("(n_{A} / n_{A} + NAD)\nCOUNTS: equals=0 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
-        FakeGeminiResponse("(n_{A} / n_{A} + NAH)\nCOUNTS: equals=0 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+        FakeGeminiResponse(text_json("(n_{A} / n_{A} + NAD)", counts(fractions=1, lines=1))),
+        FakeGeminiResponse(text_json("(n_{A} / n_{A} + NAH)", counts(fractions=1, lines=1))),
     ])
     res = post_image(client, make_png_b64())
     data = res.json()
@@ -397,9 +486,10 @@ def test_two_reads_that_differ_are_marked_uncertain():
 
 def test_two_reads_that_agree_produce_no_uncertain_spans():
     print("\n# Two independent reads that agree exactly produce clean text with no [?...?] spans at all")
+    agreed = "H\u2082O \u2192{\u0394} H\u2082 + O\u2082"
     client, fake_gemini, recording = setup(responses=[
-        FakeGeminiResponse("H\u2082O \u2192{\u0394} H\u2082 + O\u2082\nCOUNTS: equals=0 fractions=0 arrows=1 lines=1 atoms=0 bonds=0"),
-        FakeGeminiResponse("H\u2082O \u2192{\u0394} H\u2082 + O\u2082\nCOUNTS: equals=0 fractions=0 arrows=1 lines=1 atoms=0 bonds=0"),
+        FakeGeminiResponse(text_json(agreed, counts(arrows=1, lines=1))),
+        FakeGeminiResponse(text_json(agreed, counts(arrows=1, lines=1))),
     ])
     res = post_image(client, make_png_b64())
     data = res.json()
@@ -410,29 +500,29 @@ def test_two_reads_that_agree_produce_no_uncertain_spans():
 
 def test_completeness_mismatch_flags_whole_result():
     print("\n# A model that under-reports what it transcribed (missing an '=' it claims not to have seen) triggers the completeness warning")
-    # The text has one real "=" but the model's own COUNTS line claims zero -- a self-
-    # contradiction that should never be silently trusted.
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=0 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
+    # The text has one real "=" but the model's own counts claim zero -- a self-contradiction that
+    # should never be silently trusted.
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x = (a / b)", counts(fractions=1, lines=1))))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("a completeness warning is set", bool(data.get("completeness_warning")), data)
     check("the warning text is the clear, specified message", data.get("completeness_warning") == "Check that nothing is missing", data)
-    check("the COUNTS line itself never leaks into the returned text", "COUNTS" not in data.get("text", ""), data)
+    check("no stray COUNTS text ever leaks into the returned text", "COUNTS" not in data.get("text", ""), data)
 
 
 def test_completeness_match_sets_no_warning():
     print("\n# A model whose self-reported counts genuinely match the text it produced sets no completeness warning")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x = (a / b)", counts(equals=1, fractions=1, lines=1))))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("no completeness warning when the counts agree", not data.get("completeness_warning"), data)
-    check("the COUNTS line is stripped from the returned text either way", "COUNTS" not in data.get("text", ""), data)
+    check("no stray COUNTS text in the returned text either way", "COUNTS" not in data.get("text", ""), data)
 
 
 def test_lines_mismatch_flags_whole_result():
     print("\n# A model that under-reports how many visually distinct lines it saw also triggers the completeness warning, not just equals/fractions/arrows")
-    model_text = "line one\nline two\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=0 bonds=0"
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    model_text = "line one\nline two"
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json(model_text, counts(lines=1))))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("a completeness warning is set for the under-reported line count", bool(data.get("completeness_warning")), data)
@@ -440,11 +530,11 @@ def test_lines_mismatch_flags_whole_result():
 
 
 def test_missing_counts_line_is_not_treated_as_a_mismatch():
-    print("\n# A response with no COUNTS line at all (an older/malformed model reply) is not itself flagged as a completeness problem")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)"))
+    print("\n# A response with no self-reported counts at all (an older/malformed model reply) is not itself flagged as a completeness problem")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x = (a / b)")))
     res = post_image(client, make_png_b64())
     data = res.json()
-    check("a missing COUNTS line alone never sets the completeness warning", not data.get("completeness_warning"), data)
+    check("missing counts alone never sets the completeness warning", not data.get("completeness_warning"), data)
     check("the text itself is unaffected", data.get("text") == "x = (a / b)", data)
 
 
@@ -467,7 +557,7 @@ def _fake_rate_limit_error():
 def test_fallback_chain_advances_on_404_and_reports_which_model_answered():
     print("\n# A 404 NOT_FOUND on the configured primary model advances the fallback chain instead of failing the request")
     client, fake_gemini, recording = setup(
-        response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+        response=FakeGeminiResponse(text_json("x = (a / b)", counts(equals=1, fractions=1, lines=1))),
         exc_by_model={server.NCERT_FORMULA_MODEL_PRIMARY: _fake_not_found_error(server.NCERT_FORMULA_MODEL_PRIMARY)},
     )
     res = post_image(client, make_png_b64())
@@ -487,7 +577,7 @@ def test_fallback_chain_logs_and_reports_model_not_found_to_sentry_once(capsys):
     server.sentry_sdk.capture_exception = lambda e: captured.append(e)
     try:
         client, fake_gemini, recording = setup(
-            response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+            response=FakeGeminiResponse(text_json("x = (a / b)", counts(equals=1, fractions=1, lines=1))),
             exc_by_model={server.NCERT_FORMULA_MODEL_PRIMARY: _fake_not_found_error(server.NCERT_FORMULA_MODEL_PRIMARY)},
         )
         post_image(client, make_png_b64())
@@ -511,7 +601,7 @@ def test_fallback_chain_logs_and_reports_model_not_found_to_sentry_once(capsys):
 
 def test_two_reads_use_different_models_when_both_available():
     print("\n# With no failures at all, the two independent reads use the two DIFFERENT configured models")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x = (a / b)", counts(equals=1, fractions=1, lines=1))))
     res = post_image(client, make_png_b64())
     data = res.json()
     models_used = [c["model"] for c in fake_gemini._fake_models.calls]
@@ -524,7 +614,7 @@ def test_two_reads_use_different_models_when_both_available():
 
 def test_only_one_model_available_runs_both_reads_on_it_with_different_prompts():
     print("\n# When every other model is known bad, both reads fall back to the one that works, with different prompt wording, and the dialog is told they share a model")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x = (a / b)", counts(equals=1, fractions=1, lines=1))))
     # setup() clears _NCERT_FORMULA_KNOWN_BAD_MODELS -- re-seed it AFTER setup() to simulate the
     # two more-preferred models having already failed earlier this process.
     server._NCERT_FORMULA_KNOWN_BAD_MODELS.add("gemini-3.6-flash")
@@ -543,7 +633,7 @@ def test_only_one_model_available_runs_both_reads_on_it_with_different_prompts()
 def test_models_list_cache_skips_unknown_ids():
     print("\n# A model id ListModels doesn't return at all is skipped before ever being tried")
     client, fake_gemini, recording = setup(
-        response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+        response=FakeGeminiResponse(text_json("x = (a / b)", counts(equals=1, fractions=1, lines=1))),
         list_models=[FakeModel("models/gemini-3.5-flash"), FakeModel("models/gemini-3.5-flash-lite")],
     )
     res = post_image(client, make_png_b64())
@@ -558,7 +648,7 @@ def test_models_list_cache_skips_unknown_ids():
 def test_models_list_failure_falls_back_to_trying_ids_directly():
     print("\n# If the ListModels call itself fails, every model id is still tried directly instead of blocking the feature")
     client, fake_gemini, recording = setup(
-        response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"),
+        response=FakeGeminiResponse(text_json("x = (a / b)", counts(equals=1, fractions=1, lines=1))),
         list_exc=RuntimeError("simulated ListModels outage"),
     )
     res = post_image(client, make_png_b64())
@@ -574,8 +664,8 @@ def test_error_message_all_models_unavailable():
 
 
 def test_error_message_could_not_be_read():
-    print("\n# A model that answers but returns nothing usable maps to the specific 'could not be read' message")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("   "))
+    print("\n# A model that answers with valid JSON but nothing usable maps to the specific 'could not be read' message")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("")))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("the specific could-not-be-read message is returned", data.get("error") == "The image could not be read.", data)
@@ -587,13 +677,16 @@ def test_error_message_rate_limited():
     res = post_image(client, make_png_b64())
     data = res.json()
     check("the specific rate-limit message is returned", data.get("error") == "Too many requests, wait a minute.", data)
-    check("a rate limit is never treated as a reason to try other models",
-          len({c["model"] for c in fake_gemini._fake_models.calls}) <= 1, fake_gemini._fake_models.calls)
+    # Two reads normally use two different preferred models (PRIMARY/SECONDARY) -- a rate limit
+    # must never advance EITHER read's own fallback chain past its own first (and only) attempt,
+    # so exactly one call per read (2 total), never more, is the real invariant here.
+    check("a rate limit is never treated as a reason to try other models (one attempt per read, never advancing the fallback chain)",
+          len(fake_gemini._fake_models.calls) == 2, fake_gemini._fake_models.calls)
 
 
 def test_confirmed_working_model_is_logged_once_per_process_not_once_per_request(capsys):
     print("\n# Which model actually answered is logged once per process (the first time it's confirmed working), never once per successful request")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x = (a / b)", counts(equals=1, fractions=1, lines=1))))
     post_image(client, make_png_b64())
     out1 = capsys.readouterr().out
     check("the primary model's 'confirmed working' line appears exactly once",
@@ -615,7 +708,7 @@ def test_cost_logged_with_the_correct_per_model_rate():
 
     server.log_provider_usage = fake_log
     try:
-        client, fake_gemini, recording = setup(response=FakeGeminiResponse("x = (a / b)\nCOUNTS: equals=1 fractions=1 arrows=0 lines=1 atoms=0 bonds=0"))
+        client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json("x = (a / b)", counts(equals=1, fractions=1, lines=1))))
         post_image(client, make_png_b64())
         import time as _time
         _time.sleep(0.05)  # the usage log is fire-and-forget (asyncio.create_task) -- give it a moment to run
@@ -630,17 +723,16 @@ def test_cost_logged_with_the_correct_per_model_rate():
 # A real zigzag chain of two invented atoms -- just enough to exercise the STRUCT dispatch path
 # end to end without duplicating test_ncert_struct_layout.py's own much more thorough coverage of
 # the layout algorithm itself.
-_SIMPLE_STRUCT_JSON = (
-    '{"structures": [{"caption": null, "group": 0, '
-    '"atoms": [{"id": "A", "label": "CH3", "row": 0, "col": 0}, {"id": "B", "label": "CH3", "row": 1, "col": 1}], '
-    '"bonds": [{"a": "A", "b": "B", "order": 1}]}]}'
-)
+_SIMPLE_STRUCT = [{
+    "caption": None, "group": 0,
+    "atoms": [{"id": "A", "label": "CH3", "row": 0, "col": 0}, {"id": "B", "label": "CH3", "row": 1, "col": 1}],
+    "bonds": [{"a": "A", "b": "B", "order": 1}],
+}]
 
 
 def test_struct_response_produces_a_struct_block_and_condensed_formula():
-    print("\n# A STRUCT: response lays out a real [[struct]] block plus a condensed formula line, never free-hand model text")
-    model_text = "STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    print("\n# A struct response lays out a real [[struct]] block plus a condensed formula line, never free-hand model text")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(struct_json(_SIMPLE_STRUCT, counts(lines=1, atoms=2, bonds=1))))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("kind is 'text' (the client never needs a separate 'struct' kind)", data.get("kind") == "text", data)
@@ -653,18 +745,16 @@ def test_struct_response_produces_a_struct_block_and_condensed_formula():
 
 
 def test_struct_response_with_wrong_self_reported_counts_flags_completeness():
-    print("\n# A STRUCT: response whose own COUNTS line under-reports its atoms/bonds is flagged, same as the plain-text completeness check")
-    model_text = "STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=0 bonds=0"
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    print("\n# A struct response whose own counts under-report its atoms/bonds is flagged, same as the plain-text completeness check")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(struct_json(_SIMPLE_STRUCT, counts(lines=1))))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("a completeness warning is set for the mismatched atom/bond self-report", bool(data.get("completeness_warning")), data)
 
 
-def test_struct_response_with_invalid_json_falls_back_to_ring_path():
-    print("\n# A STRUCT: response whose JSON doesn't even parse never crashes -- falls back to the same conservative ring/complex path")
-    model_text = "STRUCT:\nthis is not valid json at all"
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+def test_struct_response_with_no_structures_falls_back_to_ring_path():
+    print("\n# A struct response with an empty structures list never crashes -- falls back to the same conservative ring/complex path")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(struct_json([])))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("still a clean 200, never a 500", res.status_code == 200, res.status_code)
@@ -673,23 +763,20 @@ def test_struct_response_with_invalid_json_falls_back_to_ring_path():
 
 
 def test_struct_response_with_non_adjacent_bond_falls_back_to_ring_path():
-    print("\n# A STRUCT: response whose own bond geometry can't be laid out cleanly is never drawn wrong -- falls back to the ring path")
-    bad_json = (
-        '{"structures": [{"atoms": ['
-        '{"id": "A", "label": "CH3", "row": 0, "col": 0}, {"id": "B", "label": "CH3", "row": 0, "col": 9}], '
-        '"bonds": [{"a": "A", "b": "B", "order": 1}]}]}'
-    )
-    model_text = "STRUCT:\n" + bad_json
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    print("\n# A struct response whose own bond geometry can't be laid out cleanly is never drawn wrong -- falls back to the ring path")
+    bad_structures = [{
+        "atoms": [{"id": "A", "label": "CH3", "row": 0, "col": 0}, {"id": "B", "label": "CH3", "row": 0, "col": 9}],
+        "bonds": [{"a": "A", "b": "B", "order": 1}],
+    }]
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(struct_json(bad_structures)))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("falls back to the ring/complex uncertain marker, never a malformed drawing", "ring or complex structure" in data.get("text", ""), data)
 
 
 def test_ring_response_never_draws_a_ring_shows_formula_and_blocks_insert():
-    print("\n# A RING: response (e.g. an invented sugar ring) never gets drawn -- shows its formula/name, blocks Insert")
-    model_text = 'RING:\n{"molecular_formula": "C6H12O6", "condensed_formula": "", "name": "Invented-ulose"}'
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(model_text))
+    print("\n# A ring response (e.g. an invented sugar ring) never gets drawn -- shows its formula/name, blocks Insert")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(ring_json({"molecular_formula": "C6H12O6", "condensed_formula": "", "name": "Invented-ulose"})))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("kind is 'text'", data.get("kind") == "text", data)
@@ -699,9 +786,9 @@ def test_ring_response_never_draws_a_ring_shows_formula_and_blocks_insert():
     check("no [[struct]] block was ever produced for a ring", "[[struct]]" not in data.get("text", ""), data)
 
 
-def test_ring_response_with_invalid_json_still_blocks_insert_cleanly():
-    print("\n# A RING: response whose JSON doesn't parse still produces a clean, Insert-blocking result, never a crash")
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse("RING:\nnot json"))
+def test_ring_response_with_missing_fields_still_blocks_insert_cleanly():
+    print("\n# A ring response missing its own ring_info still produces a clean, Insert-blocking result, never a crash")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(json.dumps({"kind": "ring"})))
     res = post_image(client, make_png_b64())
     data = res.json()
     check("still a clean 200", res.status_code == 200, res.status_code)
@@ -711,8 +798,8 @@ def test_ring_response_with_invalid_json_still_blocks_insert_cleanly():
 def test_disagreement_between_struct_and_text_reads_falls_back_to_ring_path():
     print("\n# If the two independent reads disagree on what KIND of image this even is, never guess -- fall back to the conservative ring path")
     client, fake_gemini, recording = setup(responses=[
-        FakeGeminiResponse("STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"),
-        FakeGeminiResponse("CH3-CH3\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=0 bonds=0"),
+        FakeGeminiResponse(struct_json(_SIMPLE_STRUCT, counts(lines=1, atoms=2, bonds=1))),
+        FakeGeminiResponse(text_json("CH3-CH3", counts(lines=1))),
     ])
     res = post_image(client, make_png_b64())
     data = res.json()
@@ -720,10 +807,10 @@ def test_disagreement_between_struct_and_text_reads_falls_back_to_ring_path():
 
 
 def test_disagreement_between_struct_and_ring_falls_back_to_ring_path():
-    print("\n# A disagreement between STRUCT and RING classifications also falls back to the conservative ring path, never a guess")
+    print("\n# A disagreement between struct and ring classifications also falls back to the conservative ring path, never a guess")
     client, fake_gemini, recording = setup(responses=[
-        FakeGeminiResponse("STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"),
-        FakeGeminiResponse('RING:\n{"molecular_formula": "C6H6", "condensed_formula": "", "name": null}'),
+        FakeGeminiResponse(struct_json(_SIMPLE_STRUCT, counts(lines=1, atoms=2, bonds=1))),
+        FakeGeminiResponse(ring_json({"molecular_formula": "C6H6", "condensed_formula": "", "name": None})),
     ])
     res = post_image(client, make_png_b64())
     data = res.json()
@@ -731,10 +818,10 @@ def test_disagreement_between_struct_and_ring_falls_back_to_ring_path():
 
 
 def test_both_reads_agreeing_on_struct_with_matching_atom_bond_counts_sets_no_warning():
-    print("\n# Both independent reads agreeing on the same STRUCT shape, with matching atom/bond counts, sets no completeness warning")
+    print("\n# Both independent reads agreeing on the same struct shape, with matching atom/bond counts, sets no completeness warning")
     client, fake_gemini, recording = setup(responses=[
-        FakeGeminiResponse("STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"),
-        FakeGeminiResponse("STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"),
+        FakeGeminiResponse(struct_json(_SIMPLE_STRUCT, counts(lines=1, atoms=2, bonds=1))),
+        FakeGeminiResponse(struct_json(_SIMPLE_STRUCT, counts(lines=1, atoms=2, bonds=1))),
     ])
     res = post_image(client, make_png_b64())
     data = res.json()
@@ -744,16 +831,15 @@ def test_both_reads_agreeing_on_struct_with_matching_atom_bond_counts_sets_no_wa
 
 
 def test_both_reads_agreeing_on_struct_kind_but_different_atom_counts_flags_completeness():
-    print("\n# Both reads say STRUCT, but their own atom/bond counts disagree with each other -- flagged, same 'never silently trust' rule")
-    three_atom_json = (
-        '{"structures": [{"atoms": ['
-        '{"id": "A", "label": "CH3", "row": 0, "col": 0}, {"id": "B", "label": "CH2", "row": 1, "col": 1}, '
-        '{"id": "C", "label": "CH3", "row": 0, "col": 2}], '
-        '"bonds": [{"a": "A", "b": "B", "order": 1}, {"a": "B", "b": "C", "order": 1}]}]}'
-    )
+    print("\n# Both reads say struct, but their own atom/bond counts disagree with each other -- flagged, same 'never silently trust' rule")
+    three_atom = [{
+        "atoms": [{"id": "A", "label": "CH3", "row": 0, "col": 0}, {"id": "B", "label": "CH2", "row": 1, "col": 1},
+                  {"id": "C", "label": "CH3", "row": 0, "col": 2}],
+        "bonds": [{"a": "A", "b": "B", "order": 1}, {"a": "B", "b": "C", "order": 1}],
+    }]
     client, fake_gemini, recording = setup(responses=[
-        FakeGeminiResponse("STRUCT:\n" + _SIMPLE_STRUCT_JSON + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"),
-        FakeGeminiResponse("STRUCT:\n" + three_atom_json + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=3 bonds=2"),
+        FakeGeminiResponse(struct_json(_SIMPLE_STRUCT, counts(lines=1, atoms=2, bonds=1))),
+        FakeGeminiResponse(struct_json(three_atom, counts(lines=1, atoms=3, bonds=2))),
     ])
     res = post_image(client, make_png_b64())
     data = res.json()
@@ -761,6 +847,108 @@ def test_both_reads_agreeing_on_struct_kind_but_different_atom_counts_flags_comp
     # The first read's own structure is still what gets drawn -- see admin_ncert_formula_from_image's own comment on why a
     # character-by-character diff of the two generated grids isn't attempted.
     check("the first read's own structure is what gets drawn", "CH3\u2013CH3" in data.get("text", ""), data)
+
+
+# ---------------- Reliability rework: truncation retry, malformed JSON, thinking-config fallback ----------------
+def test_truncated_read_is_retried_once_then_succeeds():
+    print("\n# A read cut off by MAX_TOKENS is retried once, same model, and a clean second attempt is used")
+    async def run():
+        models = FakeGeminiModels(responses=[max_tokens_response("{\"kind\": \"tex"), FakeGeminiResponse(text_json("x = (a / b)"))])
+        server.gemini_client = FakeGeminiClient()
+        server.gemini_client._fake_models = models
+        server.gemini_client.aio.models = models
+        return await server._ncert_formula_one_read(b"fakebytes", "image/png", 0.0, "prompt", server.NCERT_FORMULA_MODEL_PRIMARY)
+    server._NCERT_FORMULA_KNOWN_BAD_MODELS.clear()
+    result = asyncio.run(run())
+    check("the read ultimately succeeds with the retry's own clean text", result.get("text") == "x = (a / b)", result)
+
+
+def test_truncated_read_still_truncated_after_retry_raises():
+    print("\n# A read that is STILL cut off after one retry raises NcertFormulaTruncatedError, never returns partial text")
+    async def run():
+        models = FakeGeminiModels(response=max_tokens_response("{\"kind\": \"tex"))
+        server.gemini_client = FakeGeminiClient()
+        server.gemini_client._fake_models = models
+        server.gemini_client.aio.models = models
+        return await server._ncert_formula_one_read(b"fakebytes", "image/png", 0.0, "prompt", server.NCERT_FORMULA_MODEL_PRIMARY)
+    server._NCERT_FORMULA_KNOWN_BAD_MODELS.clear()
+    raised = False
+    try:
+        asyncio.run(run())
+    except server.NcertFormulaTruncatedError:
+        raised = True
+    check("NcertFormulaTruncatedError is raised after the retry also fails", raised)
+
+
+def test_malformed_json_is_treated_as_truncated_and_retried():
+    print("\n# A response that claims STOP but whose text doesn't actually parse as JSON is treated the same as a truncation, and retried")
+    async def run():
+        models = FakeGeminiModels(responses=[FakeGeminiResponse("not valid json at all"), FakeGeminiResponse(text_json("x = (a / b)"))])
+        server.gemini_client = FakeGeminiClient()
+        server.gemini_client._fake_models = models
+        server.gemini_client.aio.models = models
+        return await server._ncert_formula_one_read(b"fakebytes", "image/png", 0.0, "prompt", server.NCERT_FORMULA_MODEL_PRIMARY)
+    server._NCERT_FORMULA_KNOWN_BAD_MODELS.clear()
+    result = asyncio.run(run())
+    check("malformed JSON on the first attempt is recovered by the retry", result.get("text") == "x = (a / b)", result)
+
+
+def test_endpoint_returns_cut_off_message_when_both_reads_stay_truncated():
+    print("\n# When every attempt of both reads comes back truncated, the endpoint returns the specific 'cut off' message, never partial text")
+    client, fake_gemini, recording = setup(response=max_tokens_response("{\"kind\""))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("the specific cut-off message is returned", data.get("error") == "Reading was cut off, try again or crop smaller", data)
+    check("each of the two reads was attempted exactly twice (one retry each)", len(fake_gemini._fake_models.calls) == 4, fake_gemini._fake_models.calls)
+
+
+def test_thinking_unsupported_model_is_retried_without_thinking_config():
+    print("\n# A model that rejects thinking_config outright is retried once, same model/prompt, without it -- never advances the model-fallback chain")
+    client, fake_gemini, recording = setup(
+        response=FakeGeminiResponse(text_json("x = (a / b)", counts(equals=1, fractions=1, lines=1))),
+        thinking_unsupported=True,
+    )
+    res = post_image(client, make_png_b64())
+    check("the request still succeeds once retried without thinking_config", res.status_code == 200 and "error" not in res.json(), res.text)
+    calls = fake_gemini._fake_models.calls
+    check("at least one call per read was retried without thinking_config",
+          any(getattr(c["config"], "thinking_config", None) is None for c in calls), calls)
+    check("the model that rejected thinking_config is NOT marked known-bad (a different trigger than model-not-found)",
+          server.NCERT_FORMULA_MODEL_PRIMARY not in server._NCERT_FORMULA_KNOWN_BAD_MODELS and
+          server.NCERT_FORMULA_MODEL_SECONDARY not in server._NCERT_FORMULA_KNOWN_BAD_MODELS)
+
+
+def test_stray_counts_line_in_lines_is_stripped_and_parsed_when_possible():
+    print("\n# A COUNTS line that leaks into 'lines' anyway (schema ignored) is still stripped from the text, no matter its spacing/[?...?] wrapping, and parsed when fully recoverable")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(json.dumps({
+        "kind": "text",
+        "lines": ["x = (a / b)", "COUNTS: equals = 1  fractions=1 arrows=0 lines=1 atoms=0 bonds=0"],
+    })))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("the stray COUNTS line never reaches the admin's text", "COUNTS" not in data.get("text", ""), data)
+    check("the real content line is kept", data.get("text") == "x = (a / b)", data)
+    check("no completeness warning -- the recovered stray counts matched the real text", not data.get("completeness_warning"), data)
+
+
+def test_stray_counts_line_with_a_dropped_field_is_still_stripped_but_not_guessed():
+    print("\n# The exact observed production bug: a stray COUNTS line with one field's number swallowed by its own [?...?] wrapping is still stripped, but never guessed at")
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(json.dumps({
+        "kind": "text",
+        "lines": ["x = (a / b)", "COUNTS: equals = 1 fractions = 1 arrows = 0 lines = 1 atoms = 0 [?bonds?]"],
+    })))
+    res = post_image(client, make_png_b64())
+    data = res.json()
+    check("the mangled stray COUNTS line is still fully removed from the text", "COUNTS" not in data.get("text", "") and "bonds" not in data.get("text", ""), data)
+    check("the real content line is kept", data.get("text") == "x = (a / b)", data)
+    check("no completeness warning is fabricated from an unparseable stray line", not data.get("completeness_warning"), data)
+
+
+def test_bold_vector_rule_is_present_in_the_prompt():
+    print("\n# The bold-upright-vector / dvec(r) convention for physics figures is part of the prompt")
+    prompt = server._NCERT_FORMULA_IMAGE_PROMPT
+    check("the prompt explains a bold upright letter is also a vector", "bold upright letter" in prompt, prompt)
+    check("the prompt gives the dvec(r) convention for a bold r inside an integral", "dvec(r)" in prompt, prompt)
 
 
 def main():
@@ -798,14 +986,22 @@ def main():
         test_missing_counts_line_is_not_treated_as_a_mismatch,
         test_struct_response_produces_a_struct_block_and_condensed_formula,
         test_struct_response_with_wrong_self_reported_counts_flags_completeness,
-        test_struct_response_with_invalid_json_falls_back_to_ring_path,
+        test_struct_response_with_no_structures_falls_back_to_ring_path,
         test_struct_response_with_non_adjacent_bond_falls_back_to_ring_path,
         test_ring_response_never_draws_a_ring_shows_formula_and_blocks_insert,
-        test_ring_response_with_invalid_json_still_blocks_insert_cleanly,
+        test_ring_response_with_missing_fields_still_blocks_insert_cleanly,
         test_disagreement_between_struct_and_text_reads_falls_back_to_ring_path,
         test_disagreement_between_struct_and_ring_falls_back_to_ring_path,
         test_both_reads_agreeing_on_struct_with_matching_atom_bond_counts_sets_no_warning,
         test_both_reads_agreeing_on_struct_kind_but_different_atom_counts_flags_completeness,
+        test_truncated_read_is_retried_once_then_succeeds,
+        test_truncated_read_still_truncated_after_retry_raises,
+        test_malformed_json_is_treated_as_truncated_and_retried,
+        test_endpoint_returns_cut_off_message_when_both_reads_stay_truncated,
+        test_thinking_unsupported_model_is_retried_without_thinking_config,
+        test_stray_counts_line_in_lines_is_stripped_and_parsed_when_possible,
+        test_stray_counts_line_with_a_dropped_field_is_still_stripped_but_not_guessed,
+        test_bold_vector_rule_is_present_in_the_prompt,
     ]
     for t in tests:
         t()
@@ -814,7 +1010,7 @@ def main():
     print("\n# Nothing about the image bytes or the transcribed text is ever printed beyond their lengths")
     import contextlib
     canary_text = "THIS_EXACT_STRING_MUST_NEVER_APPEAR_IN_LOGS_n_{CANARY}"
-    client, fake_gemini, recording = setup(response=FakeGeminiResponse(canary_text))
+    client, fake_gemini, recording = setup(response=FakeGeminiResponse(text_json(canary_text)))
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         post_image(client, make_png_b64())
@@ -823,11 +1019,10 @@ def main():
     # test_struct_and_ring_also_never_logged_beyond_lengths needs capsys too -- same standalone substitute.
     print("\n# A STRUCT/RING response's own atom labels / molecular formula never appear in stdout either, only lengths")
     canary_label = "CANARY_ATOM_LABEL_MUST_NEVER_APPEAR_IN_LOGS"
-    struct_json = (
-        '{"structures": [{"atoms": [{"id": "A", "label": "' + canary_label + '", "row": 0, "col": 0}, '
-        '{"id": "B", "label": "CH3", "row": 1, "col": 1}], "bonds": [{"a": "A", "b": "B", "order": 1}]}]}'
-    )
-    client3, fake_gemini3, recording3 = setup(response=FakeGeminiResponse("STRUCT:\n" + struct_json + "\nCOUNTS: equals=0 fractions=0 arrows=0 lines=1 atoms=2 bonds=1"))
+    structures = [{"atoms": [{"id": "A", "label": canary_label, "row": 0, "col": 0},
+                             {"id": "B", "label": "CH3", "row": 1, "col": 1}],
+                   "bonds": [{"a": "A", "b": "B", "order": 1}]}]
+    client3, fake_gemini3, recording3 = setup(response=FakeGeminiResponse(struct_json(structures, counts(lines=1, atoms=2, bonds=1))))
     buf2 = io.StringIO()
     with contextlib.redirect_stdout(buf2):
         post_image(client3, make_png_b64())
