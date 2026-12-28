@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""Load-test driver for the NEET AI STAGING backend only.
+
+Not imported by server.py or any other app code -- this is a standalone operator tool. See
+README.md for setup, environment variables, how to run a ramp plan, and how to read a report.
+
+Every run refuses to proceed unless its target is exactly the staging backend host and that
+host's own /health/ready reports it is running in fake-AI mode -- see validate_target() and
+preflight_check() below. This is the only thing standing between this script and a real bill on
+a real provider, so neither check is relaxed by any command-line flag.
+"""
+import argparse
+import asyncio
+import json
+import os
+import random
+import signal
+import string
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+HERE = Path(__file__).resolve().parent
+STATE_FILE = HERE / ".loadtest_users.json"
+RESULTS_DIR = HERE / "results"
+
+# The one allowed target -- see docs/staging.md / the staging Railway service. No flag can
+# widen this: --target is still passed through validate_target() below.
+ALLOWED_TARGET_HOST = "neet-ai-staging-production.up.railway.app"
+DEFAULT_TARGET = f"https://{ALLOWED_TARGET_HOST}"
+
+# The staging Supabase project's own ref (from its URL, https://<ref>.supabase.co). setup/
+# cleanup refuse to run against anything else, no matter what STAGING_SUPABASE_URL says.
+STAGING_SUPABASE_PROJECT_REF = "hyejyrvxkbvjecfapryj"
+
+_PRODUCTION_LOOKALIKE_HINTS = ("api.neet-ai.com", "neet-ai-production", "neet-ai.com")
+
+# Generic NEET-style questions across Physics/Chemistry/Biology, written for this script --
+# no book or question-bank text. Fake-AI mode never actually reads these (it ignores the
+# question and streams synthetic filler), so their content only needs to look plausible in
+# logs/traces, not be accurate.
+QUESTIONS = [
+    "What is the difference between osmosis and diffusion?",
+    "How does Newton's second law apply to a block sliding down a frictionless incline?",
+    "Explain the process of photosynthesis in a few steps.",
+    "What is the difference between mitosis and meiosis?",
+    "How do you balance a redox reaction?",
+    "What is the SI unit of electric resistance and how is it defined?",
+    "Explain Mendel's law of segregation with an example.",
+    "What is the difference between an exothermic and an endothermic reaction?",
+    "How does the human heart pump blood through the body?",
+    "What is the equivalent resistance of three resistors connected in series?",
+    "Explain the structure and function of a neuron.",
+    "What is the difference between kinetic energy and potential energy?",
+    "How does natural selection lead to evolution over time?",
+    "What is the ideal gas equation and what does each term in it mean?",
+    "Explain the difference between a covalent bond and an ionic bond.",
+    "What happens during the light and dark reactions of photosynthesis?",
+    "How is the pH of a solution calculated from its hydrogen ion concentration?",
+    "What is the law of conservation of momentum?",
+    "Explain the structure of DNA and its role in heredity.",
+    "What is the difference between an artery and a vein?",
+]
+
+
+def fail(message: str):
+    print(f"REFUSED: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def require_env(name: str) -> str:
+    value = os.environ.get(name, "")
+    if not value:
+        fail(f"{name} is not set")
+    return value
+
+
+def require_staging_supabase_url() -> str:
+    url = os.environ.get("STAGING_SUPABASE_URL", "")
+    if not url or STAGING_SUPABASE_PROJECT_REF not in url:
+        fail(
+            f"STAGING_SUPABASE_URL does not look like the staging project "
+            f"({STAGING_SUPABASE_PROJECT_REF}) -- refusing to touch it"
+        )
+    return url.rstrip("/")
+
+
+def validate_target(url: str) -> str:
+    """The only safety gate that matters more than this one: a non-staging host never gets a
+    single request from this script, no matter which command or flag was used to reach here."""
+    url = (url or "").rstrip("/")
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if parts.scheme != "https" or host != ALLOWED_TARGET_HOST:
+        hint = " -- this looks like a production address" if any(h in url for h in _PRODUCTION_LOOKALIKE_HINTS) else ""
+        fail(f"target must be exactly {DEFAULT_TARGET} -- got {url!r}{hint}")
+    return url
+
+
+async def preflight_check(client: httpx.AsyncClient, target: str):
+    """Refuses to proceed unless the target's own /health/ready confirms it is staging AND
+    running in fake-AI mode. This is what actually stops a real bill, not the host check alone
+    -- the host could be right and FAKE_AI_MODE could still be off on that deploy."""
+    try:
+        resp = await client.get(f"{target}/health/ready", timeout=10)
+        body = resp.json()
+    except Exception as e:
+        fail(f"could not reach or parse {target}/health/ready: {e}")
+    if body.get("env") != "staging":
+        fail(f"/health/ready reports env={body.get('env')!r}, not 'staging' -- refusing to load-test this target")
+    if body.get("fake_ai") is not True:
+        fail(
+            "/health/ready reports fake_ai is not true -- set FAKE_AI_MODE=true (and APP_ENV=staging) "
+            "on the staging Railway service before running this script"
+        )
+    print(f"Preflight OK: {target} -- env=staging fake_ai=true fake_embeddings={body.get('fake_embeddings')}")
+
+
+# ---------------------------------------------------------------- setup / cleanup
+
+def _random_password() -> str:
+    return "Lt-" + "".join(random.choices(string.ascii_letters + string.digits, k=24))
+
+
+async def cmd_setup(args):
+    supabase_url = require_staging_supabase_url()
+    service_key = require_env("STAGING_SUPABASE_SERVICE_KEY")
+    admin_password = os.environ.get("STAGING_ADMIN_PASSWORD", "")
+    target = validate_target(args.target)
+
+    if STATE_FILE.exists():
+        fail(f"{STATE_FILE.name} already exists -- run `cleanup` first, or remove it if you know it's stale")
+
+    headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}", "Content-Type": "application/json"}
+    users = []
+    async with httpx.AsyncClient(timeout=30) as client:
+        await preflight_check(client, target)
+        for i in range(args.count):
+            email = f"loadtest+{i}@example.invalid"
+            password = _random_password()
+            resp = await client.post(
+                f"{supabase_url}/auth/v1/admin/users", headers=headers,
+                json={"email": email, "password": password, "email_confirm": True},
+            )
+            if resp.status_code not in (200, 201):
+                print(f"  user {i}: FAILED to create (status {resp.status_code})", file=sys.stderr)
+                continue
+            user_id = resp.json()["id"]
+            login = await client.post(
+                f"{supabase_url}/auth/v1/token?grant_type=password", headers=headers,
+                json={"email": email, "password": password},
+            )
+            if login.status_code != 200:
+                print(f"  user {i}: created but sign-in FAILED (status {login.status_code})", file=sys.stderr)
+                continue
+            token = login.json()["access_token"]
+            if admin_password:
+                try:
+                    await client.post(
+                        f"{target}/admin/set-user-plan", headers={"X-Admin-Key": admin_password},
+                        json={"user_id": user_id, "plan": "pro"},
+                    )
+                except Exception as e:
+                    print(f"  user {i}: could not raise plan: {e}", file=sys.stderr)
+            users.append({"id": user_id, "email": email, "password": password, "token": token,
+                          "device_id": str(uuid.uuid4())})
+            if (i + 1) % 25 == 0 or i + 1 == args.count:
+                print(f"  created {i + 1}/{args.count}")
+
+    STATE_FILE.write_text(json.dumps(users, indent=2))
+    try:
+        os.chmod(STATE_FILE, 0o600)
+    except OSError:
+        pass  # best-effort on platforms without POSIX permission bits (e.g. Windows)
+    plan_note = "raised to 'pro' (950,000 tokens/day)" if admin_password else \
+        "left at the default plan -- set STAGING_ADMIN_PASSWORD to raise it so accounts don't hit the free daily cap mid-run"
+    print(f"\nCreated {len(users)}/{args.count} test accounts, plan {plan_note}.")
+    print(f"Saved to {STATE_FILE} -- keep this file out of git (it holds real session tokens).")
+
+
+async def cmd_cleanup(_args):
+    supabase_url = require_staging_supabase_url()
+    service_key = require_env("STAGING_SUPABASE_SERVICE_KEY")
+    if not STATE_FILE.exists():
+        print("Nothing to clean up -- no state file.")
+        return
+    users = json.loads(STATE_FILE.read_text())
+    headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}"}
+    deleted = 0
+    async with httpx.AsyncClient(timeout=30) as client:
+        for u in users:
+            uid = u["id"]
+            # Rows this load test itself can create for the account (see README's "What this
+            # touches" section) -- deleted before the auth user itself, in case the project's
+            # own foreign keys aren't set to cascade.
+            for table in ("active_sessions", "usage_log", "provider_usage_log"):
+                try:
+                    await client.delete(f"{supabase_url}/rest/v1/{table}", headers=headers,
+                                         params={"user_id": f"eq.{uid}"})
+                except Exception as e:
+                    print(f"  warning: could not clear {table} for {uid}: {e}", file=sys.stderr)
+            try:
+                resp = await client.delete(f"{supabase_url}/auth/v1/admin/users/{uid}", headers=headers)
+                if resp.status_code in (200, 204):
+                    deleted += 1
+                else:
+                    print(f"  warning: could not delete auth user {uid} (status {resp.status_code})", file=sys.stderr)
+            except Exception as e:
+                print(f"  warning: could not delete auth user {uid}: {e}", file=sys.stderr)
+    STATE_FILE.unlink()
+    print(f"Deleted {deleted}/{len(users)} test accounts and their rows. {STATE_FILE.name} removed.")
+
+
+# ---------------------------------------------------------------- run: metrics
+
+def percentile(values, p):
+    if not values:
+        return None
+    values = sorted(values)
+    k = (len(values) - 1) * p / 100
+    f, c = int(k), min(int(k) + 1, len(values) - 1)
+    if f == c:
+        return values[f]
+    return values[f] + (values[c] - values[f]) * (k - f)
+
+
+class StageMetrics:
+    def __init__(self):
+        self.requests = 0
+        self.errors_by_status = {}
+        self.exceptions = 0
+        self.rate_limited = 0
+        self.dropped = 0
+        self.ttft = []
+        self.total_time = []
+
+    def record_success(self, ttft: float, total: float):
+        self.requests += 1
+        self.ttft.append(ttft)
+        self.total_time.append(total)
+
+    def record_status(self, status: int):
+        self.requests += 1
+        self.errors_by_status[status] = self.errors_by_status.get(status, 0) + 1
+        if status == 429:
+            self.rate_limited += 1
+
+    def record_dropped(self):
+        self.requests += 1
+        self.exceptions += 1
+        self.dropped += 1
+
+
+class RunState:
+    """Shared across every stage: a global cap on total /chat requests, and the Ctrl+C kill
+    switch. Both are checked at the one point per loop iteration that starts an actual /chat
+    call -- heartbeat and /chats/sync are cheap and already bounded by their own per-account
+    rate limits, so they're not counted against the cap."""
+    def __init__(self, max_requests: int):
+        self.max_requests = max_requests
+        self.total_requests = 0
+        self.stop = False
+
+    def allow_request(self) -> bool:
+        if self.stop:
+            return False
+        if self.max_requests and self.total_requests >= self.max_requests:
+            return False
+        self.total_requests += 1
+        return True
+
+
+# ---------------------------------------------------------------- run: one virtual student
+
+async def student_loop(client, user, target, stage_deadline, state, metrics, think_min, think_max,
+                        loadtest_key, burst_event):
+    headers = {
+        "Authorization": f"Bearer {user['token']}",
+        "X-Device-Id": user["device_id"],
+        "X-Loadtest-Key": loadtest_key,
+        "Content-Type": "application/json",
+    }
+    is_first_heartbeat = True
+    while not state.stop and time.monotonic() < stage_deadline:
+        try:
+            await client.post(
+                f"{target}/session/heartbeat", headers=headers, timeout=10,
+                json={"user_id": user["id"], "device_id": user["device_id"],
+                      "device_label": "loadtest", "is_login": is_first_heartbeat},
+            )
+        except Exception:
+            pass
+        is_first_heartbeat = False
+
+        if burst_event is not None:
+            # Burst students line up here and are released together (see run_stage) so their
+            # /chat calls land in the same second, instead of each starting on its own schedule.
+            await burst_event.wait()
+
+        if not state.allow_request():
+            break
+        question = random.choice(QUESTIONS)
+        start = time.monotonic()
+        first_byte_at = None
+        status = None
+        dropped = False
+        try:
+            async with client.stream(
+                "POST", f"{target}/chat", headers=headers, timeout=90,
+                # skip_cache: True -- otherwise many students asking the same built-in question
+                # would hit the shared answer cache instead of actually exercising generation.
+                json={"text": question, "skip_cache": True},
+            ) as resp:
+                status = resp.status_code
+                async for chunk in resp.aiter_text():
+                    if chunk and first_byte_at is None:
+                        first_byte_at = time.monotonic()
+        except Exception:
+            dropped = True
+        total = time.monotonic() - start
+
+        if dropped:
+            metrics.record_dropped()
+        elif status != 200:
+            metrics.record_status(status)
+        else:
+            metrics.record_success((first_byte_at or time.monotonic()) - start, total)
+
+        try:
+            await client.get(f"{target}/chats/sync", headers=headers, timeout=10)
+        except Exception:
+            pass
+
+        remaining = stage_deadline - time.monotonic()
+        if remaining <= 0 or state.stop:
+            break
+        await asyncio.sleep(max(0.0, min(random.uniform(think_min, think_max), remaining)))
+
+
+async def run_stage(client, users, target, concurrency, duration, state, think_min, think_max,
+                     burst_pct, stagger_seconds, loadtest_key):
+    metrics = StageMetrics()
+    stage_deadline = time.monotonic() + duration
+
+    pool = users[:concurrency]
+    if len(pool) < concurrency:
+        print(f"  warning: only {len(pool)} test accounts for a {concurrency}-student stage -- "
+              f"reusing accounts (run `setup --count {concurrency}` for one account per student)", file=sys.stderr)
+        pool = [users[i % len(users)] for i in range(concurrency)]
+
+    burst_count = round(concurrency * burst_pct / 100)
+    burst_indices = set(random.sample(range(concurrency), burst_count)) if burst_count else set()
+    burst_event = asyncio.Event() if burst_count else None
+
+    async def release_burst():
+        await asyncio.sleep(min(3.0, duration / 4 if duration else 3.0))
+        if burst_event is not None:
+            burst_event.set()
+
+    async def one_student(i, user):
+        if i not in burst_indices and stagger_seconds > 0:
+            jitter = random.uniform(0, stagger_seconds)
+            await asyncio.sleep(max(0.0, min(jitter, stage_deadline - time.monotonic())))
+        await student_loop(client, user, target, stage_deadline, state, metrics, think_min, think_max,
+                            loadtest_key, burst_event if i in burst_indices else None)
+
+    tasks = [asyncio.create_task(one_student(i, user)) for i, user in enumerate(pool)]
+    release_task = asyncio.create_task(release_burst()) if burst_count else None
+    await asyncio.gather(*tasks, return_exceptions=True)
+    if release_task:
+        release_task.cancel()
+    return metrics
+
+
+def print_stage_summary(concurrency, metrics, duration):
+    achieved_rps = metrics.requests / duration if duration else 0.0
+    print(f"  chat requests: {metrics.requests}  errors: {sum(metrics.errors_by_status.values())}  "
+          f"429s: {metrics.rate_limited}  dropped streams: {metrics.dropped}  achieved RPS: {achieved_rps:.2f}")
+    if metrics.ttft:
+        print(f"  time-to-first-token p50/p95/p99 (s): "
+              f"{percentile(metrics.ttft, 50):.2f} / {percentile(metrics.ttft, 95):.2f} / {percentile(metrics.ttft, 99):.2f}")
+    if metrics.total_time:
+        print(f"  total answer time   p50/p95/p99 (s): "
+              f"{percentile(metrics.total_time, 50):.2f} / {percentile(metrics.total_time, 95):.2f} / {percentile(metrics.total_time, 99):.2f}")
+
+
+def write_report(path: Path, target: str, results, args):
+    lines = [
+        "# Load test report", "",
+        f"- Target: {target}",
+        f"- Started: {datetime.now(timezone.utc).isoformat()}",
+        f"- Stages: {args.stages}",
+        f"- Stage duration: {args.stage_seconds}s",
+        f"- Burst: {args.burst_pct}% of each stage, think time: {args.think_min}-{args.think_max}s",
+        f"- Global request cap: {args.max_requests or 'none'}",
+        "",
+    ]
+    for concurrency, m in results:
+        achieved_rps = m.requests / args.stage_seconds if args.stage_seconds else 0.0
+        lines += [
+            f"## Stage: {concurrency} concurrent students", "",
+            f"- chat requests: {m.requests}",
+            f"- errors by HTTP status: {m.errors_by_status or 'none'}",
+            f"- 429 (rate limited) count: {m.rate_limited}",
+            f"- dropped/failed streams: {m.dropped}",
+            f"- achieved requests/sec: {achieved_rps:.2f}",
+        ]
+        if m.ttft:
+            lines.append(
+                f"- time to first token p50/p95/p99 (s): "
+                f"{percentile(m.ttft, 50):.2f} / {percentile(m.ttft, 95):.2f} / {percentile(m.ttft, 99):.2f}"
+            )
+        if m.total_time:
+            lines.append(
+                f"- total answer time p50/p95/p99 (s): "
+                f"{percentile(m.total_time, 50):.2f} / {percentile(m.total_time, 95):.2f} / {percentile(m.total_time, 99):.2f}"
+            )
+        lines.append("")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+async def cmd_run(args):
+    target = validate_target(args.target)
+    loadtest_key = require_env("LOADTEST_KEY")
+    if not STATE_FILE.exists():
+        fail(f"no {STATE_FILE.name} -- run `loadtest.py setup --count N` first")
+    users = json.loads(STATE_FILE.read_text())
+    if not users:
+        fail("state file has no users -- setup failed earlier?")
+
+    stages = [int(s.strip()) for s in args.stages.split(",") if s.strip()]
+    state = RunState(args.max_requests)
+    RESULTS_DIR.mkdir(exist_ok=True)
+    report_path = RESULTS_DIR / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.md"
+
+    def handle_sigint(_signum, _frame):
+        if state.stop:
+            print("\nForce quitting.")
+            raise SystemExit(1)
+        print("\nStopping (Ctrl+C again to force quit)...")
+        state.stop = True
+    signal.signal(signal.SIGINT, handle_sigint)
+
+    results = []
+    limits = httpx.Limits(max_connections=max(stages) + 50, max_keepalive_connections=max(stages) + 50)
+    async with httpx.AsyncClient(timeout=90, limits=limits) as client:
+        await preflight_check(client, target)
+        for concurrency in stages:
+            if state.stop:
+                break
+            print(f"\n=== Stage: {concurrency} concurrent students for {args.stage_seconds}s ===")
+            metrics = await run_stage(client, users, target, concurrency, args.stage_seconds, state,
+                                       args.think_min, args.think_max, args.burst_pct, args.stagger_seconds,
+                                       loadtest_key)
+            results.append((concurrency, metrics))
+            print_stage_summary(concurrency, metrics, args.stage_seconds)
+
+    write_report(report_path, target, results, args)
+    print(f"\nReport written to {report_path}")
+
+
+# ---------------------------------------------------------------- CLI
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="Load-test driver for the NEET AI staging backend only.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_setup = sub.add_parser("setup", help="create N test accounts on staging")
+    p_setup.add_argument("--count", type=int, required=True)
+    p_setup.add_argument("--target", default=DEFAULT_TARGET)
+
+    sub.add_parser("cleanup", help="delete the test accounts created by setup, and their rows")
+
+    p_run = sub.add_parser("run", help="run the ramp plan against staging")
+    p_run.add_argument("--target", default=DEFAULT_TARGET)
+    p_run.add_argument("--stages", default="50,100,250,500,1000", help="comma-separated concurrency levels")
+    p_run.add_argument("--stage-seconds", type=float, default=300.0, help="how long to hold each stage")
+    p_run.add_argument("--think-min", type=float, default=20.0)
+    p_run.add_argument("--think-max", type=float, default=60.0)
+    p_run.add_argument("--burst-pct", type=float, default=0.0, help="%% of each stage's students that fire at once")
+    p_run.add_argument("--stagger-seconds", type=float, default=5.0, help="spread for non-burst students' first request")
+    p_run.add_argument("--max-requests", type=int, default=0, help="global cap across the whole run, 0 = unlimited")
+
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    if args.command == "setup":
+        asyncio.run(cmd_setup(args))
+    elif args.command == "cleanup":
+        asyncio.run(cmd_cleanup(args))
+    elif args.command == "run":
+        asyncio.run(cmd_run(args))
+
+
+if __name__ == "__main__":
+    main()
