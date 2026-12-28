@@ -171,6 +171,9 @@
   .q-meta-grid { display: grid; grid-template-columns: 90px 90px 90px 1fr; gap: 10px; align-items: start; }
   .q-meta-grid .checkbox-field { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin-top: 2px; }
   .q-meta-grid .checkbox-field label { margin: 0; text-transform: none; font-size: 12px; color: #ccc; }
+  /* "Review before publishing" tick box in the summary bar -- see reviewBeforePublishingEnabled(). */
+  .review-gate-check { display: flex; align-items: center; gap: 7px; font-size: 12px; color: #ccc; }
+  .review-gate-check input { margin: 0; }
   .q-suggestion-hint { font-size: 11px; color: #666; margin-top: 4px; }
   .q-suggestion-hint.confident { color: #4ade80; }
 
@@ -495,6 +498,9 @@
     <div class="stat"><b id="statDiagramCount">0</b> flagged with a diagram</div>
     <div class="stat"><b id="statSavedCount">0</b> saved</div>
     <div class="stat"><b id="statUnsavedCount">0</b> unsaved</div>
+    <label class="review-gate-check" id="reviewGateCheckRow">
+      <input type="checkbox" id="reviewBeforePublishingCheckbox" onchange="onReviewBeforePublishingChange(this)"/> Review before publishing
+    </label>
     <div class="spacer"></div>
     <button type="button" class="action-btn danger" onclick="clearAllBlocks()">Clear All</button>
     <button type="button" class="action-btn" onclick="addMissedQuestion()">+ Add Missed Question</button>
@@ -573,6 +579,31 @@
   let scanFilenameMatch = null; // {chapter, score, tied} from the last scanned PDF's filename, or null
   let inputMode = 'pdf';      // 'pdf' (Claude Vision scan) or 'paste' (Mathpix/SimpleTex text) -- which input panel is showing
   const DRAFT_STORAGE_KEY = 'pdf_review_draft_v1'; // versioned so a future schema change can't crash on an old saved draft
+  // "Review before publishing" tick box -- remembered per browser, ticked by default (the safe
+  // choice: every new admin upload is held for review, same as a real contractor upload, unless
+  // the admin deliberately turns it off). Wrapped in try/catch per this file's own existing
+  // localStorage convention (private browsing / quota exceeded must never crash the page).
+  const REVIEW_BEFORE_PUBLISHING_KEY = 'pdf_review_hold_for_review';
+  function reviewBeforePublishingEnabled() {
+    try {
+      const v = localStorage.getItem(REVIEW_BEFORE_PUBLISHING_KEY);
+      return v === null ? true : v === '1';
+    } catch (e) { return true; }
+  }
+  function setReviewBeforePublishing(v) {
+    try { localStorage.setItem(REVIEW_BEFORE_PUBLISHING_KEY, v ? '1' : '0'); } catch (e) { /* ignore */ }
+  }
+
+  // Turning the tick box OFF needs a deliberate confirm (these questions go live immediately,
+  // skipping the Contractor Queue review step entirely) -- turning it back ON never does, since
+  // re-enabling the safe default needs no second thought. Reverts the checkbox on Cancel so its
+  // visible state always matches what's actually remembered.
+  async function onReviewBeforePublishingChange(checkbox) {
+    if (checkbox.checked) { setReviewBeforePublishing(true); return; }
+    const ok = await showConfirmModal('These questions will go live to students immediately. Continue?', { confirmLabel: 'Continue', danger: true });
+    if (!ok) { checkbox.checked = true; return; }
+    setReviewBeforePublishing(false);
+  }
   let pendingDraft = null; // parsed draft object while the resume/discard banner is showing, null otherwise
   let autoSaveTimer = null;
   const MIN_SUBJECT_ROWS_FOR_SUGGESTION = 15;
@@ -753,6 +784,7 @@
   function enterDashboard() {
     document.getElementById('gateOverlay').style.display = 'none';
     document.getElementById('dashboard').style.display = 'block';
+    document.getElementById('reviewBeforePublishingCheckbox').checked = reviewBeforePublishingEnabled();
     checkForDraftAndShowBanner();
     // Deferred to a fresh tick: a returning session (adminKey already in sessionStorage) calls
     // enterDashboard() synchronously from the bottom of this same top-level script, before the
@@ -798,6 +830,10 @@
     document.getElementById('mockNameSection').style.display = mockMode ? 'block' : 'none';
     document.getElementById('pdfLayoutRow').style.display = mockMode ? 'none' : 'block';
     document.getElementById('mockLayoutNote').style.display = mockMode ? 'block' : 'none';
+    // Review before publishing is a PYQ-paper concept (the Contractor Queue) -- mock exams have
+    // their own, separate review flow (mock_exam_columns.sql) that already forces review_status
+    // ="pending" either way, so the tick box has nothing to do in mock mode and stays hidden.
+    document.getElementById('reviewGateCheckRow').style.display = mockMode ? 'none' : 'flex';
     document.getElementById('mockCompletenessPanel').style.display = 'none';
     // Paste mode (Mathpix/SimpleTex) is a PYQ-only input path -- mock exam only ever comes from
     // a PDF scan, so that tab is hidden rather than left to silently misbehave in mock mode.
@@ -1177,6 +1213,10 @@
     document.getElementById('mockNameSection').style.display = mockMode ? 'block' : 'none';
     document.getElementById('pdfLayoutRow').style.display = mockMode ? 'none' : 'block';
     document.getElementById('mockLayoutNote').style.display = mockMode ? 'block' : 'none';
+    // Review before publishing is a PYQ-paper concept (the Contractor Queue) -- mock exams have
+    // their own, separate review flow (mock_exam_columns.sql) that already forces review_status
+    // ="pending" either way, so the tick box has nothing to do in mock mode and stays hidden.
+    document.getElementById('reviewGateCheckRow').style.display = mockMode ? 'none' : 'flex';
     const pasteTab = document.querySelector('.mode-btn[data-mode="paste"]');
     if (pasteTab) pasteTab.style.display = mockMode ? 'none' : '';
     if (mockMode) {
@@ -3829,7 +3869,7 @@
       const res = await fetch(`${API_BASE}/admin/pyq-bulk-create`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ questions: [payload], batch_id: currentBatchId })
+        body: JSON.stringify({ questions: [payload], batch_id: currentBatchId, hold_for_review: !mockMode && reviewBeforePublishingEnabled() })
       });
       if (res.status === 401) return logout();
       if (!res.ok) {
@@ -3952,7 +3992,7 @@
         const res = await fetch(`${API_BASE}/admin/pyq-bulk-create`, {
           method: 'POST',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ questions: toSave.map(t => t.payload), batch_id: currentBatchId })
+          body: JSON.stringify({ questions: toSave.map(t => t.payload), batch_id: currentBatchId, hold_for_review: !mockMode && reviewBeforePublishingEnabled() })
         });
         if (res.status === 401) return logout();
         if (!res.ok) { alert('Bulk save failed: ' + await describeHttpError(res)); return; }

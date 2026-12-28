@@ -11133,9 +11133,21 @@ function plainTextFromMarkdown(text) {
                                              // backend-only safety net and deliberately has no
                                              // frontend constant at all -- it must never be
                                              // knowable from this file.
-    const AVG_TOKENS_PER_DOUBT = 5400;     // rough display-only estimate, not the real enforcement --
+    const AVG_TOKENS_PER_DOUBT = 3950;     // rough display-only estimate, not the real enforcement --
                                             // real blended average across all 3 providers, measured
-                                            // from provider_usage_log (2026-08-27, n=285)
+                                            // from provider_usage_log (2026-12-28, n=383, 2026-11-01
+                                            // to now, one contaminated day of live audit-sweep
+                                            // traffic excluded). Bills cache_miss+output only for
+                                            // DeepSeek/Qwen (see log_token_usage_with_bonus in
+                                            // server.py) -- that provider-side prompt-caching change
+                                            // landed mid-October and is why this dropped from the
+                                            // previous 5400 (2026-08-27, pre-dates that billing
+                                            // change entirely). Still pulled well above the ~1,700-
+                                            // 2,000 token median by the minority of doubts that are
+                                            // image/PDF (routed to Gemini, no cache-hit billing
+                                            // exclusion there, ~16k tokens avg) or hit DeepSeek's
+                                            // peak-hour Qwen fallback (lower cache-hit rate) --
+                                            // re-measure with the same query if that mix shifts.
     const WARNING_THRESHOLD_DOUBTS = 3;
 
     function formatCountdown(ms) {

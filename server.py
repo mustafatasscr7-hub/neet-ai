@@ -1675,6 +1675,19 @@ class PyqBulkCreate(BaseModel):
     # duplicate-content check below for every question in this request, for a deliberate re-add
     # (e.g. a genuine replacement). Defaults to the safe (checked) behavior.
     allow_duplicate: bool = False
+    # Admin-upload review gate (the contractor uploads through the admin page, so those rows
+    # bypassed every review step entirely, going straight to review_status="approved" -- the
+    # actual bug this field fixes). Read only for role=="admin" (a contractor's own request has
+    # no reason to set it, and is already always pending regardless); defaults to True -- missing
+    # or malformed is the SAFE failure, never silently approved -- so an old cached admin page,
+    # or any caller that forgets to send it, still holds new rows for review instead of
+    # publishing them. True makes a question save with the exact same attribution a real
+    # contractor upload gets (uploaded_by="contractor", uploader_name=CONTRACTOR_UPLOADER_NAME,
+    # review_status="pending"), landing in the same Contractor Queue and payout tally -- see
+    # admin_pyq_bulk_create's own comment for exactly where this applies, and why a mock-exam row
+    # (q.source == "mock") is excluded even when this is True, since that review pipeline is
+    # separate and already forces review_status=pending on its own either way.
+    hold_for_review: bool = True
 
 class PageRange(BaseModel):
     start: int
@@ -2180,11 +2193,12 @@ async def _check_otp_limits(phone: str, ip: str):
 
 # Supabase's newer "sb_secret_..." key format (unlike the legacy service_role JWT it will
 # eventually replace) is rejected outright if it is ever sent as Authorization: Bearer -- apikey
-# alone is both necessary and sufficient for service-role access to REST/Storage/RPC, so every
-# server-side call authenticated with SUPABASE_SERVICE_KEY goes through this one helper instead
-# of building its own header dict, to keep that one fact true everywhere at once. This has no
-# effect on a USER's own "Authorization: Bearer <their access token>" headers elsewhere in this
-# file -- those are a completely different credential and are untouched by this.
+# alone is both necessary and sufficient for service-role access to REST/RPC, so every REST/RPC
+# call authenticated with SUPABASE_SERVICE_KEY goes through this one helper instead of building
+# its own header dict, to keep that one fact true everywhere at once. This has no effect on a
+# USER's own "Authorization: Bearer <their access token>" headers elsewhere in this file -- those
+# are a completely different credential and are untouched by this. Storage is NOT the same API --
+# see storage_headers() just below, which this one used to claim (wrongly) also covered Storage.
 def service_headers(extra: Optional[dict] = None) -> dict:
     headers = {"apikey": SUPABASE_SERVICE_KEY, "Content-Type": "application/json"}
     if extra:
@@ -2192,6 +2206,28 @@ def service_headers(extra: Optional[dict] = None) -> dict:
     return headers
 
 ADMIN_HEADERS = service_headers()
+
+# Unlike REST/RPC above, Supabase's Storage API 400s with "headers must have required property
+# 'authorization'" if the Authorization header is absent, confirmed directly against this
+# project -- apikey alone, sufficient everywhere else, is not enough here. Storage does accept
+# the service key sent this way (it does not try to decode it as a JWT the way Edge Functions'
+# verify_jwt platform check does, which is the specific thing the "rejected outright" warning
+# above is actually about), so this is the one deliberate place in this codebase that puts
+# SUPABASE_SERVICE_KEY into an Authorization: Bearer header -- every Storage call (`/storage/v1/
+# ...`) must go through this helper instead of ADMIN_HEADERS/service_headers(), which 400 there.
+# test_no_service_key_bearer.py allows exactly this one construction (see its ALLOWLIST) and
+# still flags any other.
+def storage_headers(extra: Optional[dict] = None) -> dict:
+    headers = {
+        "apikey": SUPABASE_SERVICE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",  # storage-api-requires-this-header
+        "Content-Type": "application/json",
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+STORAGE_HEADERS = storage_headers()
 
 # Same reasoning as service_headers() above, for the anon-equivalent SUPABASE_KEY: Supabase's
 # newer "sb_publishable_..." key format is not a JWT and is rejected if ever sent as
@@ -6649,7 +6685,7 @@ async def _fetch_chat_upload_pdf_bytes(ref: str, user_id: str) -> Optional[bytes
     if not path or not path.endswith(".pdf"):
         return None
     async def _get():
-        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=ADMIN_HEADERS, timeout=30)
+        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=STORAGE_HEADERS, timeout=30)
         resp.raise_for_status()
         return resp.content
     try:
@@ -6808,7 +6844,7 @@ async def _fetch_chat_upload_image_bytes(ref: str, user_id: str) -> Optional[tup
     if not path or path.endswith(".pdf") or ".thumb." in path:
         return None
     async def _get():
-        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=ADMIN_HEADERS, timeout=30)
+        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=STORAGE_HEADERS, timeout=30)
         resp.raise_for_status()
         return resp
     try:
@@ -8041,10 +8077,15 @@ _EMOJI_RE = re.compile(
     "]+"
 )
 
+_EM_DASH_RE = re.compile(r"[ \t]*—[ \t]*")
+
 def _clean_plain_text(s: str) -> str:
     """Em dash -> spaced hyphen, emoji stripped. Only ever applied to text already confirmed to
-    be OUTSIDE a code fence, inline code span, or math delimiter -- see _sanitize_text_scan."""
-    return _EMOJI_RE.sub("", s.replace("—", " - "))
+    be OUTSIDE a code fence, inline code span, or math delimiter -- see _sanitize_text_scan.
+    Consumes any horizontal whitespace already touching the dash before inserting exactly one
+    space on each side -- a plain s.replace(chr(0x2014), " - ") doubled up to "word  -  word"
+    whenever the source (the normal case) already had a space on each side of the em dash."""
+    return _EMOJI_RE.sub("", _EM_DASH_RE.sub(" - ", s))
 
 _CODE_MATH_MARKER_RE = re.compile(r"```|\$\$|\$|`")
 _MARKER_OPEN_STATE = {"```": "fence", "`": "inline_code", "$$": "display_math", "$": "inline_math"}
@@ -8745,7 +8786,7 @@ async def _refetch_images_as_attachments(refs: list, user_id: str) -> list:
         path = _chat_upload_path(ref, user_id)
         if not path or path.endswith(".pdf"):
             continue
-        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=ADMIN_HEADERS, timeout=30)
+        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=STORAGE_HEADERS, timeout=30)
         resp.raise_for_status()
         mime = resp.headers.get("content-type", "image/png").split(";")[0].strip()
         attachments.append(_RefetchedImageAttachment(base64.b64encode(resp.content).decode("ascii"), mime))
@@ -17080,16 +17121,10 @@ async def admin_pyq_diagram_upload(body: DiagramUploadRequest, _: None = Depends
     import uuid
     path = f"{uuid.uuid4().hex}.{ext}"
     try:
-        # apikey alone 400s on Supabase's Storage API ("headers must have required property
-        # 'authorization'"), confirmed directly against this project -- service_headers() (used
-        # for the rest of this codebase's Storage calls, including chat uploads) never sets it.
-        # Added here, scoped to just this endpoint, since it's what this change needs to actually
-        # work; the same gap elsewhere is a separate, broader fix not made as part of this one.
         response = http_requests.post(
             f"{SUPABASE_URL}/storage/v1/object/Q-Daigrams-BIO/{path}",
-            headers=service_headers({
+            headers=storage_headers({
                 "Content-Type": best_content_type or body.media_type,
-                "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
                 "cache-control": DIAGRAM_CACHE_CONTROL,
             }),
             data=file_bytes
@@ -17121,13 +17156,10 @@ async def admin_diagram_upload(body: DiagramUploadRequest, _: None = Depends(ver
     import uuid
     path = f"{uuid.uuid4().hex}.{ext}"
     try:
-        # See /admin/pyq-diagram-upload's identical comment on the added Authorization header --
-        # same Storage API requirement, same bucket-agnostic gap, fixed the same way here.
         response = http_requests.post(
             f"{SUPABASE_URL}/storage/v1/object/{DIAGRAMS_BUCKET}/{path}",
-            headers=service_headers({
+            headers=storage_headers({
                 "Content-Type": best_content_type or body.media_type,
-                "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
                 "cache-control": DIAGRAM_CACHE_CONTROL,
             }),
             data=file_bytes
@@ -17232,7 +17264,7 @@ async def _sign_chat_upload_paths(paths) -> Dict[str, tuple]:
             missing.append(path)
     for i in range(0, len(missing), CHAT_UPLOAD_SIGN_MAX_REFS):
         resp = await async_client.post(
-            f"{SUPABASE_URL}/storage/v1/object/sign/{CHAT_UPLOADS_BUCKET}", headers=ADMIN_HEADERS, timeout=15,
+            f"{SUPABASE_URL}/storage/v1/object/sign/{CHAT_UPLOADS_BUCKET}", headers=STORAGE_HEADERS, timeout=15,
             json={"expiresIn": CHAT_UPLOAD_URL_TTL_SECONDS, "paths": missing[i:i + CHAT_UPLOAD_SIGN_MAX_REFS]}
         )
         if resp.status_code >= 400:
@@ -17300,7 +17332,7 @@ async def _cleanup_deleted_chat_uploads(user_id: str, deleted_messages: list) ->
         # Batched, same 100-per-call shape as /account/delete's own storage cleanup below.
         for i in range(0, len(to_delete), 100):
             resp = await async_client.request(
-                "DELETE", f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}", headers=ADMIN_HEADERS, timeout=30,
+                "DELETE", f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}", headers=STORAGE_HEADERS, timeout=30,
                 json={"prefixes": to_delete[i:i + 100]}
             )
             if resp.status_code >= 400:
@@ -17316,7 +17348,7 @@ async def _store_chat_upload(path: str, file_bytes: bytes, media_type: str) -> d
     which only read `url` (they save it, so it works for CHAT_UPLOAD_URL_TTL_SECONDS)."""
     response = await async_client.post(
         f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", timeout=60,
-        headers={**ADMIN_HEADERS, "Content-Type": media_type, "cache-control": f"max-age={CHAT_UPLOAD_URL_TTL_SECONDS}"},
+        headers={**STORAGE_HEADERS, "Content-Type": media_type, "cache-control": f"max-age={CHAT_UPLOAD_URL_TTL_SECONDS}"},
         content=file_bytes
     )
     if response.status_code >= 400:
@@ -17707,7 +17739,7 @@ async def _account_list_storage_folder(bucket: str, folder: str) -> set:
     paths, offset = set(), 0
     while True:
         resp = await async_client.post(
-            f"{SUPABASE_URL}/storage/v1/object/list/{bucket}", headers=ADMIN_HEADERS, timeout=30,
+            f"{SUPABASE_URL}/storage/v1/object/list/{bucket}", headers=STORAGE_HEADERS, timeout=30,
             json={"prefix": folder, "limit": 1000, "offset": offset}
         )
         if resp.status_code >= 400:
@@ -17782,7 +17814,7 @@ async def account_delete(body: AccountDeleteRequest, _: None = Depends(rate_limi
             upload_paths = sorted(bucket_paths)
             for i in range(0, len(upload_paths), 100):
                 resp = await async_client.request(
-                    "DELETE", f"{SUPABASE_URL}/storage/v1/object/{bucket}", headers=ADMIN_HEADERS, timeout=30,
+                    "DELETE", f"{SUPABASE_URL}/storage/v1/object/{bucket}", headers=STORAGE_HEADERS, timeout=30,
                     json={"prefixes": upload_paths[i:i + 100]}
                 )
                 if resp.status_code >= 400:
@@ -18168,7 +18200,7 @@ async def admin_diagram_delete(diagram_id: int, _: None = Depends(verify_admin))
             # removing the DB row, since an orphaned storage object is harmless either way.
             await async_client.delete(
                 f"{SUPABASE_URL}/storage/v1/object/{DIAGRAMS_BUCKET}/{storage_path}",
-                headers=ADMIN_HEADERS
+                headers=STORAGE_HEADERS
             )
         del_resp = await async_client.delete(
             f"{SUPABASE_URL}/rest/v1/diagrams",
@@ -18437,6 +18469,16 @@ async def admin_pyq_bulk_create(body: PyqBulkCreate, role: str = Depends(verify_
         item["uploaded_by"] = role
         item["batch_id"] = batch_id
         item["review_status"] = "pending" if role == "contractor" else "approved"
+        # Admin-upload review gate (PyqBulkCreate.hold_for_review's own docstring) -- applied
+        # BEFORE the per-question admin-override block right below, so an explicit review_status/
+        # uploaded_by/uploader_name a caller sends (the undo-delete restore in admin-pyq-
+        # preview.html, which must reproduce a previously deleted row's own exact values) still
+        # wins over this default. Never applied to a mock-exam row (q.source == "mock") -- that
+        # review pipeline is a separate, unrelated flow this feature must leave alone.
+        if role == "admin" and body.hold_for_review and q.source != "mock":
+            item["review_status"] = "pending"
+            item["uploaded_by"] = "contractor"
+            item["uploader_name"] = CONTRACTOR_UPLOADER_NAME
         if role == "admin":
             if q.review_status in PYQ_REVIEW_STATUSES:
                 item["review_status"] = q.review_status
@@ -18786,7 +18828,7 @@ async def _delete_unshared_mock_diagrams(rows: list):
             continue
         path = url[len(prefix):]
         try:
-            resp = await async_client.delete(f"{SUPABASE_URL}/storage/v1/object/Q-Daigrams-BIO/{path}", headers=ADMIN_HEADERS)
+            resp = await async_client.delete(f"{SUPABASE_URL}/storage/v1/object/Q-Daigrams-BIO/{path}", headers=STORAGE_HEADERS)
             if resp.status_code >= 400:
                 print(f"MOCK DELETE STORAGE CLEANUP FAILED ({path}): {resp.status_code}", flush=True)
         except Exception as e:
@@ -20105,6 +20147,147 @@ async def admin_pyq_clear_duplicate_flag(body: PyqClearDuplicateFlagRequest, _: 
     except Exception as e:
         print(f"ADMIN PYQ CLEAR DUPLICATE FLAG ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
+
+# ---------------- Admin-upload review gate: send existing rows to review / undo ----------------
+# Part 2 of the task above PyqBulkCreate.hold_for_review: a PDF uploaded through the admin page
+# BEFORE this feature shipped has every one of its questions sitting as uploaded_by="admin",
+# uploader_name=None, review_status="approved" -- already live to students, never reviewed. This
+# lets an admin move an already-uploaded PDF's rows into the same review pipeline a fresh
+# contractor-style upload now gets, and undo it if sent by mistake. One global "last send" slot
+# (module-level, not per-admin-session) -- there is only ever one real admin using this tool at a
+# time in practice, and "the last send" is explicitly what the task asks to be undoable, not an
+# arbitrary earlier one.
+_PYQ_REVIEW_GATE_LAST_SEND: Optional[dict] = None  # {"ids": [...], "source_pdf_filename": str, "count": int} or None
+
+
+async def _pyq_review_gate_matching_ids(source_pdf_filename: str) -> list:
+    """Every row id a "Send to review" on this PDF would affect: an admin-uploaded, already-
+    approved row with this exact filename. Paged defensively (the real use case, 216 rows across
+    3 PDFs, fits in one page either way) the same way admin_pyq_contractor_duplicates already
+    pages its own id-only fetch."""
+    ids = []
+    offset, page_size = 0, 1000
+    while True:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+            params={"source_pdf_filename": f"eq.{source_pdf_filename}", "uploaded_by": "eq.admin",
+                    "review_status": "eq.approved", "select": "id", "order": "id.asc",
+                    "limit": page_size, "offset": offset},
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(resp.text)
+        page = resp.json()
+        ids.extend(r["id"] for r in page)
+        if len(page) < page_size:
+            break
+        offset += page_size
+    return ids
+
+
+class PyqSendToReviewRequest(BaseModel):
+    source_pdf_filename: str
+
+
+@app.get("/admin/pyq-send-to-review-count")
+async def admin_pyq_send_to_review_count(source_pdf_filename: str, _: None = Depends(verify_admin)):
+    """Read-only preview for the confirm dialog -- how many rows a Send to review on this
+    filename would actually affect, computed fresh (never the Processed PDFs popup's own cached
+    per-PDF counts, which aren't scoped to uploaded_by="admin" specifically)."""
+    filename = (source_pdf_filename or "").strip()
+    if not filename:
+        return {"error": "source_pdf_filename is required"}
+    try:
+        ids = await _pyq_review_gate_matching_ids(filename)
+    except Exception as e:
+        print(f"ADMIN PYQ SEND TO REVIEW COUNT ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    return {"count": len(ids)}
+
+
+@app.post("/admin/pyq-send-to-review")
+async def admin_pyq_send_to_review(body: PyqSendToReviewRequest, _: None = Depends(verify_admin)):
+    """Moves every admin-uploaded, already-approved row with this source_pdf_filename into the
+    exact same pending/contractor-style attribution a fresh review-gated admin upload now gets
+    (PyqBulkCreate.hold_for_review) -- hidden from students immediately, visible in the
+    Contractor Queue. Logs each one into pyq_upload_log (same call admin_pyq_bulk_create itself
+    makes on create) so the contractor's "Uploaded so far" total and payable amount count these
+    questions too, once they're approved, as the contractor's own work -- the ON CONFLICT DO
+    NOTHING unique index on pyq_id (_log_pyq_upload's own doc) means this is safe even if the
+    same row is ever sent to review more than once. Remembers exactly which row ids this touched
+    (global _PYQ_REVIEW_GATE_LAST_SEND, one slot) so /admin/pyq-undo-send-to-review can put them
+    back -- overwrites any earlier unresolved send, since only "the last send" is ever undoable."""
+    global _PYQ_REVIEW_GATE_LAST_SEND
+    filename = (body.source_pdf_filename or "").strip()
+    if not filename:
+        return {"error": "source_pdf_filename is required"}
+    try:
+        ids = await _pyq_review_gate_matching_ids(filename)
+        if not ids:
+            return {"count": 0}
+        fields = {"review_status": "pending", "uploaded_by": "contractor", "uploader_name": CONTRACTOR_UPLOADER_NAME}
+        updated, err = await _patch_pyq_batched(
+            ids, fields,
+            "id,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url",
+            "Send to review",
+        )
+    except Exception as e:
+        print(f"ADMIN PYQ SEND TO REVIEW ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    _invalidate_processed_pdfs_cache()
+    for row in updated:
+        asyncio.create_task(_log_pyq_upload(row["id"], CONTRACTOR_UPLOADER_NAME, _pyq_row_has_diagram(row)))
+    _PYQ_REVIEW_GATE_LAST_SEND = {"ids": [r["id"] for r in updated], "source_pdf_filename": filename, "count": len(updated)}
+    if err:
+        return {"error": err, "count": len(updated)}
+    return {"count": len(updated)}
+
+
+@app.get("/admin/pyq-send-to-review-last")
+async def admin_pyq_send_to_review_last(_: None = Depends(verify_admin)):
+    """Whether there is currently a send-to-review action waiting to be undone -- read on opening
+    the Processed PDFs popup so "Undo send to review" still shows up after a page reload, not
+    only right after the send that created it."""
+    if not _PYQ_REVIEW_GATE_LAST_SEND or not _PYQ_REVIEW_GATE_LAST_SEND.get("ids"):
+        return {"available": False}
+    return {"available": True, "count": _PYQ_REVIEW_GATE_LAST_SEND["count"],
+            "source_pdf_filename": _PYQ_REVIEW_GATE_LAST_SEND["source_pdf_filename"]}
+
+
+@app.post("/admin/pyq-undo-send-to-review")
+async def admin_pyq_undo_send_to_review(_: None = Depends(verify_admin)):
+    """Reverts the last Send to review, exactly for the rows it touched -- but ONLY the ones
+    still sitting exactly as that send left them (review_status="pending",
+    uploaded_by="contractor", uploader_name=CONTRACTOR_UPLOADER_NAME): a row a human reviewer
+    already approved/rejected/needs-fixed in the meantime is left alone rather than silently
+    reverted out from under that decision. The extra filter params do that filtering for free, on
+    the server, in the same PATCH -- never a separate read-then-write."""
+    global _PYQ_REVIEW_GATE_LAST_SEND
+    last = _PYQ_REVIEW_GATE_LAST_SEND
+    if not last or not last.get("ids"):
+        return {"error": "Nothing to undo"}
+    ids = last["ids"]
+    fields = {"review_status": "approved", "uploaded_by": "admin", "uploader_name": None}
+    reverted = []
+    try:
+        for i in range(0, len(ids), PYQ_BULK_BATCH_SIZE):
+            chunk = ids[i:i + PYQ_BULK_BATCH_SIZE]
+            resp = await async_client.patch(
+                f"{SUPABASE_URL}/rest/v1/pyq",
+                headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+                params={"id": f"in.({','.join(chunk)})", "review_status": "eq.pending",
+                        "uploaded_by": "eq.contractor", "uploader_name": f"eq.{CONTRACTOR_UPLOADER_NAME}",
+                        "select": "id"},
+                json=fields,
+            )
+            if resp.status_code >= 400:
+                return {"error": _friendly_pyq_write_error(resp, "Undo send to review"), "count": len(reverted)}
+            reverted.extend(resp.json())
+    except Exception as e:
+        print(f"ADMIN PYQ UNDO SEND TO REVIEW ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    _invalidate_processed_pdfs_cache()
+    _PYQ_REVIEW_GATE_LAST_SEND = None
+    return {"count": len(reverted)}
 
 # ---------- Contractor Queue "Duplicates" button ----------
 # Checks the contractor's still-pending uploads against the whole bank AND the rest of the

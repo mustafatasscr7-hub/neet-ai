@@ -201,17 +201,20 @@ async def main():
     check("counts endpoint reflects both uploads", c.get("uploaded_with_diagram") == 1 and c.get("uploaded_without_diagram") == 1, c)
 
     print("\n# Restoring the same question (same pyq_id) never logs a second row")
-    r = await create("admin", [question("Upload log: no diagram", id=row_no_diagram["id"], reviewed=True)], uploader_name=CONTRACTOR)
+    # hold_for_review=False -- this simulates admin-pyq-preview.html's own undo-delete restore,
+    # which always sends it explicitly (PyqBulkCreate.hold_for_review's own docstring) precisely
+    # so a restore is never reinterpreted as a fresh review-gated upload.
+    r = await create("admin", [question("Upload log: no diagram", id=row_no_diagram["id"], reviewed=True)], uploader_name=CONTRACTOR, hold_for_review=False)
     check("restore create succeeds", "created" in r, r)
     log = [l for l in fake.tables["pyq_upload_log"] if l.get("pyq_id") == row_no_diagram["id"]]
     check("still exactly one log row after the restore", len(log) == 1, fake.tables["pyq_upload_log"])
     c = await counts()
     check("restore doesn't change the counted total", c.get("uploaded_without_diagram") == 1, c)
 
-    print("\n# Admin-named and null-named creations are never counted for the contractor")
-    r = await create("admin", [question("Upload log: admin name")], uploader_name="Admin")
+    print("\n# Admin-named and null-named creations are never counted for the contractor (hold_for_review off, same as admin-scanned-paste-parser.html/a normal admin save)")
+    r = await create("admin", [question("Upload log: admin name")], uploader_name="Admin", hold_for_review=False)
     admin_row = r["created"][0]
-    r = await create("admin", [question("Upload log: null name")])
+    r = await create("admin", [question("Upload log: null name")], hold_for_review=False)
     null_row = r["created"][0]
     log_ids = {l.get("pyq_id") for l in fake.tables["pyq_upload_log"]}
     check("admin-named row never logged", admin_row["id"] not in log_ids, fake.tables["pyq_upload_log"])
@@ -224,6 +227,26 @@ async def main():
     no_name_row = r["created"][0]
     check("row stored with null uploader_name", no_name_row.get("uploader_name") is None, no_name_row)
     check("not logged", no_name_row["id"] not in {l.get("pyq_id") for l in fake.tables["pyq_upload_log"]}, fake.tables["pyq_upload_log"])
+
+    print("\n# Admin-upload review gate: hold_for_review defaults to True, attributing (and logging) a plain admin upload exactly like a contractor one")
+    before = await counts()
+    before_with, before_without = before.get("uploaded_with_diagram"), before.get("uploaded_without_diagram")
+    r = await create("admin", [question("Upload log: review gate default, no flag sent at all")])
+    gated_row = r["created"][0]
+    check("saved pending, contractor-style attribution, with no hold_for_review sent at all",
+          gated_row["review_status"] == "pending" and gated_row["uploaded_by"] == "contractor" and gated_row["uploader_name"] == CONTRACTOR,
+          gated_row)
+    log_ids = {l.get("pyq_id") for l in fake.tables["pyq_upload_log"]}
+    check("the review-gated admin upload IS logged for the contractor, same as a real contractor upload", gated_row["id"] in log_ids, fake.tables["pyq_upload_log"])
+    c = await counts()
+    check("counts went up by one (this row had no diagram)", c.get("uploaded_without_diagram") == before_without + 1 and c.get("uploaded_with_diagram") == before_with, c)
+
+    print("\n# Approving a review-gated admin upload still counts it as the contractor's work (the log already happened at create time, review_status doesn't change it)")
+    r = await server.admin_pyq_review(server.PyqReviewRequest(ids=[gated_row["id"]], status="approved"), None)
+    check("approve succeeds", "error" not in r, r)
+    c = await counts()
+    check("approving doesn't change the uploaded total (already counted at creation, same as any other upload)",
+          c.get("uploaded_without_diagram") == before_without + 1, c)
 
     print("\n# An edit, a needs_fix re-save, an approve and a delete never change the totals")
     before = await counts()

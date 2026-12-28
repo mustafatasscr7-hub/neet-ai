@@ -1151,6 +1151,11 @@
           if (data.error) { showStatus('Update failed: ' + data.error, true); return; }
           showStatus('Question updated in PYQ Bank.', false);
         } else {
+          // hold_for_review: false -- this tool shares /admin/pyq-bulk-create with
+          // admin-pdf-review.html's own "Review before publishing" tick box, but has no tick box
+          // of its own and must keep saving straight to review_status="approved" as it always
+          // has (the server's own default for this flag is True/held, so it must be said
+          // explicitly here, not left to default).
           const res = await fetch(`${API_BASE}/admin/pyq-bulk-create`, {
             method: 'POST',
             headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -1158,7 +1163,7 @@
               subject, chapter: block.chapter || null, question: block.question,
               option_a: block.option_a, option_b: block.option_b, option_c: block.option_c, option_d: block.option_d,
               correct_answer: block.correct_answer || '', year: block.year, source_tag: block.source_tag || null
-            }, diagramFields(block))] })
+            }, diagramFields(block))], hold_for_review: false })
           });
           if (res.status === 401) return logout();
           if (!res.ok) { showStatus('Save failed: ' + await describeHttpError(res), true); return; }
@@ -1225,9 +1230,11 @@
             option_a: b.option_a, option_b: b.option_b, option_c: b.option_c, option_d: b.option_d,
             correct_answer: b.correct_answer || '', year: b.year, source_tag: b.source_tag || null
           }, diagramFields(b)));
+          // hold_for_review: false -- same reasoning as the single-Save branch above: this tool
+          // has no "Review before publishing" tick box and must keep saving as approved.
           const res = await fetch(`${API_BASE}/admin/pyq-bulk-create`, {
             method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ questions: payload })
+            body: JSON.stringify({ questions: payload, hold_for_review: false })
           });
           if (res.status === 401) return logout();
           if (!res.ok) { showStatus('Save failed: ' + await describeHttpError(res), true); return; }
