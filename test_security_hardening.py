@@ -318,7 +318,7 @@ class PromptHarness:
             h.messages.append(messages)
             yield "VISUAL_INTENT: no\n\nAnswer:\n- stub"
 
-        async def fake_tier(user_id):
+        async def fake_tier(user_id, plan=None):
             return None
 
         def fake_spawn(coro):
