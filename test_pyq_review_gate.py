@@ -392,7 +392,11 @@ NON_STUDENT_HELPERS = {"_admin_count", "_pyq_dup_corpus", "_pyq_count", "_embed_
                        "_mock_question_add_row", "_pyq_bulk_create_duplicate_indexes", "_pyq_paper_rows",
                        # Processed PDFs admin popup: aggregate counts (and, via the nested
                        # sampled_uploader, one uploader_name) only, never a row's question text.
-                       "_processed_pdf_counts", "sampled_uploader"}
+                       "_processed_pdf_counts", "sampled_uploader",
+                       # Admin-upload review gate (Send to review / Undo): only ever called from
+                       # admin_pyq_send_to_review_count/admin_pyq_send_to_review, both behind
+                       # verify_admin -- reads ids only (select=id), never question content.
+                       "_pyq_review_gate_matching_ids"}
 KEY_GUARDS = {"verify_admin", "verify_admin_or_contractor_pdf", "verify_contractor_pdf_review"}
 # _fetch_fixed_mock serves a published fixed mock's questions to students, so it isn't a
 # NON_STUDENT_HELPERS case -- but it can't spread PYQ_STUDENT_VISIBLE directly (that dict hardcodes
@@ -429,10 +433,12 @@ def test_static_guard():
 
 
 # ---------------------------------------------------------------- uploads
-def bulk(client, headers, questions, batch_id=None):
+def bulk(client, headers, questions, batch_id=None, hold_for_review=None):
     body = {"questions": questions}
     if batch_id is not None:
         body["batch_id"] = batch_id
+    if hold_for_review is not None:
+        body["hold_for_review"] = hold_for_review
     return client.post("/admin/pyq-bulk-create", json=body, headers=headers).json()
 
 
@@ -457,12 +463,34 @@ def test_uploads(client, fake):
     check("contractor can't self-approve or pose as admin", row["review_status"] == "pending" and row["uploaded_by"] == "contractor", row)
     check("bad batch id is replaced by a server one", re.fullmatch(r"contractor-[0-9a-f]{12}", row["batch_id"] or "") is not None, row)
 
-    r = bulk(client, ADMIN, [new_question("Admin upload: which hormone triggers ovulation in humans?")])
+    # Admin-upload review gate (PyqBulkCreate.hold_for_review): with no flag sent at all, the
+    # SAFE default now applies -- an admin upload is held for review, exactly like a contractor
+    # upload, never silently approved.
+    r = bulk(client, ADMIN, [new_question("Admin upload with no hold_for_review flag sent: which hormone triggers ovulation in humans?")])
+    row = r["created"][0]
+    check("admin upload with no flag sent defaults to held for review, contractor-style attribution",
+          row["review_status"] == "pending" and row["uploaded_by"] == "contractor" and row["uploader_name"] == server.CONTRACTOR_UPLOADER_NAME, row)
+
+    # Unticking "Review before publishing" sends hold_for_review=false explicitly -- a normal
+    # admin upload, unchanged from before this feature.
+    r = bulk(client, ADMIN, [new_question("Admin upload with review gate off: which hormone triggers ovulation in humans, a second time?")], hold_for_review=False)
     row = r["created"][0]
     check("admin upload is approved and stamped admin", row["review_status"] == "approved" and row["uploaded_by"] == "admin", row)
 
+    # A mock-exam row is excluded from the review gate even if hold_for_review is left True (the
+    # mock review pipeline is separate and already forces pending regardless) -- stays
+    # uploaded_by="admin", never contractor-attributed.
+    r = bulk(client, ADMIN, [new_question("Admin mock-exam upload: which hormone triggers ovulation, mock edition?",
+                                          source="mock", mock_name="Mock Test Review Gate")])
+    row = r["created"][0]
+    check("a mock row stays uploaded_by=admin even with hold_for_review left True (mock review is a separate pipeline)",
+          row["review_status"] == "pending" and row["uploaded_by"] == "admin", row)
+
+    # admin-pyq-preview.html's undo-delete restore always sends hold_for_review=false explicitly
+    # (its own JS comment says so) -- it must reproduce the row's own previous attribution exactly.
     r = bulk(client, ADMIN, [new_question("Admin undo-restore of a pending contractor row about the corpus luteum?",
-                                          review_status="pending", uploaded_by="contractor", batch_id="20261018-0900-restore")])
+                                          review_status="pending", uploaded_by="contractor", batch_id="20261018-0900-restore")],
+             hold_for_review=False)
     row = r["created"][0]
     check("admin restore keeps the original review state", row["review_status"] == "pending" and row["uploaded_by"] == "contractor", row)
 
@@ -579,7 +607,10 @@ def test_warnings_and_summary(client, fake):
     check("bad date is refused", "error" in client.get("/admin/pyq-search", params={"uploaded_date": "18/10"}, headers=ADMIN).json())
 
     s = client.get("/admin/pyq-review-summary", headers=ADMIN).json()
-    pending = sum(1 for r in fake.tables["pyq"] if r["review_status"] == "pending")
+    # Matches the endpoint's own PYQ_EXCLUDE_MOCK_OR exclusion -- a mock-exam row (added by
+    # test_uploads' own review-gate coverage) is reviewed through the separate Mock option, never
+    # counted in this bar's pills.
+    pending = sum(1 for r in fake.tables["pyq"] if r["review_status"] == "pending" and r.get("source") != "mock")
     contractor_today = sum(1 for r in fake.tables["pyq"] if r.get("uploaded_by") == "contractor")
     checked = sum(1 for r in fake.tables["pyq"] if r.get("reviewed_at"))
     check("summary: pending count", s["pending"] == pending, s)

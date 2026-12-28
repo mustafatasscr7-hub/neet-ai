@@ -1635,6 +1635,19 @@ class PyqBulkCreate(BaseModel):
     # duplicate-content check below for every question in this request, for a deliberate re-add
     # (e.g. a genuine replacement). Defaults to the safe (checked) behavior.
     allow_duplicate: bool = False
+    # Admin-upload review gate (the contractor uploads through the admin page, so those rows
+    # bypassed every review step entirely, going straight to review_status="approved" -- the
+    # actual bug this field fixes). Read only for role=="admin" (a contractor's own request has
+    # no reason to set it, and is already always pending regardless); defaults to True -- missing
+    # or malformed is the SAFE failure, never silently approved -- so an old cached admin page,
+    # or any caller that forgets to send it, still holds new rows for review instead of
+    # publishing them. True makes a question save with the exact same attribution a real
+    # contractor upload gets (uploaded_by="contractor", uploader_name=CONTRACTOR_UPLOADER_NAME,
+    # review_status="pending"), landing in the same Contractor Queue and payout tally -- see
+    # admin_pyq_bulk_create's own comment for exactly where this applies, and why a mock-exam row
+    # (q.source == "mock") is excluded even when this is True, since that review pipeline is
+    # separate and already forces review_status=pending on its own either way.
+    hold_for_review: bool = True
 
 class PageRange(BaseModel):
     start: int
@@ -18393,6 +18406,16 @@ async def admin_pyq_bulk_create(body: PyqBulkCreate, role: str = Depends(verify_
         item["uploaded_by"] = role
         item["batch_id"] = batch_id
         item["review_status"] = "pending" if role == "contractor" else "approved"
+        # Admin-upload review gate (PyqBulkCreate.hold_for_review's own docstring) -- applied
+        # BEFORE the per-question admin-override block right below, so an explicit review_status/
+        # uploaded_by/uploader_name a caller sends (the undo-delete restore in admin-pyq-
+        # preview.html, which must reproduce a previously deleted row's own exact values) still
+        # wins over this default. Never applied to a mock-exam row (q.source == "mock") -- that
+        # review pipeline is a separate, unrelated flow this feature must leave alone.
+        if role == "admin" and body.hold_for_review and q.source != "mock":
+            item["review_status"] = "pending"
+            item["uploaded_by"] = "contractor"
+            item["uploader_name"] = CONTRACTOR_UPLOADER_NAME
         if role == "admin":
             if q.review_status in PYQ_REVIEW_STATUSES:
                 item["review_status"] = q.review_status
@@ -20061,6 +20084,147 @@ async def admin_pyq_clear_duplicate_flag(body: PyqClearDuplicateFlagRequest, _: 
     except Exception as e:
         print(f"ADMIN PYQ CLEAR DUPLICATE FLAG ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
+
+# ---------------- Admin-upload review gate: send existing rows to review / undo ----------------
+# Part 2 of the task above PyqBulkCreate.hold_for_review: a PDF uploaded through the admin page
+# BEFORE this feature shipped has every one of its questions sitting as uploaded_by="admin",
+# uploader_name=None, review_status="approved" -- already live to students, never reviewed. This
+# lets an admin move an already-uploaded PDF's rows into the same review pipeline a fresh
+# contractor-style upload now gets, and undo it if sent by mistake. One global "last send" slot
+# (module-level, not per-admin-session) -- there is only ever one real admin using this tool at a
+# time in practice, and "the last send" is explicitly what the task asks to be undoable, not an
+# arbitrary earlier one.
+_PYQ_REVIEW_GATE_LAST_SEND: Optional[dict] = None  # {"ids": [...], "source_pdf_filename": str, "count": int} or None
+
+
+async def _pyq_review_gate_matching_ids(source_pdf_filename: str) -> list:
+    """Every row id a "Send to review" on this PDF would affect: an admin-uploaded, already-
+    approved row with this exact filename. Paged defensively (the real use case, 216 rows across
+    3 PDFs, fits in one page either way) the same way admin_pyq_contractor_duplicates already
+    pages its own id-only fetch."""
+    ids = []
+    offset, page_size = 0, 1000
+    while True:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+            params={"source_pdf_filename": f"eq.{source_pdf_filename}", "uploaded_by": "eq.admin",
+                    "review_status": "eq.approved", "select": "id", "order": "id.asc",
+                    "limit": page_size, "offset": offset},
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(resp.text)
+        page = resp.json()
+        ids.extend(r["id"] for r in page)
+        if len(page) < page_size:
+            break
+        offset += page_size
+    return ids
+
+
+class PyqSendToReviewRequest(BaseModel):
+    source_pdf_filename: str
+
+
+@app.get("/admin/pyq-send-to-review-count")
+async def admin_pyq_send_to_review_count(source_pdf_filename: str, _: None = Depends(verify_admin)):
+    """Read-only preview for the confirm dialog -- how many rows a Send to review on this
+    filename would actually affect, computed fresh (never the Processed PDFs popup's own cached
+    per-PDF counts, which aren't scoped to uploaded_by="admin" specifically)."""
+    filename = (source_pdf_filename or "").strip()
+    if not filename:
+        return {"error": "source_pdf_filename is required"}
+    try:
+        ids = await _pyq_review_gate_matching_ids(filename)
+    except Exception as e:
+        print(f"ADMIN PYQ SEND TO REVIEW COUNT ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    return {"count": len(ids)}
+
+
+@app.post("/admin/pyq-send-to-review")
+async def admin_pyq_send_to_review(body: PyqSendToReviewRequest, _: None = Depends(verify_admin)):
+    """Moves every admin-uploaded, already-approved row with this source_pdf_filename into the
+    exact same pending/contractor-style attribution a fresh review-gated admin upload now gets
+    (PyqBulkCreate.hold_for_review) -- hidden from students immediately, visible in the
+    Contractor Queue. Logs each one into pyq_upload_log (same call admin_pyq_bulk_create itself
+    makes on create) so the contractor's "Uploaded so far" total and payable amount count these
+    questions too, once they're approved, as the contractor's own work -- the ON CONFLICT DO
+    NOTHING unique index on pyq_id (_log_pyq_upload's own doc) means this is safe even if the
+    same row is ever sent to review more than once. Remembers exactly which row ids this touched
+    (global _PYQ_REVIEW_GATE_LAST_SEND, one slot) so /admin/pyq-undo-send-to-review can put them
+    back -- overwrites any earlier unresolved send, since only "the last send" is ever undoable."""
+    global _PYQ_REVIEW_GATE_LAST_SEND
+    filename = (body.source_pdf_filename or "").strip()
+    if not filename:
+        return {"error": "source_pdf_filename is required"}
+    try:
+        ids = await _pyq_review_gate_matching_ids(filename)
+        if not ids:
+            return {"count": 0}
+        fields = {"review_status": "pending", "uploaded_by": "contractor", "uploader_name": CONTRACTOR_UPLOADER_NAME}
+        updated, err = await _patch_pyq_batched(
+            ids, fields,
+            "id,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url",
+            "Send to review",
+        )
+    except Exception as e:
+        print(f"ADMIN PYQ SEND TO REVIEW ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    _invalidate_processed_pdfs_cache()
+    for row in updated:
+        asyncio.create_task(_log_pyq_upload(row["id"], CONTRACTOR_UPLOADER_NAME, _pyq_row_has_diagram(row)))
+    _PYQ_REVIEW_GATE_LAST_SEND = {"ids": [r["id"] for r in updated], "source_pdf_filename": filename, "count": len(updated)}
+    if err:
+        return {"error": err, "count": len(updated)}
+    return {"count": len(updated)}
+
+
+@app.get("/admin/pyq-send-to-review-last")
+async def admin_pyq_send_to_review_last(_: None = Depends(verify_admin)):
+    """Whether there is currently a send-to-review action waiting to be undone -- read on opening
+    the Processed PDFs popup so "Undo send to review" still shows up after a page reload, not
+    only right after the send that created it."""
+    if not _PYQ_REVIEW_GATE_LAST_SEND or not _PYQ_REVIEW_GATE_LAST_SEND.get("ids"):
+        return {"available": False}
+    return {"available": True, "count": _PYQ_REVIEW_GATE_LAST_SEND["count"],
+            "source_pdf_filename": _PYQ_REVIEW_GATE_LAST_SEND["source_pdf_filename"]}
+
+
+@app.post("/admin/pyq-undo-send-to-review")
+async def admin_pyq_undo_send_to_review(_: None = Depends(verify_admin)):
+    """Reverts the last Send to review, exactly for the rows it touched -- but ONLY the ones
+    still sitting exactly as that send left them (review_status="pending",
+    uploaded_by="contractor", uploader_name=CONTRACTOR_UPLOADER_NAME): a row a human reviewer
+    already approved/rejected/needs-fixed in the meantime is left alone rather than silently
+    reverted out from under that decision. The extra filter params do that filtering for free, on
+    the server, in the same PATCH -- never a separate read-then-write."""
+    global _PYQ_REVIEW_GATE_LAST_SEND
+    last = _PYQ_REVIEW_GATE_LAST_SEND
+    if not last or not last.get("ids"):
+        return {"error": "Nothing to undo"}
+    ids = last["ids"]
+    fields = {"review_status": "approved", "uploaded_by": "admin", "uploader_name": None}
+    reverted = []
+    try:
+        for i in range(0, len(ids), PYQ_BULK_BATCH_SIZE):
+            chunk = ids[i:i + PYQ_BULK_BATCH_SIZE]
+            resp = await async_client.patch(
+                f"{SUPABASE_URL}/rest/v1/pyq",
+                headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+                params={"id": f"in.({','.join(chunk)})", "review_status": "eq.pending",
+                        "uploaded_by": "eq.contractor", "uploader_name": f"eq.{CONTRACTOR_UPLOADER_NAME}",
+                        "select": "id"},
+                json=fields,
+            )
+            if resp.status_code >= 400:
+                return {"error": _friendly_pyq_write_error(resp, "Undo send to review"), "count": len(reverted)}
+            reverted.extend(resp.json())
+    except Exception as e:
+        print(f"ADMIN PYQ UNDO SEND TO REVIEW ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    _invalidate_processed_pdfs_cache()
+    _PYQ_REVIEW_GATE_LAST_SEND = None
+    return {"count": len(reverted)}
 
 # ---------- Contractor Queue "Duplicates" button ----------
 # Checks the contractor's still-pending uploads against the whole bank AND the rest of the

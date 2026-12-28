@@ -317,6 +317,12 @@
     .pdf-history-row-reason { color: #e0a030; font-size: 11px; margin-top: 4px; word-break: break-word; }
     .pdf-history-cost-summary { font-size: 11px; color: #4f8ef7; padding: 6px 2px; border-bottom: 1px solid #1e1e1e; margin-bottom: 4px; }
     .pdf-history-remove-btn { margin-top: 6px; font-size: 11px; padding: 4px 10px; }
+    .pdf-history-send-review-btn { margin-top: 6px; margin-right: 6px; font-size: 11px; padding: 4px 10px; }
+    /* Persistent "Undo send to review" bar -- shown whenever the server still has a last-send
+       slot waiting (see loadPdfHistory's own refreshReviewGateUndoBar call), so it survives a
+       popup close/reopen or a page reload, not just the moment right after the send. */
+    .pdf-review-gate-undo-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11.5px; color: #4f8ef7; background: #4f8ef714; border: 1px solid #4f8ef73a; border-radius: 8px; padding: 7px 10px; margin: 0 2px 8px; }
+    .pdf-review-gate-undo-bar button { flex-shrink: 0; font-size: 11px; padding: 4px 10px; }
     @keyframes pdfHistorySkeletonShimmer { 0% { background-position: -120px 0; } 100% { background-position: 120px 0; } }
     .pdf-skeleton-bar { display: inline-block; border-radius: 4px; background: linear-gradient(90deg, #1a1a1a 25%, #232323 37%, #1a1a1a 63%); background-size: 240px 100%; animation: pdfHistorySkeletonShimmer 1.4s ease-in-out infinite; }
     .pdf-history-counts-unavailable { color: #e0a030; }
@@ -568,6 +574,7 @@
           <button type="button" id="pdfAddSaveBtn" class="action-btn" onclick="submitAddPdfForm()">Save</button>
         </div>
       </div>
+      <div id="pdfReviewGateUndoBar" class="pdf-review-gate-undo-bar" style="display:none;"></div>
       <div id="pdfHistoryGaps" class="pdf-history-gaps"></div>
       <div class="pdf-history-filters">
         <input type="text" id="pdfHistorySearch" placeholder="Search filename..." oninput="renderPdfHistoryList()">
@@ -1190,6 +1197,15 @@
       const div = document.createElement('div');
       div.textContent = str == null ? '' : String(str);
       return div.innerHTML;
+    }
+
+    // escapeHtml() alone is not safe inside a quoted HTML attribute (innerHTML serialization of
+    // a text node never escapes '"', only '&'/'<'/'>') -- needed wherever a JS-string argument
+    // (a JSON.stringify(...) call, or a plain value="...") lands inside a double-quoted
+    // attribute like onclick="..." rather than as element content. Same formula as admin-ncert-
+    // content.html's own escapeAttr.
+    function escapeAttr(s) {
+      return escapeHtml(s).replace(/"/g, '&quot;');
     }
 
     function autoResizeTextarea(el) {
@@ -3883,7 +3899,7 @@
             <div class="q-meta-primary">
               <span class="q-year">${q.year || ''}</span>
               ${subjectLabelHtml(q)}
-              ${q.chapter ? `<span>${escapeHtml(q.chapter)}</span>` : ''}
+              ${q.chapter ? `<span>${escapeHtml(q.chapter)}</span>` : (contractorMode ? '<span class="q-warn">No chapter</span>' : '')}
               ${q.source_tag ? `<span>${escapeHtml(q.source_tag)}</span>` : ''}
               ${!q.is_active ? '<span class="q-inactive-flag">Inactive</span>' : ''}
               ${reviewStatusHtml(q)}
@@ -4208,6 +4224,7 @@
 
     async function openPdfHistory() {
       document.getElementById('pdfHistoryOverlay').style.display = 'flex';
+      refreshReviewGateUndoBar();
       if (!pdfHistoryData) {
         const cached = readPdfHistoryCache();
         if (cached) { pdfHistoryData = cached.data; pdfHistoryCacheSavedAt = cached.savedAt; }
@@ -4516,8 +4533,17 @@
       } else {
         countsHtml = '<div class="pdf-history-row-counts pdf-history-counts-unavailable">Counts unavailable</div>';
       }
+      // A raw JSON.stringify(p.filename) inlined straight into a double-quoted onclick="..."
+      // attribute breaks on ANY filename at all: JSON.stringify's own wrapping quotes close the
+      // HTML attribute early, truncating the handler and spraying the rest of the filename out
+      // as bogus extra attributes (confirmed live: every click silently did nothing, and the
+      // row's own onclick -- pdfHistoryRowClick, fixed here too -- had the exact same bug before
+      // this). escapeAttr(...) (plain escapeHtml alone never escapes '"', only '&'/'<'/'>' --
+      // see its own header) turns those quotes into "&quot;" entities, which the HTML parser
+      // keeps as part of the ATTRIBUTE, decoding back to a real quote only when the browser
+      // compiles the attribute's text into the actual event handler.
       return `
-        <div class="pdf-history-row${canClickThrough ? ' clickable' : ''}" ${canClickThrough ? `onclick="pdfHistoryRowClick(${JSON.stringify(p.filename)})"` : ''}>
+        <div class="pdf-history-row${canClickThrough ? ' clickable' : ''}" ${canClickThrough ? `onclick="pdfHistoryRowClick(${escapeAttr(JSON.stringify(p.filename))})"` : ''}>
           <div class="pdf-history-row-top">
             <span class="pdf-history-filename">${escapeHtml(p.filename)}</span>
             <span class="pdf-history-badge" style="color:${badgeColor};border-color:${badgeColor};">${escapeHtml(badgeLabel)}</span>
@@ -4526,6 +4552,7 @@
           ${countsHtml}
           ${pdfHistoryCostLineHtml(p)}
           ${reason ? `<div class="pdf-history-row-reason">${escapeHtml(reason)}</div>` : ''}
+          ${canRemove ? `<button type="button" class="action-btn pdf-history-send-review-btn" onclick="event.stopPropagation(); sendPdfToReview(${escapeAttr(JSON.stringify(p.filename))})">Send to review</button>` : ''}
           ${canRemove ? `<button type="button" class="action-btn danger pdf-history-remove-btn" onclick="event.stopPropagation(); removeProcessedPdf(${p.id})">Remove record</button>` : ''}
         </div>`;
     }
@@ -4543,6 +4570,90 @@
         await loadPdfHistory(true, {});
       } catch (e) {
         alert('Could not reach server.');
+      }
+    }
+
+    // ---------------- Admin-upload review gate: Send to review / Undo ----------------
+    // Moves an already-uploaded PDF's admin-attributed, approved rows into the same pending/
+    // contractor-style review every new review-gated admin upload now gets (PyqBulkCreate.
+    // hold_for_review in server.py) -- hides them from students until an admin approves them
+    // again from the Contractor Queue. The exact count shown in the confirm dialog comes from a
+    // real, fresh server count (never the Processed PDFs popup's own per-PDF counts, which
+    // aren't scoped to uploaded_by="admin"), so the number the admin confirms against is the
+    // number that will actually change.
+    async function sendPdfToReview(filename) {
+      let count;
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-send-to-review-count?source_pdf_filename=${encodeURIComponent(filename)}`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { alert(data.error); return; }
+        count = data.count;
+      } catch (e) {
+        alert('Could not reach server.');
+        return;
+      }
+      if (count === 0) {
+        alert('No admin-uploaded, approved questions found for this PDF -- nothing to send to review.');
+        return;
+      }
+      const ok = await showConfirmModal(
+        `${count} question${count === 1 ? '' : 's'} from this PDF will become hidden from students until approved. Continue?`,
+        { confirmLabel: 'Send to review', danger: true }
+      );
+      if (!ok) return;
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-send-to-review`, {
+          method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source_pdf_filename: filename })
+        });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { alert(data.error); return; }
+        await loadPdfHistory(true, {});
+        await refreshReviewGateUndoBar();
+      } catch (e) {
+        alert('Could not reach server.');
+      }
+    }
+
+    // Undoes the LAST send only -- the server keeps exactly one such slot (see server.py's own
+    // _PYQ_REVIEW_GATE_LAST_SEND), so there is nothing to pick here, unlike the per-action
+    // pdfHistoryUndoStack above (Remove/Add file).
+    async function undoSendToReview() {
+      const btn = document.getElementById('pdfReviewGateUndoBtn');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-undo-send-to-review`, { method: 'POST', headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { alert(data.error); return; }
+        await loadPdfHistory(true, {});
+      } catch (e) {
+        alert('Could not reach server.');
+      } finally {
+        if (btn) btn.disabled = false;
+        await refreshReviewGateUndoBar();
+      }
+    }
+
+    // Reads whether the server still has an undoable send waiting and shows/hides the persistent
+    // bar accordingly -- called on opening the Processed PDFs popup (not just right after a send
+    // or undo), so this survives a popup close/reopen or a page reload instead of only showing up
+    // for the one page view that triggered it.
+    async function refreshReviewGateUndoBar() {
+      const bar = document.getElementById('pdfReviewGateUndoBar');
+      if (!bar) return;
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-send-to-review-last`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (!data.available) { bar.style.display = 'none'; bar.innerHTML = ''; return; }
+        bar.style.display = 'flex';
+        bar.innerHTML = `<span>Sent ${data.count} question${data.count === 1 ? '' : 's'} from ${escapeHtml(data.source_pdf_filename)} to review.</span>` +
+          `<button type="button" class="action-btn" id="pdfReviewGateUndoBtn" onclick="undoSendToReview()">Undo send to review</button>`;
+      } catch (e) {
+        bar.style.display = 'none';
       }
     }
 
@@ -5761,7 +5872,15 @@
             review_status: r.review_status, review_note: r.review_note, uploaded_by: r.uploaded_by,
             uploader_name: r.uploader_name,
             uploaded_at: r.uploaded_at, batch_id: r.batch_id
-          }))
+          })),
+          // This is a restore, not a fresh upload -- hold_for_review (the admin-upload review
+          // gate) must never touch it. Every row's own uploaded_by/uploader_name/review_status
+          // is passed through explicitly above and already wins over that default either way,
+          // but a row restored with NO uploader_name at all (an old admin-approved row that
+          // predates the uploader_name column) would otherwise fall through to it, since the
+          // server only overrides uploader_name when the value sent is a recognized name -- so
+          // this is set false here too, defensively, rather than relying on that alone.
+          hold_for_review: false,
         };
         const res = await fetch(`${API_BASE}/admin/pyq-bulk-create`, {
           method: 'POST',
