@@ -208,19 +208,19 @@ def test_health_ready_env_field_reflects_app_env():
         server.APP_ENV = "staging"
         resp = client.get("/health/ready")
         assert resp.status_code == 200
-        assert resp.json() == {"status": "ok", "env": "staging"}
+        assert resp.json() == {"status": "ok", "env": "staging", "fake_ai": False, "fake_embeddings": False}
 
         server.APP_ENV = "production"
         resp = client.get("/health/ready")
-        assert resp.json()["env"] == "production"
+        assert resp.json() == {"status": "ok", "env": "production"}
 
-        # The 503 branch carries the same field.
+        # The 503 branch carries the same fields.
         server._health_ready_cache["ok"] = False
         server._health_ready_cache["checked_at"] = time.monotonic()
         server.APP_ENV = "staging"
         resp = client.get("/health/ready")
         assert resp.status_code == 503
-        assert resp.json() == {"status": "unavailable", "env": "staging"}
+        assert resp.json() == {"status": "unavailable", "env": "staging", "fake_ai": False, "fake_embeddings": False}
     finally:
         server.APP_ENV = saved_env
         server._health_ready_cache.clear()
@@ -239,7 +239,7 @@ def test_app_env_staging_wires_up_noindex_and_health_env_in_a_fresh_process():
         "server._health_ready_cache['checked_at'] = time.monotonic(); "
         "resp = client.get('/health/ready'); "
         "assert resp.headers.get('x-robots-tag') == 'noindex', dict(resp.headers); "
-        "assert resp.json() == {'status': 'ok', 'env': 'staging'}, resp.json(); "
+        "assert resp.json() == {'status': 'ok', 'env': 'staging', 'fake_ai': False, 'fake_embeddings': False}, resp.json(); "
         "print('STAGING_MARKERS_OK')"
     )
     env = dict(os.environ)

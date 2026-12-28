@@ -17,3 +17,9 @@ ncert_text_clean/
 # Local-only chat-quality eval harness (real provider calls, synthetic fixtures, JSON reports) --
 # never committed, see evals_local/README.md for the one command to regenerate and rerun it.
 evals_local/
+# loadtest/ (staging load-test driver, see loadtest/README.md): its state file holds real
+# session tokens for the test accounts it creates, and reports are run-local scratch output --
+# neither belongs in git.
+loadtest/.loadtest_users.json
+loadtest/results/*
+!loadtest/results/.gitkeep

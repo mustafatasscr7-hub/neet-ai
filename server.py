@@ -2139,7 +2139,25 @@ async def _rate_take_async(limits) -> "str | None":
             _redis_on_failure(exc)
     return _rate_take(limits)
 
+def _loadtest_key() -> str:
+    # Staging-only on purpose -- os.getenv("LOADTEST_KEY") is never even read outside
+    # APP_ENV=="staging", so setting it on production by mistake has zero effect there.
+    return os.getenv("LOADTEST_KEY", "") if APP_ENV == "staging" else ""
+
+def _loadtest_bypass(request: Request) -> bool:
+    """True only on staging, only with LOADTEST_KEY set, and only when the request's own
+    X-Loadtest-Key header matches it (constant-time compare; the header value itself is never
+    logged anywhere). Lets loadtest/ run many concurrent virtual students from one real IP
+    without tripping the shared per-IP rate limits below -- login, plan/daily-budget checks and
+    admin auth all stay completely untouched by this."""
+    key = _loadtest_key()
+    if not key:
+        return False
+    return hmac.compare_digest(request.headers.get("X-Loadtest-Key", ""), key)
+
 async def _rate_backstop(request: Request):
+    if _loadtest_bypass(request):
+        return
     if await _rate_take_async([(f"all:{_ip_key(_client_ip(request))}", RATE_BACKSTOP_PER_MINUTE, 60)]):
         raise HTTPException(status_code=429, detail=RATE_LIMIT_DETAIL)
 
@@ -2166,11 +2184,17 @@ def rate_limit(max_requests: int, window_seconds: int, by: str = "device"):
     logged-in student there is limited per device). by="ip" for admin routes."""
     if by == "account":
         async def dependency(request: Request, _: None = Depends(_rate_backstop), verified_user_id: str = Depends(_get_verified_user_id)):
-            if await _rate_take_async(_rate_limit_keys(request, max_requests, window_seconds, verified_user_id, by)):
+            keys = _rate_limit_keys(request, max_requests, window_seconds, verified_user_id, by)
+            if _loadtest_bypass(request):
+                keys = [k for k in keys if not k[0].startswith(("ip:", "g:"))]
+            if keys and await _rate_take_async(keys):
                 raise HTTPException(status_code=429, detail=RATE_LIMIT_DETAIL)
     else:
         async def dependency(request: Request, _: None = Depends(_rate_backstop)):
-            if await _rate_take_async(_rate_limit_keys(request, max_requests, window_seconds, "", by)):
+            keys = _rate_limit_keys(request, max_requests, window_seconds, "", by)
+            if _loadtest_bypass(request):
+                keys = [k for k in keys if not k[0].startswith(("ip:", "g:"))]
+            if keys and await _rate_take_async(keys):
                 raise HTTPException(status_code=429, detail=RATE_LIMIT_DETAIL)
     dependency.rate_limit_spec = (max_requests, window_seconds, by)  # read by test_rate_limits.py
     return dependency
@@ -3349,6 +3373,21 @@ def normalize_for_cache_key(text: str) -> str:
     normalized = re.sub(r"[\s.?!]+$", "", normalized)
     return normalized
 
+def _fake_embeddings_mode() -> bool:
+    # Same staging-only gate as _fake_ai_mode() (see its comment) -- os.getenv is never even
+    # read outside APP_ENV=="staging".
+    return APP_ENV == "staging" and os.getenv("FAKE_EMBEDDINGS", "false").lower() == "true"
+
+def _fake_deterministic_vector(text: str, dims: int) -> list:
+    """FAKE_EMBEDDINGS stand-in for a real embedding call -- same text always maps to the same
+    vector (so a staging load-test run is reproducible across retries), with no real
+    OpenAI/Gemini call made. Values are plain pseudo-random floats, not unit-normalized or
+    semantically meaningful -- pgvector's distance operators still run on them so retrieval
+    queries exercise the real SQL/index path end-to-end, just against meaningless scores."""
+    seed = int(hashlib.sha256(text.encode()).hexdigest(), 16)
+    rng = random.Random(seed)
+    return [rng.uniform(-1.0, 1.0) for _ in range(dims)]
+
 async def get_embedding(text: str):
     question_hash = hashlib.sha256(normalize_for_cache_key(text).encode()).hexdigest()
     # Service-role key: embedding_cache has RLS with no anon INSERT policy, so writes
@@ -3367,21 +3406,24 @@ async def get_embedding(text: str):
     if cached:
         return cached[0]["embedding"]
 
-    # AsyncOpenAI (openai_async_client) -- migrated from a sync client specifically so a burst of
-    # concurrent embedding calls (see _match_with_merge_fallback's retry variants) can achieve real
-    # parallelism instead of each blocking the event loop in turn. Bounded to 10s: this call had
-    # no timeout at all before, so a slow/hung OpenAI could hang a request (and, before the /chat
-    # NCERT-retrieval gather got its own try/except, the whole answer) indefinitely. Any exception
-    # here -- including this new TimeoutError -- still propagates exactly as before; every
-    # existing caller's own error handling is unchanged.
-    response = await asyncio.wait_for(
-        openai_async_client.embeddings.create(
-            model="text-embedding-3-small",
-            input=text
-        ),
-        timeout=10,
-    )
-    embedding = response.data[0].embedding
+    if _fake_embeddings_mode():
+        embedding = _fake_deterministic_vector(text, 1536)
+    else:
+        # AsyncOpenAI (openai_async_client) -- migrated from a sync client specifically so a burst of
+        # concurrent embedding calls (see _match_with_merge_fallback's retry variants) can achieve real
+        # parallelism instead of each blocking the event loop in turn. Bounded to 10s: this call had
+        # no timeout at all before, so a slow/hung OpenAI could hang a request (and, before the /chat
+        # NCERT-retrieval gather got its own try/except, the whole answer) indefinitely. Any exception
+        # here -- including this new TimeoutError -- still propagates exactly as before; every
+        # existing caller's own error handling is unchanged.
+        response = await asyncio.wait_for(
+            openai_async_client.embeddings.create(
+                model="text-embedding-3-small",
+                input=text
+            ),
+            timeout=10,
+        )
+        embedding = response.data[0].embedding
 
     # Fire-and-forget: nothing downstream needs this write to finish before the embedding
     # can be used, so awaiting it here only added latency to the critical path for no reason.
@@ -3626,6 +3668,8 @@ async def _get_gemini_query_embedding(text: str):
     or any other failure, returns None -- _match_with_merge_fallback treats that exactly like a
     failed search lookup (see its own retry-then-empty fallback) instead of raising out of the
     student's /chat response."""
+    if _fake_embeddings_mode():
+        return _fake_deterministic_vector(text, 3072)
     try:
         resp = await asyncio.wait_for(
             asyncio.to_thread(gemini_client.models.embed_content, model="gemini-embedding-001", contents=text),
@@ -7016,6 +7060,166 @@ STREAM_ERROR_MARKER = "[[NEETAI_ERROR]]"
 def _error_stream_chunk(language: str) -> str:
     return STREAM_ERROR_MARKER + _friendly_stream_error(language)
 
+# ---------- Staging-only fake-AI mode for the loadtest/ load-test script ----------
+# Lets a load test exercise everything around a /chat answer -- auth, rate limits, daily budget,
+# NCERT/PYQ retrieval, caching, chat sync, usage logging -- at real concurrency, without spending
+# real money on DeepSeek/Qwen/Gemini/OpenAI. Gated on APP_ENV=="staging" AND FAKE_AI_MODE=="true"
+# (both read dynamically, like APP_ENV's own /health/ready field, not frozen at import) so a
+# missing or wrong env var on production, or on staging with the flag left off, always falls
+# through to the real provider call below unchanged. Injected at the lowest possible point in
+# each call chain (_stream_qwen/_stream_deepseek/_stream_gemini_media/get_embedding/
+# _get_gemini_query_embedding) so every caller above it -- _stream_with_peak_fallback,
+# _stream_verified_numeric, _verify_given_values, stream_response's retrieval/caching/citation
+# logic, and so on -- runs completely unchanged and unaware a fake stream is underneath.
+def _fake_ai_mode() -> bool:
+    return APP_ENV == "staging" and os.getenv("FAKE_AI_MODE", "false").lower() == "true"
+
+def _fake_ai_tunables() -> tuple:
+    first_token_ms = int(os.getenv("FAKE_AI_FIRST_TOKEN_MS", "1500"))
+    tokens_per_sec = float(os.getenv("FAKE_AI_TOKENS_PER_SEC", "50"))
+    output_tokens = int(os.getenv("FAKE_AI_OUTPUT_TOKENS", "1500"))
+    return first_token_ms, tokens_per_sec, output_tokens
+
+def _estimate_tokens(text: str) -> int:
+    """Rough chars/4 heuristic for English text -- only ever used by fake-AI mode's synthetic
+    usage accounting (daily-budget/cost-log bookkeeping under load), never for real billing,
+    which always reads the real provider's own usage object."""
+    return max(1, len(text or "") // 4)
+
+# Plain, generic NEET-style filler sentences -- no book/question-bank text, just plausible
+# "explaining a worked answer" phrasing, repeated/shuffled to pad a fake answer out to roughly
+# the configured length. Real content quality is irrelevant here: nothing reads these answers,
+# this only needs to look and stream like a real one.
+_FAKE_ANSWER_SENTENCES = [
+    "First, identify the known quantities and the quantity being asked for in this problem.",
+    "Apply the standard formula that relates these quantities under the given conditions.",
+    "Substitute the given values carefully, keeping units consistent throughout the calculation.",
+    "Simplify step by step, checking that each intermediate result is reasonable.",
+    "Cross-check the final value against the expected order of magnitude for this topic.",
+    "This kind of question appears often in NEET, so recognizing the pattern quickly saves time.",
+    "A common mistake here is mixing up units, so always convert to one consistent system first.",
+    "The underlying concept connects directly to the core idea taught in this chapter.",
+    "Drawing a quick diagram or table can make the relationship between the quantities clearer.",
+    "Once the formula is set up correctly, the rest of the problem is mostly arithmetic.",
+    "Double-check the sign conventions, especially in problems involving direction or charge.",
+    "Reviewing similar previous-year questions on this topic helps spot the usual variations.",
+]
+
+def _fake_answer_text(target_tokens: int) -> str:
+    rng = random.Random()
+    target_chars = max(80, target_tokens * 4)
+    body_parts = []
+    total_len = 0
+    while total_len < target_chars:
+        sentence = rng.choice(_FAKE_ANSWER_SENTENCES)
+        body_parts.append(sentence)
+        total_len += len(sentence) + 1
+    body = " ".join(body_parts)
+    return (
+        "VISUAL_INTENT: no\n\n"
+        "NEET Importance: 3/5\n\n"
+        f"{body}\n\n"
+        "Final Answer: See the worked steps above for the complete method.\n\n"
+        "Key Points:\n"
+        "- Identify knowns and the formula that connects them.\n"
+        "- Keep units consistent before substituting values.\n"
+        "- Cross-check the final answer's order of magnitude."
+    )
+
+async def _fake_stream_answer(is_peak: bool, endpoint: str, user_id: str, ip: str, billing_context: "dict | None", max_tokens: int, system: str, messages: list):
+    """Fake-AI stand-in for _stream_qwen/_stream_deepseek's real provider call: same chunked-text
+    async-generator shape (so every wrapper above -- timeout guards, peak fallback, verification
+    retries -- behaves identically), output-cap handling and usage/billing bookkeeping as a real
+    call, but synthetic content/timing and zero cost. Chunked by raw characters (not words), like
+    a real token stream that can split mid-word -- this also means the text's own "\\n\\n" layout
+    survives untouched, unlike naive word-splitting/rejoining would."""
+    first_token_ms, tokens_per_sec, configured_output_tokens = _fake_ai_tunables()
+    target_tokens = int(configured_output_tokens * random.uniform(0.7, 1.3))
+    capped = target_tokens > max_tokens
+    text = _fake_answer_text(target_tokens)
+    if capped:
+        # Hard ceiling, same as a real max_tokens cutoff -- _fake_answer_text's fixed
+        # "Final Answer"/"Key Points" footer must not let the real length sneak past max_tokens.
+        text = text[:max(1, max_tokens * 4)]
+    await asyncio.sleep(max(0.0, first_token_ms) / 1000)
+    chunk_chars = 12  # ~3 tokens/chunk at the ~4 chars/token heuristic above
+    delay = (chunk_chars / 4) / tokens_per_sec if tokens_per_sec > 0 else 0.0
+    first = True
+    for i in range(0, len(text), chunk_chars):
+        if not first:
+            await asyncio.sleep(delay)
+        first = False
+        yield text[i:i + chunk_chars]
+    output_tokens = _estimate_tokens(text)
+    input_tokens = _estimate_tokens(str(system) + "".join(str(m.get("content", "")) for m in messages))
+    if capped:
+        _note_output_cap("fake", endpoint, max_tokens, output_tokens, billing_context)
+    asyncio.create_task(log_provider_usage("fake", is_peak, input_tokens, output_tokens, 0.0, endpoint, user_id, cache_hit_tokens=0, output_capped=capped))
+    if billing_context is None or billing_context.get("bill", True):
+        asyncio.create_task(log_token_usage_with_bonus(user_id, input_tokens + output_tokens, ip))
+
+# Short canned reply for a fake image/PDF doubt -- deliberately NOT the long multi-paragraph
+# shape _fake_answer_text produces for text /chat doubts, matching the real behavior this stands
+# in for (_stream_gemini_media's real answers are typically much shorter than a full text doubt).
+_FAKE_MEDIA_ANSWER = (
+    "VISUAL_INTENT: no\n\n"
+    "NEET Importance: 3/5\n\n"
+    "This is a staging load-test placeholder answer standing in for a real image/PDF doubt "
+    "response -- the uploaded attachment was never actually sent to any AI provider.\n\n"
+    "Final Answer: Placeholder answer for load testing.\n\n"
+    "Key Points:\n"
+    "- This response is synthetic and was generated without calling Gemini.\n"
+    "- Upload handling, caching and logging around it are otherwise real."
+)
+
+async def _fake_gemini_media_answer(doubt_type: str, media_files: list, user_id: str, ip: str):
+    first_token_ms, tokens_per_sec, _ = _fake_ai_tunables()
+    await asyncio.sleep(max(0.0, first_token_ms) / 1000)
+    chunk_chars = 12
+    delay = (chunk_chars / 4) / tokens_per_sec if tokens_per_sec > 0 else 0.0
+    first = True
+    for i in range(0, len(_FAKE_MEDIA_ANSWER), chunk_chars):
+        if not first:
+            await asyncio.sleep(delay)
+        first = False
+        yield _FAKE_MEDIA_ANSWER[i:i + chunk_chars]
+    output_tokens = _estimate_tokens(_FAKE_MEDIA_ANSWER)
+    input_tokens = 50  # rough stand-in for a real doubt's image/PDF + prompt tokens
+    asyncio.create_task(log_provider_usage("fake", False, input_tokens, output_tokens, 0.0, "/chat", user_id, cache_hit_tokens=0, output_capped=False))
+    asyncio.create_task(log_token_usage(user_id, input_tokens + output_tokens, ip))
+    asyncio.create_task(log_media_doubt(user_id, ip, doubt_type, media_files, _FAKE_MEDIA_ANSWER))
+
+class _FakeDeepseekUsage:
+    def __init__(self, input_tokens: int, output_tokens: int):
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.cache_read_input_tokens = 0
+        self.cache_creation_input_tokens = 0
+
+class _FakeDeepseekContentBlock:
+    def __init__(self, text: str):
+        self.text = text
+
+class _FakeDeepseekMessage:
+    """Mimics just the subset of the Anthropic SDK's Message shape /title and /summarize-answer
+    (the only two non-streaming deepseek_async_client.messages.create() callers) actually read,
+    including from _log_deepseek_message_usage -- but those two always log this as provider
+    "fake" with zero cost themselves (see their own call sites), never via that real-cost logger."""
+    def __init__(self, text: str, input_tokens: int, output_tokens: int, capped: bool):
+        self.content = [_FakeDeepseekContentBlock(text)]
+        self.usage = _FakeDeepseekUsage(input_tokens, output_tokens)
+        self.stop_reason = "max_tokens" if capped else "end_turn"
+
+async def _fake_deepseek_message_create(input_tokens: int, max_tokens: int, text: str) -> _FakeDeepseekMessage:
+    first_token_ms, _, _ = _fake_ai_tunables()
+    await asyncio.sleep(max(0.0, first_token_ms) / 1000)
+    output_tokens = _estimate_tokens(text)
+    capped = output_tokens > max_tokens
+    if capped:
+        text = text[:max(1, max_tokens * 4)]
+        output_tokens = max_tokens
+    return _FakeDeepseekMessage(text, max(1, input_tokens), output_tokens, capped)
+
 async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: list, full_system: str, user_message: str, user_id: str, ip: str):
     """Shared by stream_response's images and pdf branches -- previously ~90% identical inline code
     duplicated in both (cache lookup, the actual Gemini call, cost tracking, media-doubt logging),
@@ -7024,6 +7228,10 @@ async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: 
     and what doubt_type log_media_doubt records -- both now live at the two call sites instead of
     duplicating everything else around them. Pure extraction: every line of logic below is
     unchanged from what previously sat inline in each branch, just no longer copy-pasted twice."""
+    if _fake_ai_mode():
+        async for chunk in _fake_gemini_media_answer(doubt_type, media_files, user_id, ip):
+            yield chunk
+        return
     selected_model = "gemini-3.5-flash-lite"
     print(f"MODEL SELECTED: {selected_model}", flush=True)
     sys.stdout.flush()
@@ -7224,6 +7432,10 @@ async def _stream_qwen(system: str, messages: list, user_id: str, ip: str, endpo
     smaller cap, since a runaway verification response (observed live: some trials rambled to
     600-1000+ output tokens re-litigating their own answer) is pure wasted latency, not a
     longer/better answer."""
+    if _fake_ai_mode():
+        async for chunk in _fake_stream_answer(True, endpoint, user_id, ip, billing_context, max_tokens, system, messages):
+            yield chunk
+        return
     qwen_stream = await qwen_async_client.chat.completions.create(
         model="qwen-flash",
         max_tokens=max_tokens,
@@ -7279,6 +7491,10 @@ async def _stream_deepseek(system: str, messages: list, user_id: str, ip: str, i
     unavailable -- is_peak is only for the usage-log tag, so peak-window fallback traffic still
     shows up as such in the logs even though DeepSeek ended up serving it. See _stream_qwen's
     docstring for what billing_context and max_tokens do."""
+    if _fake_ai_mode():
+        async for chunk in _fake_stream_answer(is_peak, endpoint, user_id, ip, billing_context, max_tokens, system, messages):
+            yield chunk
+        return
     async with deepseek_async_client.messages.stream(
         model=DEEPSEEK_MODEL,
         max_tokens=max_tokens,
@@ -10796,6 +11012,13 @@ async def generate_title(message: Message, request: Request, _: None = Depends(r
     fallback_title = "Casual Chat" if message.language != "hi" else "सामान्य चैट"
     title_lang = "entirely in Hindi (Devanagari script) — every word in Hindi, no English words mixed in" if message.language == "hi" else "in English"
     try:
+        if _fake_ai_mode():
+            response = await _fake_deepseek_message_create(
+                input_tokens=_estimate_tokens(message.text) + 350, max_tokens=15, text="Staging Load Test"
+            )
+            await log_token_usage(message.user_id, response.usage.input_tokens + response.usage.output_tokens, ip)
+            asyncio.create_task(log_provider_usage("fake", _is_deepseek_peak_hour(), response.usage.input_tokens, response.usage.output_tokens, 0.0, "/title", message.user_id, output_capped=(response.stop_reason == "max_tokens")))
+            return {"title": _clean_title(response.content[0].text, fallback_title)}
         response = await asyncio.wait_for(client.messages.create(
             model=DEEPSEEK_MODEL,
             max_tokens=15,
@@ -10848,6 +11071,14 @@ async def summarize_answer(req: SummarizeAnswerRequest, request: Request, _: Non
     client = deepseek_async_client
     lang_instruction = HINDI_ONLY_CORE if req.language == "hi" else "Respond in English."
     try:
+        if _fake_ai_mode():
+            fake_summary = "- Staging load-test placeholder summary.\n- No real AI call was made.\n- Content is synthetic."
+            response = await _fake_deepseek_message_create(
+                input_tokens=_estimate_tokens(req.text) + 120, max_tokens=220, text=fake_summary
+            )
+            await log_token_usage(req.user_id, response.usage.input_tokens + response.usage.output_tokens, ip)
+            asyncio.create_task(log_provider_usage("fake", _is_deepseek_peak_hour(), response.usage.input_tokens, response.usage.output_tokens, 0.0, "/summarize-answer", req.user_id, output_capped=(response.stop_reason == "max_tokens")))
+            return {"summary": response.content[0].text}
         response = await asyncio.wait_for(client.messages.create(
             model=DEEPSEEK_MODEL,
             max_tokens=220,
@@ -12970,11 +13201,17 @@ async def health_ready():
             ok = False
         _health_ready_cache["ok"] = ok
         _health_ready_cache["checked_at"] = now
+    payload = {"status": "ok" if _health_ready_cache["ok"] else "unavailable", "env": APP_ENV}
+    # Staging-only fields for loadtest/'s own pre-flight check (see its README) -- production's
+    # /health/ready body is byte-for-byte unchanged, since APP_ENV is never "staging" there.
+    if APP_ENV == "staging":
+        payload["fake_ai"] = _fake_ai_mode()
+        payload["fake_embeddings"] = _fake_embeddings_mode()
     if _health_ready_cache["ok"]:
-        return {"status": "ok", "env": APP_ENV}
+        return payload
     return Response(
         status_code=503,
-        content=json.dumps({"status": "unavailable", "env": APP_ENV}),
+        content=json.dumps(payload),
         media_type="application/json",
     )
 
