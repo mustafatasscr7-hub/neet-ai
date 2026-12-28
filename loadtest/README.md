@@ -57,6 +57,7 @@ each does):
 
 ```
 python loadtest.py setup --count 1000
+python loadtest.py seed-ncert
 python loadtest.py refresh-tokens
 python loadtest.py run --stages 50,100,250,500,1000 --stage-seconds 300
 python loadtest.py cleanup
@@ -93,10 +94,22 @@ python loadtest.py cleanup
   vector modes a question gets, so this ratio is what actually determines how often NCERT
   retrieval takes its cheap single-match path (on-topic, matches a real row; off-topic, the gate
   fires immediately) versus its expensive multi-variant fallback.
+- `seed-ncert` inserts 8 dummy rows into `ncert_content` (2 subjects, 4 chapters each), so
+  FAKE_EMBEDDINGS' on-topic path (`_fake_reference_embedding` on server.py) has a real row to
+  anchor to instead of falling back to noise -- without it, nearly every on-topic question takes
+  NCERT retrieval's expensive multi-variant merge-fallback path instead of the cheap single-match
+  path real traffic actually hits. Every row's `chapter_name` starts with `LOADTEST` (the marker
+  `cleanup` looks for) and every row shares the exact same made-up embedding vector, by design --
+  see `_loadtest_embedding_vector`'s docstring in loadtest.py. Content is synthetic placeholder
+  text only, never real NCERT/book text. Refuses to run twice in a row (run `cleanup` first) so
+  rows never pile up.
 - `cleanup` deletes exactly the accounts `setup` created (and their `active_sessions`,
-  `usage_log` and `provider_usage_log` rows), then removes `.loadtest_users.json`. Run it after
-  every test; run it again (it's a no-op without a state file) if you're ever unsure whether it
-  already ran.
+  `usage_log` and `provider_usage_log` rows), the `LOADTEST`-marked `ncert_content` rows
+  `seed-ncert` created, then removes `.loadtest_users.json`. Run it after every test; run it again
+  (it's a no-op without a state file or LOADTEST rows) if you're ever unsure whether it already
+  ran. `--dry-run` prints what would be deleted without deleting anything. As a safety net against
+  a marker collision with real data, it refuses to delete more than 50 `ncert_content` rows in one
+  go -- investigate before retrying if you ever see that.
 
 Start with one or two low stages (e.g. `--stages 50,100`) before attempting the full ramp, to
 confirm everything is wired up correctly.

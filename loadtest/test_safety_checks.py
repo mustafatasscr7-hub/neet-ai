@@ -50,8 +50,9 @@ def test_validate_target_refuses_everything_else(bad_url):
 # ---------------------------------------------------------------- preflight_check
 
 class FakeResponse:
-    def __init__(self, body):
+    def __init__(self, body, status_code=200):
         self._body = body
+        self.status_code = status_code
 
     def json(self):
         return self._body
@@ -193,6 +194,110 @@ def test_pick_question_default_ratio_is_mostly_on_topic_but_sometimes_off_topic(
 
 def test_offtopic_questions_contain_no_on_topic_text():
     assert set(lt.OFFTOPIC_QUESTIONS).isdisjoint(set(lt.QUESTIONS))
+
+
+# ---------------------------------------------------------------- seed-ncert / cleanup NCERT rows
+#
+# Offline only -- no real httpx.AsyncClient anywhere below. _fetch_loadtest_ncert_rows and
+# _cleanup_loadtest_ncert_rows both take their client as a plain argument (duck-typed: get/post/
+# delete), so they're tested directly against a fake one; cmd_seed_ncert/cmd_cleanup themselves
+# are only exercised up to their require_staging_supabase_url() guard, which raises SystemExit
+# before either ever constructs a real httpx.AsyncClient or sends a request.
+
+class FakeNcertClient:
+    """get() returns `existing_rows` for any ncert_content lookup; post()/delete() never touch a
+    network, just record what they were called with."""
+    def __init__(self, existing_rows=None):
+        self.existing_rows = existing_rows if existing_rows is not None else []
+        self.posted_json = None
+        self.deleted_params = None
+
+    async def get(self, url, headers=None, params=None):
+        return FakeResponse(self.existing_rows)
+
+    async def post(self, url, headers=None, json=None):
+        self.posted_json = json
+        return FakeResponse([{"id": "fake"}] * len(json), status_code=201)
+
+    async def delete(self, url, headers=None, params=None):
+        self.deleted_params = params
+        return FakeResponse(None, status_code=204)
+
+
+def test_loadtest_ncert_rows_all_marked_with_loadtest_and_share_one_embedding():
+    rows = lt._loadtest_ncert_rows()
+    assert len(rows) == 8
+    assert all(r["chapter_name"].startswith("LOADTEST") for r in rows)
+    assert len({r["subject"] for r in rows}) == 2
+    assert len({r["chapter_name"] for r in rows}) == 8  # every chapter distinct
+    # Every row's embedding is bit-for-bit the same vector, on purpose (see
+    # _loadtest_embedding_vector's own docstring for why that's what makes retrieval match).
+    assert all(r["embedding"] == rows[0]["embedding"] for r in rows)
+    assert len(rows[0]["embedding"]) == lt.NCERT_EMBEDDING_DIMS
+
+
+def test_loadtest_embedding_vector_is_deterministic_across_calls():
+    assert lt._loadtest_embedding_vector() == lt._loadtest_embedding_vector()
+
+
+def test_loadtest_ncert_rows_content_is_placeholder_not_real_book_text():
+    for row in lt._loadtest_ncert_rows():
+        content = row["content"]
+        assert "Loadtest placeholder text" in content
+        assert "synthetic filler" in content
+        assert "never" in content.lower() and "real" in content.lower()
+        # A floor against accidentally pasting real NCERT prose in here later: every row's own
+        # chapter_name marker must appear in its own content, so this stays obviously self-
+        # describing filler rather than copied book text.
+        assert row["chapter_name"] in content
+
+
+def test_fetch_loadtest_ncert_rows_uses_the_loadtest_marker_pattern():
+    client = FakeNcertClient(existing_rows=[{"id": "1", "chapter_name": "LOADTEST Physics Chapter 1"}])
+    rows = asyncio.run(lt._fetch_loadtest_ncert_rows(client, "https://staging.supabase.co", {}))
+    assert rows == [{"id": "1", "chapter_name": "LOADTEST Physics Chapter 1"}]
+
+
+def test_seed_ncert_refuses_against_non_staging_supabase_url(monkeypatch):
+    monkeypatch.setenv("STAGING_SUPABASE_URL", "https://some-other-project.supabase.co")
+    with pytest.raises(SystemExit):
+        asyncio.run(lt.cmd_seed_ncert(None))
+
+
+def test_cleanup_refuses_against_non_staging_supabase_url(monkeypatch):
+    monkeypatch.setenv("STAGING_SUPABASE_URL", "https://some-other-project.supabase.co")
+
+    class _Args:
+        dry_run = False
+
+    with pytest.raises(SystemExit):
+        asyncio.run(lt.cmd_cleanup(_Args()))
+
+
+def test_cleanup_loadtest_ncert_rows_dry_run_reports_counts_without_deleting():
+    client = FakeNcertClient(existing_rows=[{"id": str(i)} for i in range(5)])
+    asyncio.run(lt._cleanup_loadtest_ncert_rows(client, "https://staging.supabase.co", {}, dry_run=True))
+    assert client.deleted_params is None
+
+
+def test_cleanup_loadtest_ncert_rows_refuses_over_the_row_cap():
+    over_cap = lt.NCERT_CLEANUP_MAX_ROWS + 1
+    client = FakeNcertClient(existing_rows=[{"id": str(i)} for i in range(over_cap)])
+    with pytest.raises(SystemExit):
+        asyncio.run(lt._cleanup_loadtest_ncert_rows(client, "https://staging.supabase.co", {}, dry_run=False))
+    assert client.deleted_params is None  # refused before ever attempting the delete
+
+
+def test_cleanup_loadtest_ncert_rows_deletes_exactly_the_marked_rows_under_the_cap():
+    client = FakeNcertClient(existing_rows=[{"id": "1"}, {"id": "2"}])
+    asyncio.run(lt._cleanup_loadtest_ncert_rows(client, "https://staging.supabase.co", {}, dry_run=False))
+    assert client.deleted_params == {"chapter_name": f"like.{lt.NCERT_LOADTEST_MARKER_PATTERN}"}
+
+
+def test_cleanup_loadtest_ncert_rows_no_rows_is_a_noop():
+    client = FakeNcertClient(existing_rows=[])
+    asyncio.run(lt._cleanup_loadtest_ncert_rows(client, "https://staging.supabase.co", {}, dry_run=False))
+    assert client.deleted_params is None
 
 
 if __name__ == "__main__":

@@ -98,6 +98,99 @@ OFFTOPIC_QUESTIONS = [
     "Who is your favourite actor or actress?",
 ]
 
+# ---------------------------------------------------------------- seed-ncert
+#
+# Staging's own ncert_content table starts empty, so server.py's FAKE_EMBEDDINGS on-topic path
+# (_fake_reference_embedding) has no real row to anchor an on-topic query's embedding to, and
+# falls back to plain noise -- which matches nothing, so every on-topic question was taking NCERT
+# retrieval's expensive multi-variant merge-fallback path (see _match_with_merge_fallback on
+# server.py), not the cheap single-match path real traffic actually hits. These rows give it
+# something real to match: every one of them is marked (chapter_name starting with "LOADTEST", an
+# existing text column -- no schema change) so `cleanup` can find and remove exactly them.
+#
+# Dummy content only -- no NCERT or textbook text. 2 subjects x 4 chapters, language left at the
+# table's own default ('en'): the loadtest tool only ever sends English question text, so there's
+# nothing here for the Hindi (embedding_gemini) anchor to match against regardless.
+NCERT_LOADTEST_CHAPTERS = [
+    ("Physics", 11, "LOADTEST Physics Chapter 1"),
+    ("Physics", 11, "LOADTEST Physics Chapter 2"),
+    ("Physics", 12, "LOADTEST Physics Chapter 3"),
+    ("Physics", 12, "LOADTEST Physics Chapter 4"),
+    ("Biology", 11, "LOADTEST Biology Chapter 1"),
+    ("Biology", 11, "LOADTEST Biology Chapter 2"),
+    ("Biology", 12, "LOADTEST Biology Chapter 3"),
+    ("Biology", 12, "LOADTEST Biology Chapter 4"),
+]
+NCERT_LOADTEST_MARKER_PATTERN = "LOADTEST*"  # PostgREST `like` wildcard -- matches any chapter_name starting with LOADTEST
+NCERT_EMBEDDING_DIMS = 1536  # ncert_content.embedding is vector(1536) -- see supabase/staging_schema.sql
+NCERT_CLEANUP_MAX_ROWS = 50
+
+
+def _loadtest_embedding_vector(dims: int = NCERT_EMBEDDING_DIMS) -> list:
+    """One fixed vector, seeded off a constant string so it's identical on every run -- given to
+    EVERY seeded LOADTEST row's `embedding` column, deliberately all the same value.
+
+    _fake_reference_embedding (server.py) hands every on-topic FAKE_EMBEDDINGS query back
+    whichever LOADTEST row's embedding it happens to read first for ('embedding', 'en') -- since
+    every row here shares this one vector, it doesn't matter which row that is: the query's own
+    embedding comes back bit-for-bit identical to it. match_ncert's cosine similarity between an
+    embedding and itself is always 1.0, so every LOADTEST row clears NCERT_MATCH_THRESHOLD_EN
+    (0.5) on the very first attempt -- one ncert_search call, no merge-fallback retry, same shape
+    as a genuine on-topic doubt's normal case."""
+    return list(random.Random("neet-ai-loadtest-ncert-anchor-v1").uniform(-1.0, 1.0) for _ in range(dims))
+
+
+def _loadtest_ncert_rows() -> list:
+    embedding = _loadtest_embedding_vector()
+    return [
+        {
+            "subject": subject,
+            "class": class_num,
+            "chapter_name": chapter_name,
+            "content": (
+                f"Loadtest placeholder text {i} for {chapter_name}. This is synthetic filler "
+                "text, written for the staging load test only and never generated from, or "
+                "based on, any real NCERT or textbook content. It exists purely so retrieval "
+                "has something real to match during testing and must never be shown to an "
+                "actual student."
+            ),
+            "language": "en",
+            "embedding": embedding,
+        }
+        for i, (subject, class_num, chapter_name) in enumerate(NCERT_LOADTEST_CHAPTERS, start=1)
+    ]
+
+
+async def _fetch_loadtest_ncert_rows(client: httpx.AsyncClient, supabase_url: str, headers: dict) -> list:
+    resp = await client.get(
+        f"{supabase_url}/rest/v1/ncert_content", headers=headers,
+        params={"select": "id,chapter_name", "chapter_name": f"like.{NCERT_LOADTEST_MARKER_PATTERN}"},
+    )
+    return resp.json() if resp.status_code == 200 else []
+
+
+async def cmd_seed_ncert(_args):
+    supabase_url = require_staging_supabase_url()
+    service_key = require_env("STAGING_SUPABASE_SERVICE_KEY")
+    headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}", "Content-Type": "application/json"}
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        existing = await _fetch_loadtest_ncert_rows(client, supabase_url, headers)
+        if existing:
+            fail(f"{len(existing)} LOADTEST ncert_content row(s) already exist -- run `cleanup` first")
+
+        rows = _loadtest_ncert_rows()
+        resp = await client.post(f"{supabase_url}/rest/v1/ncert_content", headers=headers, json=rows)
+        if resp.status_code not in (200, 201):
+            fail(f"could not insert LOADTEST ncert_content rows (status {resp.status_code}): {resp.text[:300]}")
+
+    subjects = sorted({r["subject"] for r in rows})
+    chapters = sorted({r["chapter_name"] for r in rows})
+    print(f"Seeded {len(rows)} LOADTEST ncert_content row(s) -- subjects: {', '.join(subjects)}; "
+          f"{len(chapters)} chapters. All rows share one identical embedding by design "
+          f"(see _loadtest_embedding_vector) so every on-topic loadtest question matches on the "
+          f"very first ncert_search call.")
+
 
 def fail(message: str):
     print(f"REFUSED: {message}", file=sys.stderr)
@@ -215,16 +308,44 @@ async def cmd_setup(args):
     print(f"Saved to {STATE_FILE} -- keep this file out of git (it holds real session tokens).")
 
 
-async def cmd_cleanup(_args):
+async def _cleanup_loadtest_ncert_rows(client: httpx.AsyncClient, supabase_url: str, headers: dict, dry_run: bool):
+    rows = await _fetch_loadtest_ncert_rows(client, supabase_url, headers)
+    if not rows:
+        print("No LOADTEST ncert_content rows to delete.")
+        return
+    if dry_run:
+        print(f"Would delete {len(rows)} LOADTEST ncert_content row(s) (dry run -- nothing deleted).")
+        return
+    if len(rows) > NCERT_CLEANUP_MAX_ROWS:
+        fail(f"refusing to delete {len(rows)} ncert_content rows matching the LOADTEST marker -- "
+             f"over the {NCERT_CLEANUP_MAX_ROWS}-row safety cap. Check for a marker collision with "
+             f"real content before retrying.")
+    resp = await client.delete(f"{supabase_url}/rest/v1/ncert_content", headers=headers,
+                                params={"chapter_name": f"like.{NCERT_LOADTEST_MARKER_PATTERN}"})
+    if resp.status_code in (200, 204):
+        print(f"Deleted {len(rows)} LOADTEST ncert_content row(s).")
+    else:
+        print(f"  warning: could not delete LOADTEST ncert_content rows (status {resp.status_code})", file=sys.stderr)
+
+
+async def cmd_cleanup(args):
     supabase_url = require_staging_supabase_url()
     service_key = require_env("STAGING_SUPABASE_SERVICE_KEY")
-    if not STATE_FILE.exists():
-        print("Nothing to clean up -- no state file.")
-        return
-    users = json.loads(STATE_FILE.read_text())
     headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}"}
-    deleted = 0
+    dry_run = getattr(args, "dry_run", False)
+
     async with httpx.AsyncClient(timeout=30) as client:
+        await _cleanup_loadtest_ncert_rows(client, supabase_url, headers, dry_run)
+
+        if not STATE_FILE.exists():
+            print("No test accounts to clean up -- no state file.")
+            return
+        users = json.loads(STATE_FILE.read_text())
+        if dry_run:
+            print(f"Would delete {len(users)} test account(s) and their rows (dry run -- nothing deleted).")
+            return
+
+        deleted = 0
         for u in users:
             uid = u["id"]
             # Rows this load test itself can create for the account (see README's "What this
@@ -666,7 +787,12 @@ def build_parser():
     p_setup.add_argument("--count", type=int, required=True)
     p_setup.add_argument("--target", default=DEFAULT_TARGET)
 
-    sub.add_parser("cleanup", help="delete the test accounts created by setup, and their rows")
+    sub.add_parser("seed-ncert", help="insert ~8 dummy LOADTEST-marked ncert_content rows so "
+                                       "FAKE_EMBEDDINGS' on-topic path has something real to match")
+
+    p_cleanup = sub.add_parser("cleanup", help="delete the test accounts created by setup, the "
+                                                "LOADTEST ncert_content rows created by seed-ncert, and their rows")
+    p_cleanup.add_argument("--dry-run", action="store_true", help="print what would be deleted, without deleting anything")
 
     sub.add_parser("refresh-tokens", help="re-sign-in the existing test accounts (no new accounts created)")
 
@@ -694,6 +820,8 @@ def main():
     args = build_parser().parse_args()
     if args.command == "setup":
         asyncio.run(cmd_setup(args))
+    elif args.command == "seed-ncert":
+        asyncio.run(cmd_seed_ncert(args))
     elif args.command == "cleanup":
         asyncio.run(cmd_cleanup(args))
     elif args.command == "refresh-tokens":
