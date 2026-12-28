@@ -173,6 +173,12 @@ async def lifespan(app: FastAPI):
         limits=httpx.Limits(max_connections=300, max_keepalive_connections=100, keepalive_expiry=30),
         timeout=httpx.Timeout(connect=5, read=60, write=30, pool=10),
     )
+    if APP_ENV == "staging":
+        # Staging-only outbound-call breakdown for loadtest diagnosis (see
+        # _OutboundTracingTransport's own comment and GET /admin/loadtest-timing) -- wraps
+        # async_client's real transport once, here, instead of touching any of this file's ~80
+        # call sites. Production's async_client is never wrapped at all.
+        async_client._transport = _OutboundTracingTransport(async_client._transport)
     # REDIS_URL unset (local dev, tests) leaves redis_client None -- every call below then takes
     # its in-memory fallback, unchanged from before Redis existed. Short timeouts so a hung Redis
     # never adds real latency to a request; connection itself is lazy (redis-py opens it on first
@@ -2172,6 +2178,15 @@ _TIMING_WINDOW_SECONDS = 600
 _timing_samples: "dict[str, deque]" = defaultdict(deque)
 _timing_endpoint_var: "contextvars.ContextVar[str]" = contextvars.ContextVar("_timing_endpoint", default="")
 
+# Outbound-call labeling, piggybacked on these same _timing_step() call sites (auth_check,
+# get_user_plan, check_daily_limit, etc.) -- deliberately NOT gated to the three per-endpoint-
+# timed routes below (/chat, /session/heartbeat, /chats/sync), since these named Supabase calls
+# also run from other routes (e.g. get_user_plan from /usage/summary) and the outbound-call
+# breakdown (see _OutboundTracingTransport further down) should still label them there too.
+# Read by that transport's handle_async_request at the moment it's called; "unlabeled" covers
+# every async_client call made outside any _timing_step() block.
+_outbound_label_var: "contextvars.ContextVar[str]" = contextvars.ContextVar("_outbound_label", default="unlabeled")
+
 def _timing_enabled() -> bool:
     return APP_ENV == "staging"
 
@@ -2193,25 +2208,55 @@ class _NullTimer:
 
 _NULL_TIMER = _NullTimer()
 
-class _Timer:
-    __slots__ = ("step", "_start")
-    def __init__(self, step: str):
-        self.step = step
+class _LabelOnlyTimer:
+    """Used by _timing_step() outside the three per-endpoint-timed routes, on staging: there's no
+    endpoint to key a percentile sample under, so none is recorded, but the outbound label is
+    still set for _OutboundTracingTransport's own breakdown, so a call like get_user_plan is
+    still named correctly even when made from, say, an admin route instead of /chat."""
+    __slots__ = ("label", "_token")
+    def __init__(self, label: str):
+        self.label = label
     async def __aenter__(self):
-        self._start = time.monotonic()
+        self._token = _outbound_label_var.set(self.label)
         return self
     async def __aexit__(self, *exc):
+        _outbound_label_var.reset(self._token)
+        return False
+
+class _Timer:
+    __slots__ = ("step", "label", "_start", "_token")
+    def __init__(self, step: str, label: str):
+        self.step = step
+        self.label = label
+    async def __aenter__(self):
+        self._start = time.monotonic()
+        self._token = _outbound_label_var.set(self.label)
+        return self
+    async def __aexit__(self, *exc):
+        _outbound_label_var.reset(self._token)
         _record_timing(self.step, time.monotonic() - self._start)
         return False
 
 def _timing_step(step: str):
     """Async context manager timing one named step under "<endpoint>.<step>", endpoint coming
     from _timing_endpoint_var -- a true no-op (one context-var read, nothing else) unless called
-    from inside one of the three instrumented endpoints, on staging."""
-    endpoint = _timing_endpoint_var.get()
-    if not endpoint or not _timing_enabled():
+    from inside one of the three instrumented endpoints, on staging. Also sets
+    _outbound_label_var to the bare `step` name for its duration regardless of endpoint -- see
+    _LabelOnlyTimer above."""
+    if not _timing_enabled():
         return _NULL_TIMER
-    return _Timer(f"{endpoint}.{step}")
+    endpoint = _timing_endpoint_var.get()
+    if not endpoint:
+        return _LabelOnlyTimer(step)
+    return _Timer(f"{endpoint}.{step}", step)
+
+async def _time_coro(coro, step: str):
+    """Times an independent coroutine passed into asyncio.gather() -- same _timing_step()
+    semantics, just wrapped around `await coro` instead of a `with` block, so the gather's own
+    concurrency is completely unchanged (every branch still starts and runs at the same time;
+    this only measures how long THIS branch took)."""
+    async with _timing_step(step):
+        return await coro
 
 def _timing_percentiles(step: str) -> "dict | None":
     dq = _timing_samples.get(step)
@@ -2259,6 +2304,151 @@ def _event_loop_lag_percentiles() -> "dict | None":
     def pct(p):
         return round(values[min(len(values) - 1, int(len(values) * p))], 4)
     return {"p50": pct(0.50), "p95": pct(0.95), "max": round(values[-1], 4), "n": len(values)}
+
+# ---------- Staging-only outbound-call breakdown + in-flight counters (loadtest diagnosis) ----------
+# Every call made through the shared Supabase async_client is broken into pool-wait / connect /
+# TLS / send / time-to-first-byte / body-read, keyed by the short label _outbound_label_var
+# carries at call time (see _timing_step above) -- "unlabeled" for a call made outside any of
+# those blocks. Installed once, at startup, by wrapping async_client's own transport (see
+# lifespan()) instead of touching any of this file's ~80 call sites.
+_OUTBOUND_WINDOW_SECONDS = 600
+_outbound_samples: "dict[str, deque]" = defaultdict(deque)
+
+class _InflightCounter:
+    """current/peak request counters for a single-worker asyncio process (UVICORN_WORKERS=1) --
+    plain ints are safe here specifically because nothing below ever awaits between an inc()/
+    dec() call and the comparison that updates peak, so there's no interleaving to race against."""
+    __slots__ = ("current", "peak")
+    def __init__(self):
+        self.current = 0
+        self.peak = 0
+    def inc(self):
+        self.current += 1
+        if self.current > self.peak:
+            self.peak = self.current
+    def dec(self):
+        self.current = max(0, self.current - 1)
+
+# chat_inflight: concurrent /chat handlers, from request arrival (_staging_timing_middleware)
+# until the streamed response actually finishes (_timed_chat_stream) -- not just until call_next()
+# returns, which happens once headers are ready, well before a streamed body finishes sending.
+# outbound_inflight: concurrent outbound calls through async_client (below).
+_chat_inflight = _InflightCounter()
+_outbound_inflight = _InflightCounter()
+
+def _compute_outbound_metrics(call_start: float, now: float, events: dict) -> dict:
+    new_connection = "connection.connect_tcp.started" in events
+    first_event = min(events.values()) if events else now
+    pool_wait = max(0.0, first_event - call_start)
+    connect = 0.0
+    if new_connection and "connection.connect_tcp.complete" in events:
+        connect = max(0.0, events["connection.connect_tcp.complete"] - events["connection.connect_tcp.started"])
+    tls = 0.0
+    if "connection.start_tls.started" in events and "connection.start_tls.complete" in events:
+        tls = max(0.0, events["connection.start_tls.complete"] - events["connection.start_tls.started"])
+    send = 0.0
+    send_end = events.get("http11.send_request_body.complete", events.get("http11.send_request_headers.complete"))
+    if "http11.send_request_headers.started" in events and send_end is not None:
+        send = max(0.0, send_end - events["http11.send_request_headers.started"])
+    ttfb = 0.0
+    if "http11.receive_response_headers.started" in events and "http11.receive_response_headers.complete" in events:
+        ttfb = max(0.0, events["http11.receive_response_headers.complete"] - events["http11.receive_response_headers.started"])
+    body_read = 0.0
+    if "http11.receive_response_body.started" in events and "http11.receive_response_body.complete" in events:
+        body_read = max(0.0, events["http11.receive_response_body.complete"] - events["http11.receive_response_body.started"])
+    return {
+        "pool_wait": pool_wait, "connect": connect, "tls": tls, "send": send, "ttfb": ttfb,
+        "body_read": body_read, "total": max(0.0, now - call_start), "new_connection": new_connection,
+    }
+
+def _record_outbound_sample(label: str, sample: dict):
+    now = time.monotonic()
+    dq = _outbound_samples[label]
+    dq.append((now, sample))
+    cutoff = now - _OUTBOUND_WINDOW_SECONDS
+    while dq and dq[0][0] < cutoff:
+        dq.popleft()
+
+class _OutboundTracingTransport(httpx.AsyncBaseTransport):
+    """Wraps async_client's real transport (installed once in lifespan(), staging only) to time
+    every outbound call's pool-wait/connect/TLS/send/TTFB/body-read phases via httpcore's own
+    "trace" request extension (https://www.python-httpx.org/advanced/#request-extensions),
+    without touching a single call site or altering any request/response. The response body is
+    NEVER read here -- doing that eagerly would turn the one genuinely streamed call in this file
+    (the GeoIP DB download, see _refresh_geoip_db) from a stream into a full in-memory buffer, a
+    real behavior change this diagnosis must not make -- so the sample is first recorded the
+    moment response headers come back (body_read=0 at that point, for a transport double like
+    httpx.MockTransport that never fires httpcore's trace events at all -- see
+    test_loadtest_timing.py), then refined IN PLACE (same dict object, just mutated) if/when
+    httpcore's own receive_response_body trace events do fire later, whenever the caller actually
+    reads the body -- exactly as it does today."""
+    __slots__ = ("_wrapped",)
+
+    def __init__(self, wrapped: httpx.AsyncBaseTransport):
+        self._wrapped = wrapped
+
+    async def handle_async_request(self, request: "httpx.Request") -> "httpx.Response":
+        label = _outbound_label_var.get()
+        call_start = time.monotonic()
+        events: dict = {}
+        sample = None  # bound below, once headers are back -- see _trace's own guard
+
+        async def _trace(name: str, info: dict):
+            events.setdefault(name, time.monotonic())
+            if sample is None or name not in ("http11.response_closed.complete", "http11.response_closed.failed"):
+                return
+            sample.update(_compute_outbound_metrics(call_start, time.monotonic(), events))
+            if name == "http11.response_closed.failed":
+                sample["error"] = repr(info.get("exception")) if info else "response_closed.failed"
+
+        request.extensions = {**request.extensions, "trace": _trace}
+        _outbound_inflight.inc()
+        try:
+            response = await self._wrapped.handle_async_request(request)
+        except BaseException as exc:
+            sample = _compute_outbound_metrics(call_start, time.monotonic(), events)
+            sample["gateway_ms"] = None
+            sample["error"] = repr(exc)
+            _record_outbound_sample(label, sample)
+            _outbound_inflight.dec()
+            raise
+        sample = _compute_outbound_metrics(call_start, time.monotonic(), events)
+        gw = response.headers.get("x-envoy-upstream-service-time")
+        sample["gateway_ms"] = float(gw) if gw else None
+        sample["error"] = None
+        _record_outbound_sample(label, sample)
+        _outbound_inflight.dec()
+        return response
+
+    async def aclose(self) -> None:
+        await self._wrapped.aclose()
+
+def _outbound_percentiles(label: str) -> "dict | None":
+    dq = _outbound_samples.get(label)
+    if not dq:
+        return None
+    now = time.monotonic()
+    cutoff = now - _OUTBOUND_WINDOW_SECONDS
+    rows = [v for t, v in dq if t >= cutoff]
+    if not rows:
+        return None
+    def pct(field, p):
+        values = sorted(r[field] for r in rows)
+        return round(values[min(len(values) - 1, int(len(values) * p))], 4)
+    out = {
+        field: {"p50": pct(field, 0.50), "p95": pct(field, 0.95), "max": round(max(r[field] for r in rows), 4)}
+        for field in ("pool_wait", "connect", "tls", "send", "ttfb", "body_read", "total")
+    }
+    out["n"] = len(rows)
+    out["new_connections"] = sum(1 for r in rows if r["new_connection"])
+    out["reused_connections"] = sum(1 for r in rows if not r["new_connection"])
+    out["errors"] = sum(1 for r in rows if r["error"])
+    gw_values = [r["gateway_ms"] for r in rows if r["gateway_ms"] is not None]
+    out["gateway_ms_avg"] = round(sum(gw_values) / len(gw_values), 2) if gw_values else None
+    return out
+
+def _outbound_snapshot() -> dict:
+    return {label: _outbound_percentiles(label) for label in sorted(_outbound_samples) if _outbound_percentiles(label)}
 
 # Sets _timing_endpoint_var BEFORE FastAPI resolves this request's dependencies (auth check,
 # rate limiting), not inside the route body -- by the time a route body starts running, its
@@ -9541,7 +9731,8 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         asyncio.create_task(_log_answer_cache_event(event, reason, cache_key, language, answer_style, not user_id))
 
     if cache_skip_reason is None:
-        cached_row = await _answer_cache_lookup(cache_key)
+        async with _timing_step("answer_cache_lookup"):
+            cached_row = await _answer_cache_lookup(cache_key)
         if cached_row:
             _cache_log("hit")
             # The shared cache only ever stores full answers (see _answer_cache_store_block) --
@@ -9604,10 +9795,17 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         # returns -- see _search_ncert_for_chat and NCERT_V2_ENABLED above.
         retrieval_language = _detect_query_language(text)
         try:
-            retrieved, mistake_rows, mock_wrong_rows, diagram_exists, plan_for_sections, sections_cache_for_chat = await asyncio.gather(
-                _search_ncert_for_chat(text, retrieval_language, stats=search_stats), mistake_rows_coro, mock_wrong_rows_coro, diagram_exists_coro,
-                plan_for_sections_coro, sections_cache_coro,
-            )
+            # Wrapped per-branch (_time_coro) as well as around the whole gather -- the outer
+            # "retrieval_gather" timer is the one that matters for closing the until_stream_start
+            # gap (it's real wall-clock time on the critical path), the inner ones (ncert_search,
+            # mistake_rows, etc.) just show which of the concurrent branches is the slow one.
+            async with _timing_step("retrieval_gather"):
+                retrieved, mistake_rows, mock_wrong_rows, diagram_exists, plan_for_sections, sections_cache_for_chat = await asyncio.gather(
+                    _time_coro(_search_ncert_for_chat(text, retrieval_language, stats=search_stats), "ncert_search"),
+                    _time_coro(mistake_rows_coro, "mistake_rows"), _time_coro(mock_wrong_rows_coro, "mock_wrong_rows"),
+                    _time_coro(diagram_exists_coro, "diagram_exists"),
+                    _time_coro(plan_for_sections_coro, "plan_for_sections"), _time_coro(sections_cache_coro, "sections_cache"),
+                )
         except Exception as e:
             # Any one of these (most likely NCERT retrieval's own OpenAI embedding call) failing
             # must never take down the whole /chat answer -- fall back to "nothing retrieved"
@@ -9623,10 +9821,12 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         # Retrieval, the answer cache key, and everything shown to the student stay keyed on the
         # student's own `text`; the rewrite is used for this one extra search only.
         if not retrieved and not images and not pdf and len(text.split()) <= NCERT_REWRITE_MAX_WORDS:
-            rewritten_query = await _ncert_spelling_rewrite(text, user_id)
+            async with _timing_step("ncert_spelling_rewrite"):
+                rewritten_query = await _ncert_spelling_rewrite(text, user_id)
             if rewritten_query:
                 # _ncert_spelling_rewrite keeps the same language, so retrieval_language still applies.
-                retried = await _search_ncert_for_chat(rewritten_query, retrieval_language)
+                async with _timing_step("ncert_retry_search"):
+                    retried = await _search_ncert_for_chat(rewritten_query, retrieval_language)
                 if retried:
                     retrieved = retried
         # Chunks from a clearly different subject are dropped here, so every later "was anything
@@ -9686,7 +9886,8 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
             if cached_picked_ids is not None:
                 picked_section_ids = cached_picked_ids
             else:
-                picked_section_ids = await _pick_ncert_sections(text, picker_cache, user_id)
+                async with _timing_step("ncert_section_picker"):
+                    picked_section_ids = await _pick_ncert_sections(text, picker_cache, user_id)
                 _ncert_picker_result_cache_set(picker_result_cache_key, picked_section_ids)
         picker_latency_ms = int((time.monotonic() - _sections_picker_t0) * 1000)
         ncert_sections_active = bool(picked_section_ids)
@@ -9953,14 +10154,19 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # attachment at all this turn) still gets the real media, not just NCERT retrieval text
             # pretending to be it -- see _resolve_chat_images's own docstring for the image half of
             # this (previously nonexistent); _resolve_chat_pdfs for the PDF half (unchanged).
-            resolved_images = await _resolve_chat_images(images, image_history, user_id) if (images or image_history) else None
+            if images or image_history:
+                async with _timing_step("resolve_images"):
+                    resolved_images = await _resolve_chat_images(images, image_history, user_id)
+            else:
+                resolved_images = None
             resolved_pdfs = None
             if pdf or pdf_history:
                 # Moved off Claude to Gemini 3.5 Flash-Lite -- confirmed working via a live
                 # standalone test (91% accuracy across 3 real PDFs, ~10x cheaper input tokens
                 # than Claude Sonnet's pricing).
                 pdf_tier = _pdf_tier_for_plan(await get_user_plan(user_id))
-                resolved_pdfs = await _resolve_chat_pdfs(pdf, pdf_name, pdf_ref, pdf_history, user_id, pdf_tier)
+                async with _timing_step("resolve_pdfs"):
+                    resolved_pdfs = await _resolve_chat_pdfs(pdf, pdf_name, pdf_ref, pdf_history, user_id, pdf_tier)
             media_parts = (resolved_images.parts if resolved_images else []) + (resolved_pdfs.parts if resolved_pdfs else [])
             media_files = (resolved_images.media_files if resolved_images else []) + (resolved_pdfs.media_files if resolved_pdfs else [])
             if resolved_images and resolved_pdfs:
@@ -10043,7 +10249,8 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # Max plan only (no-op/instant None for every other plan) -- see check_max_usage_tier
             # for the full soft-zone/breakeven logic. force_qwen only affects TEXT doubts: there's
             # no cheaper substitute for Gemini on image/PDF doubts, so those are never touched.
-            max_tier = await check_max_usage_tier(user_id)
+            async with _timing_step("check_max_usage_tier"):
+                max_tier = await check_max_usage_tier(user_id)
             force_qwen = max_tier == "breakeven"
             print(f"MODEL SELECTED: {'qwen-flash (Max breakeven downgrade)' if force_qwen else ('qwen-flash (DeepSeek peak-hour fallback)' if is_peak else DEEPSEEK_MODEL)}", flush=True)
             sys.stdout.flush()
@@ -10113,13 +10320,18 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # be silently skipped for every verified answer.
             stream_iter = stream_source.__aiter__()
             try:
-                peeked_chunk = await stream_iter.__anext__()
+                # The provider call itself (DeepSeek/Qwen/Gemini) -- waiting here for its first
+                # streamed token is usually the single biggest piece of until_stream_start, and
+                # it's irreducible (it's the AI provider's own latency, not ours).
+                async with _timing_step("llm_first_token"):
+                    peeked_chunk = await stream_iter.__anext__()
             except StopAsyncIteration:
                 peeked_chunk = None
             if peeked_chunk == SIMULATED_STREAM_MARKER:
                 yield peeked_chunk
                 try:
-                    peeked_chunk = await stream_iter.__anext__()
+                    async with _timing_step("llm_first_token"):
+                        peeked_chunk = await stream_iter.__anext__()
                 except StopAsyncIteration:
                     peeked_chunk = None
 
@@ -11094,14 +11306,21 @@ async def _timed_chat_stream(gen):
         async for chunk in gen:
             yield chunk
         return
-    start = _timing_request_start_var.get()
-    first = True
-    async for chunk in gen:
-        if first:
-            _record_timing("chat.until_stream_start", time.monotonic() - start)
-            first = False
-        yield chunk
-    _record_timing("chat.total", time.monotonic() - start)
+    # Covers the whole request, including the streamed body -- call_next() in the middleware
+    # above returns once headers are ready, well before that, so chat_inflight would undercount
+    # real concurrency if it were tracked there instead.
+    _chat_inflight.inc()
+    try:
+        start = _timing_request_start_var.get()
+        first = True
+        async for chunk in gen:
+            if first:
+                _record_timing("chat.until_stream_start", time.monotonic() - start)
+                first = False
+            yield chunk
+        _record_timing("chat.total", time.monotonic() - start)
+    finally:
+        _chat_inflight.dec()
 
 @app.post("/chat")
 async def chat(message: Message, request: Request, _: None = Depends(rate_limit(15, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
@@ -13443,6 +13662,68 @@ async def admin_loadtest_timing(request: Request):
             "supabase": _round_trip_percentiles(supabase_samples),
             "redis": redis_round_trip,
         },
+        # Per-outbound-call-name breakdown (pool-wait/connect/TLS/send/TTFB/body-read) -- see
+        # _OutboundTracingTransport above.
+        "outbound_calls": _outbound_snapshot(),
+        "inflight": {
+            "chat_current": _chat_inflight.current, "chat_peak": _chat_inflight.peak,
+            "outbound_current": _outbound_inflight.current, "outbound_peak": _outbound_inflight.peak,
+        },
+    }
+
+async def _probe_one_client(client: httpx.AsyncClient, n: int) -> list:
+    """Fires n CONCURRENT trivial Supabase REST selects through the given client -- same tiny
+    table /health/ready itself pings, see that endpoint's own comment for why. None (failed/timed
+    out) samples are dropped, same as the existing round-trip pings above."""
+    async def _one():
+        start = time.monotonic()
+        try:
+            await client.get(
+                f"{SUPABASE_URL}/rest/v1/neet_exam_dates?select=year&limit=1",
+                headers=ADMIN_HEADERS, timeout=_HEALTH_READY_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            return None
+        return time.monotonic() - start
+    results = await asyncio.gather(*(_one() for _ in range(n)))
+    return [r for r in results if r is not None]
+
+# Control experiment for the loadtest diagnosis above: (a) reuses async_client's own shared pool,
+# exactly like every real request path above; (b) opens a brand-new, separate httpx.AsyncClient
+# just for this one call and closes it again -- a fresh pool, fresh (cold) connections, nothing
+# shared with the rest of this process. If (a) is much slower than (b) under load, the shared
+# pool/client is itself the bottleneck; if both are equally slow, the problem is upstream of this
+# process entirely (Supabase's own API gateway). n is capped well above the loadtest's own 50
+# virtual students, but still bounded -- this fires real concurrent load against Supabase on
+# demand, so an unbounded n would be its own mini load-test.
+_LOADTEST_PROBE_MAX_N = 200
+
+def _new_probe_transport():
+    """None lets httpx.AsyncClient build its own real connection pool -- the actual behavior in
+    staging. Tests monkeypatch this to an httpx.MockTransport so the probe endpoint's "brand-new
+    client" branch can be exercised without a real network call."""
+    return None
+
+@app.get("/admin/loadtest-supabase-probe")
+async def admin_loadtest_supabase_probe(request: Request, n: int = 50):
+    if APP_ENV != "staging":
+        raise HTTPException(status_code=404)
+    if not _loadtest_bypass(request):
+        raise HTTPException(status_code=403, detail="Invalid or missing X-Loadtest-Key")
+    n = max(1, min(n, _LOADTEST_PROBE_MAX_N))
+    shared_samples = await _probe_one_client(async_client, n)
+    fresh_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=5, read=60, write=30, pool=10), transport=_new_probe_transport()
+    )
+    try:
+        fresh_samples = await _probe_one_client(fresh_client, n)
+    finally:
+        await fresh_client.aclose()
+    return {
+        "env": APP_ENV,
+        "n": n,
+        "shared_client": _round_trip_percentiles(shared_samples),
+        "new_client": _round_trip_percentiles(fresh_samples),
     }
 
 # ---------- Admin: PYQ data management (admin-dashboard.html only, not linked from any student page) ----------
