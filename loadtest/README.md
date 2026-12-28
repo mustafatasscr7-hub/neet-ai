@@ -57,14 +57,22 @@ each does):
 
 ```
 python loadtest.py setup --count 1000
+python loadtest.py refresh-tokens
 python loadtest.py run --stages 50,100,250,500,1000 --stage-seconds 300
 python loadtest.py cleanup
 ```
 
 - `setup --count N` creates `N` test accounts (`loadtest+0@example.invalid` .. `loadtest+N-1@...`)
-  on the staging Supabase project and signs each one in, saving their ids/tokens to
+  on the staging Supabase project and signs each one in, saving their ids/tokens/`signed_in_at` to
   `.loadtest_users.json`. Create at least as many accounts as your largest stage's concurrency,
   so every virtual student gets its own account.
+- `refresh-tokens` re-signs in every account already in `.loadtest_users.json` with its own
+  stored password -- it never creates an account, and never touches plan. Supabase session
+  tokens live 1 hour; if `setup` ran more than ~40 minutes before `run`, re-run this first, or
+  every account's token will have expired and `/chat` will silently fall back to the free/guest
+  path instead of exercising the pro path you meant to test (this is exactly what invalidated an
+  earlier run -- see the report for `2026-12-28T14:38`, 147/197 requests 402'd because every
+  student had fallen off pro).
 - `run` holds each comma-separated concurrency level in `--stages` for `--stage-seconds` (default
   5 minutes), with each virtual student looping: heartbeat, send one question over a streaming
   `/chat` call, read the stream to the end, call `/chats/sync`, then a random
@@ -73,7 +81,11 @@ python loadtest.py cleanup
   moment instead of on their own staggered schedule (`--stagger-seconds` controls that stagger
   for everyone else). `--max-requests` is a global cap on `/chat` calls across the whole run, in
   case something runs away; Ctrl+C stops the current stage and skips the rest cleanly (press it
-  again to force-quit immediately).
+  again to force-quit immediately). Before every stage, `run` now also: (1) auto-refreshes every
+  account's token if the oldest one is older than `--token-max-age-minutes` (default 40), the
+  same re-sign-in `refresh-tokens` does by hand; (2) queries that stage's accounts' plans and
+  refuses to start the stage -- with a clear message, not a silent bad result -- if more than
+  `--max-non-pro-pct` (default 5%) of them are not on the `pro` plan.
 - `cleanup` deletes exactly the accounts `setup` created (and their `active_sessions`,
   `usage_log` and `provider_usage_log` rows), then removes `.loadtest_users.json`. Run it after
   every test; run it again (it's a no-op without a state file) if you're ever unsure whether it

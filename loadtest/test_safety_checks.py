@@ -116,5 +116,59 @@ def test_require_staging_supabase_url_accepts_the_staging_project(monkeypatch):
     assert lt.require_staging_supabase_url() == url
 
 
+# ---------------------------------------------------------------- token-age / pro-plan gates
+#
+# Added after the Dec 28 2026 Stage 1 run came back invalid: every test account's Supabase
+# session token (1-hour lifetime) had expired mid-setup-to-run gap, so every student silently
+# fell back to the free/guest path and the run measured the 402 path instead of pro concurrency.
+# These two pure helpers back run's per-stage auto-refresh and pro-plan gate -- tested offline,
+# no network, same style as the rest of this file.
+
+from datetime import datetime, timedelta, timezone
+
+
+def test_oldest_token_age_seconds_picks_the_stalest_user():
+    now = datetime.now(timezone.utc)
+    users = [
+        {"signed_in_at": (now - timedelta(minutes=5)).isoformat()},
+        {"signed_in_at": (now - timedelta(minutes=45)).isoformat()},
+    ]
+    age = lt._oldest_token_age_seconds(users, now=now)
+    assert 44 * 60 < age < 46 * 60
+
+
+def test_oldest_token_age_seconds_is_infinite_when_a_user_has_no_timestamp():
+    users = [{"signed_in_at": datetime.now(timezone.utc).isoformat()}, {"id": "no-timestamp"}]
+    assert lt._oldest_token_age_seconds(users) == float("inf")
+
+
+def test_non_pro_fraction_empty_pool_is_zero():
+    assert lt._non_pro_fraction([], {}) == (0.0, 0, 0)
+
+
+def test_non_pro_fraction_counts_missing_and_non_pro_plans_the_same_way():
+    pool = [{"id": "a"}, {"id": "b"}, {"id": "c"}, {"id": "d"}]
+    # "a" is pro, "b" is explicitly free, "c" is missing from the plan map entirely (e.g. the
+    # Supabase query for it failed) -- both "b" and "c" must count as non-pro.
+    plan_by_id = {"a": "pro", "b": "free"}
+    pct, non_pro_count, pool_size = lt._non_pro_fraction(pool, plan_by_id)
+    assert non_pro_count == 3
+    assert pool_size == 4
+    assert pct == 75.0
+
+
+def test_select_pool_exact_count_uses_one_account_per_student():
+    users = [{"id": str(i)} for i in range(5)]
+    pool = lt.select_pool(users, 5)
+    assert [u["id"] for u in pool] == ["0", "1", "2", "3", "4"]
+
+
+def test_select_pool_reuses_accounts_when_short(capsys):
+    users = [{"id": str(i)} for i in range(2)]
+    pool = lt.select_pool(users, 5)
+    assert [u["id"] for u in pool] == ["0", "1", "0", "1", "0"]
+    assert "reusing accounts" in capsys.readouterr().err
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

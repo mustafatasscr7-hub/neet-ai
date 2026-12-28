@@ -174,7 +174,8 @@ async def cmd_setup(args):
                 except Exception as e:
                     print(f"  user {i}: could not raise plan: {e}", file=sys.stderr)
             users.append({"id": user_id, "email": email, "password": password, "token": token,
-                          "device_id": str(uuid.uuid4())})
+                          "device_id": str(uuid.uuid4()),
+                          "signed_in_at": datetime.now(timezone.utc).isoformat()})
             if (i + 1) % 25 == 0 or i + 1 == args.count:
                 print(f"  created {i + 1}/{args.count}")
 
@@ -220,6 +221,127 @@ async def cmd_cleanup(_args):
                 print(f"  warning: could not delete auth user {uid}: {e}", file=sys.stderr)
     STATE_FILE.unlink()
     print(f"Deleted {deleted}/{len(users)} test accounts and their rows. {STATE_FILE.name} removed.")
+
+
+# ---------------------------------------------------------------- token refresh (re-sign-in only)
+
+def _save_users(users):
+    STATE_FILE.write_text(json.dumps(users, indent=2))
+    try:
+        os.chmod(STATE_FILE, 0o600)
+    except OSError:
+        pass  # best-effort on platforms without POSIX permission bits (e.g. Windows)
+
+
+async def _refresh_user_tokens(users, supabase_url, service_key):
+    """Re-signs in every account already in `users` with its own stored password -- never
+    creates an account. Mutates each dict's `token`/`signed_in_at` in place (so callers holding
+    a `pool` built from the same list of dicts, e.g. via select_pool, see the new token too)."""
+    headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}", "Content-Type": "application/json"}
+    refreshed = 0
+    failed = []
+    async with httpx.AsyncClient(timeout=30) as client:
+        for u in users:
+            try:
+                login = await client.post(
+                    f"{supabase_url}/auth/v1/token?grant_type=password", headers=headers,
+                    json={"email": u["email"], "password": u["password"]},
+                )
+                if login.status_code != 200:
+                    failed.append(u["id"])
+                    continue
+                u["token"] = login.json()["access_token"]
+                u["signed_in_at"] = datetime.now(timezone.utc).isoformat()
+                refreshed += 1
+            except Exception:
+                failed.append(u["id"])
+    return refreshed, failed
+
+
+async def cmd_refresh_tokens(_args):
+    supabase_url = require_staging_supabase_url()
+    service_key = require_env("STAGING_SUPABASE_SERVICE_KEY")
+    if not STATE_FILE.exists():
+        fail(f"no {STATE_FILE.name} -- run `setup --count N` first")
+    users = json.loads(STATE_FILE.read_text())
+    if not users:
+        fail("state file has no users -- setup failed earlier?")
+    refreshed, failed = await _refresh_user_tokens(users, supabase_url, service_key)
+    _save_users(users)
+    print(f"Refreshed {refreshed}/{len(users)} sign-in tokens (accounts unchanged, no new accounts created).")
+    if failed:
+        print(f"  {len(failed)} account(s) failed to sign in again -- check they still exist on staging.",
+              file=sys.stderr)
+
+
+def _oldest_token_age_seconds(users, now=None):
+    """Age, in seconds, of the stalest `signed_in_at` in `users`. A user with no `signed_in_at`
+    at all (state file from before this field existed) counts as infinitely old, so it forces a
+    refresh rather than silently running on a token of unknown age."""
+    now = now or datetime.now(timezone.utc)
+    ages = []
+    for u in users:
+        ts = u.get("signed_in_at")
+        if not ts:
+            return float("inf")
+        try:
+            ages.append((now - datetime.fromisoformat(ts)).total_seconds())
+        except ValueError:
+            return float("inf")
+    return max(ages) if ages else 0.0
+
+
+async def _ensure_fresh_tokens(users, supabase_url, service_key, max_age_seconds):
+    age = _oldest_token_age_seconds(users)
+    if age <= max_age_seconds:
+        return
+    print(f"  Sign-in tokens are {age / 60:.0f} min old (over the {max_age_seconds / 60:.0f} min limit) -- "
+          f"refreshing before this stage...")
+    refreshed, failed = await _refresh_user_tokens(users, supabase_url, service_key)
+    _save_users(users)
+    print(f"  Refreshed {refreshed}/{len(users)} tokens.")
+    if failed:
+        print(f"  warning: {len(failed)} account(s) failed to refresh", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- pro-plan check (before a stage starts)
+
+def _non_pro_fraction(pool, plan_by_id):
+    """Pure helper over an already-fetched id->plan map, split out from _check_pro_plan so the
+    percentage math is testable without a network call."""
+    if not pool:
+        return 0.0, 0, 0
+    non_pro = [u for u in pool if plan_by_id.get(u["id"]) != "pro"]
+    return 100.0 * len(non_pro) / len(pool), len(non_pro), len(pool)
+
+
+async def _check_pro_plan(pool, supabase_url, service_key):
+    ids = list({u["id"] for u in pool})
+    headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}"}
+    plan_by_id = {}
+    async with httpx.AsyncClient(timeout=30) as client:
+        for i in range(0, len(ids), 200):
+            batch = ids[i:i + 200]
+            try:
+                resp = await client.get(
+                    f"{supabase_url}/rest/v1/user_plan", headers=headers,
+                    params={"user_id": f"in.({','.join(batch)})", "select": "user_id,plan"},
+                )
+                if resp.status_code == 200:
+                    for row in resp.json():
+                        plan_by_id[row["user_id"]] = row["plan"]
+            except Exception:
+                pass  # a row missing from plan_by_id is treated as non-pro below, which is the safe direction
+    return _non_pro_fraction(pool, plan_by_id)
+
+
+def select_pool(users, concurrency):
+    pool = users[:concurrency]
+    if len(pool) < concurrency:
+        print(f"  warning: only {len(pool)} test accounts for a {concurrency}-student stage -- "
+              f"reusing accounts (run `setup --count {concurrency}` for one account per student)", file=sys.stderr)
+        pool = [users[i % len(users)] for i in range(concurrency)]
+    return pool
 
 
 # ---------------------------------------------------------------- run: metrics
@@ -348,16 +470,11 @@ async def student_loop(client, user, target, stage_deadline, state, metrics, thi
         await asyncio.sleep(max(0.0, min(random.uniform(think_min, think_max), remaining)))
 
 
-async def run_stage(client, users, target, concurrency, duration, state, think_min, think_max,
+async def run_stage(client, pool, target, duration, state, think_min, think_max,
                      burst_pct, stagger_seconds, loadtest_key):
     metrics = StageMetrics()
     stage_deadline = time.monotonic() + duration
-
-    pool = users[:concurrency]
-    if len(pool) < concurrency:
-        print(f"  warning: only {len(pool)} test accounts for a {concurrency}-student stage -- "
-              f"reusing accounts (run `setup --count {concurrency}` for one account per student)", file=sys.stderr)
-        pool = [users[i % len(users)] for i in range(concurrency)]
+    concurrency = len(pool)
 
     burst_count = round(concurrency * burst_pct / 100)
     burst_indices = set(random.sample(range(concurrency), burst_count)) if burst_count else set()
@@ -433,6 +550,10 @@ def write_report(path: Path, target: str, results, args):
 async def cmd_run(args):
     target = validate_target(args.target)
     loadtest_key = require_env("LOADTEST_KEY")
+    # Needed every run now, not just for setup/cleanup: a stale-token refresh and the pro-plan
+    # check below both talk to Supabase directly, before any stage starts.
+    supabase_url = require_staging_supabase_url()
+    service_key = require_env("STAGING_SUPABASE_SERVICE_KEY")
     if not STATE_FILE.exists():
         fail(f"no {STATE_FILE.name} -- run `loadtest.py setup --count N` first")
     users = json.loads(STATE_FILE.read_text())
@@ -452,6 +573,7 @@ async def cmd_run(args):
         state.stop = True
     signal.signal(signal.SIGINT, handle_sigint)
 
+    token_max_age_seconds = args.token_max_age_minutes * 60
     results = []
     limits = httpx.Limits(max_connections=max(stages) + 50, max_keepalive_connections=max(stages) + 50)
     async with httpx.AsyncClient(timeout=90, limits=limits) as client:
@@ -459,8 +581,21 @@ async def cmd_run(args):
         for concurrency in stages:
             if state.stop:
                 break
+            await _ensure_fresh_tokens(users, supabase_url, service_key, token_max_age_seconds)
+            pool = select_pool(users, concurrency)
+
+            pct_non_pro, non_pro_count, pool_size = await _check_pro_plan(pool, supabase_url, service_key)
+            if pct_non_pro > args.max_non_pro_pct:
+                fail(
+                    f"{non_pro_count}/{pool_size} ({pct_non_pro:.1f}%) of this stage's test accounts are not "
+                    f"on the 'pro' plan -- over the {args.max_non_pro_pct:.0f}% threshold, refusing to start "
+                    f"(this is exactly the mistake that invalidated the last run: students falling back off "
+                    f"the pro path). Re-run `setup --count N` with STAGING_ADMIN_PASSWORD set, or raise plans "
+                    f"by hand via /admin/set-user-plan, then retry."
+                )
+
             print(f"\n=== Stage: {concurrency} concurrent students for {args.stage_seconds}s ===")
-            metrics = await run_stage(client, users, target, concurrency, args.stage_seconds, state,
+            metrics = await run_stage(client, pool, target, args.stage_seconds, state,
                                        args.think_min, args.think_max, args.burst_pct, args.stagger_seconds,
                                        loadtest_key)
             results.append((concurrency, metrics))
@@ -482,6 +617,8 @@ def build_parser():
 
     sub.add_parser("cleanup", help="delete the test accounts created by setup, and their rows")
 
+    sub.add_parser("refresh-tokens", help="re-sign-in the existing test accounts (no new accounts created)")
+
     p_run = sub.add_parser("run", help="run the ramp plan against staging")
     p_run.add_argument("--target", default=DEFAULT_TARGET)
     p_run.add_argument("--stages", default="50,100,250,500,1000", help="comma-separated concurrency levels")
@@ -491,6 +628,10 @@ def build_parser():
     p_run.add_argument("--burst-pct", type=float, default=0.0, help="%% of each stage's students that fire at once")
     p_run.add_argument("--stagger-seconds", type=float, default=5.0, help="spread for non-burst students' first request")
     p_run.add_argument("--max-requests", type=int, default=0, help="global cap across the whole run, 0 = unlimited")
+    p_run.add_argument("--token-max-age-minutes", type=float, default=40.0,
+                        help="auto-refresh every account's sign-in token if the oldest one is older than this, before each stage")
+    p_run.add_argument("--max-non-pro-pct", type=float, default=5.0,
+                        help="refuse to start a stage if more than this %% of its accounts are not on the 'pro' plan")
 
     return parser
 
@@ -501,6 +642,8 @@ def main():
         asyncio.run(cmd_setup(args))
     elif args.command == "cleanup":
         asyncio.run(cmd_cleanup(args))
+    elif args.command == "refresh-tokens":
+        asyncio.run(cmd_refresh_tokens(args))
     elif args.command == "run":
         asyncio.run(cmd_run(args))
 
