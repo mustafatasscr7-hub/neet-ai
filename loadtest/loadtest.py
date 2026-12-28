@@ -11,13 +11,16 @@ a real provider, so neither check is relaxed by any command-line flag.
 """
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import random
+import re
 import signal
 import string
 import sys
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -169,6 +172,47 @@ async def _fetch_loadtest_ncert_rows(client: httpx.AsyncClient, supabase_url: st
     return resp.json() if resp.status_code == 200 else []
 
 
+# ---------------------------------------------------------------- stale embedding_cache purge
+#
+# get_embedding() on server.py checks embedding_cache BEFORE ever calling FAKE_EMBEDDINGS'
+# _fake_deterministic_vector -- so a question this tool already asked while ncert_content was
+# still empty (its on-topic path falling back to noise, same as off-topic) has that noise vector
+# cached under its own question_hash forever, keyed on the question text alone, with no awareness
+# that the table it was computed against has since changed. Reseeding ncert_content does nothing
+# for that cached question: the stale noise comes back from the cache every time, masking the
+# whole reason seed-ncert exists. Confirmed live 2026-12-28: every one of this tool's own 28
+# QUESTIONS/OFFTOPIC_QUESTIONS entries already had a cache row from an earlier run.
+#
+# _normalize_for_cache_key/_question_hash below duplicate server.py's normalize_for_cache_key +
+# get_embedding's own hashing exactly (not imported from server.py, which pulls in this repo's
+# whole app and its heavy dependencies -- this tool's own requirements.txt stays httpx +
+# python-dotenv only). test_fake_ai_mode.py cross-checks this copy against the real
+# server.normalize_for_cache_key so the two can't silently drift apart.
+def _normalize_for_cache_key(text: str) -> str:
+    normalized = unicodedata.normalize("NFC", text)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    normalized = re.sub(r"[\s.?!]+$", "", normalized)
+    return normalized
+
+
+def _question_hash(text: str) -> str:
+    return hashlib.sha256(_normalize_for_cache_key(text).encode()).hexdigest()
+
+
+def _loadtest_question_hashes() -> list:
+    """Every embedding_cache question_hash this tool's own QUESTIONS/OFFTOPIC_QUESTIONS pool
+    could ever produce -- the exact, bounded set purged below, never a blanket delete."""
+    return sorted({_question_hash(q) for q in QUESTIONS + OFFTOPIC_QUESTIONS})
+
+
+async def _purge_loadtest_embedding_cache(client: httpx.AsyncClient, supabase_url: str, headers: dict):
+    hashes = _loadtest_question_hashes()
+    resp = await client.delete(f"{supabase_url}/rest/v1/embedding_cache", headers=headers,
+                                params={"question_hash": f"in.({','.join(hashes)})"})
+    if resp.status_code not in (200, 204):
+        print(f"  warning: could not purge stale embedding_cache rows (status {resp.status_code})", file=sys.stderr)
+
+
 async def cmd_seed_ncert(_args):
     supabase_url = require_staging_supabase_url()
     service_key = require_env("STAGING_SUPABASE_SERVICE_KEY")
@@ -184,12 +228,15 @@ async def cmd_seed_ncert(_args):
         if resp.status_code not in (200, 201):
             fail(f"could not insert LOADTEST ncert_content rows (status {resp.status_code}): {resp.text[:300]}")
 
+        await _purge_loadtest_embedding_cache(client, supabase_url, headers)
+
     subjects = sorted({r["subject"] for r in rows})
     chapters = sorted({r["chapter_name"] for r in rows})
     print(f"Seeded {len(rows)} LOADTEST ncert_content row(s) -- subjects: {', '.join(subjects)}; "
           f"{len(chapters)} chapters. All rows share one identical embedding by design "
           f"(see _loadtest_embedding_vector) so every on-topic loadtest question matches on the "
-          f"very first ncert_search call.")
+          f"very first ncert_search call. Also purged any stale embedding_cache row for this "
+          f"tool's own QUESTIONS/OFFTOPIC_QUESTIONS pool (see _purge_loadtest_embedding_cache).")
 
 
 def fail(message: str):

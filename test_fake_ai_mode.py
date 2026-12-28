@@ -510,5 +510,22 @@ def test_loadtest_tool_question_pools_match_servers_own_off_topic_classifier():
         assert not server._is_off_topic_pyq_query(q), f"wrongly recognized as off-topic: {q!r}"
 
 
+def test_loadtest_tool_cache_key_hashing_matches_servers_own():
+    """loadtest.py's _normalize_for_cache_key/_question_hash duplicate server.py's
+    normalize_for_cache_key + get_embedding's own sha256-of-that hashing (see
+    _purge_loadtest_embedding_cache's docstring for why it isn't just imported from server.py
+    instead) -- this cross-check is what keeps that duplicate from silently drifting out of sync
+    and purging the wrong (or no) embedding_cache rows."""
+    import hashlib
+    import importlib.util
+    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "loadtest", "loadtest.py")
+    spec = importlib.util.spec_from_file_location("loadtest_script_xcheck2", script_path)
+    lt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lt)
+    for q in lt.QUESTIONS + lt.OFFTOPIC_QUESTIONS:
+        expected = hashlib.sha256(server.normalize_for_cache_key(q).encode()).hexdigest()
+        assert lt._question_hash(q) == expected, f"hash mismatch for {q!r}"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

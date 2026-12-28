@@ -300,5 +300,25 @@ def test_cleanup_loadtest_ncert_rows_no_rows_is_a_noop():
     assert client.deleted_params is None
 
 
+# ---------------------------------------------------------------- stale embedding_cache purge
+
+def test_loadtest_question_hashes_cover_every_question_and_only_those():
+    import hashlib
+    hashes = lt._loadtest_question_hashes()
+    all_questions = lt.QUESTIONS + lt.OFFTOPIC_QUESTIONS
+    assert len(hashes) == len(set(all_questions))  # one per distinct question, no extras
+    for q in all_questions:
+        assert lt._question_hash(q) in hashes
+    # A question that was never in either pool must not collide with one that was.
+    assert lt._question_hash("Some question nobody asked.") not in hashes
+
+
+def test_purge_loadtest_embedding_cache_targets_exactly_the_loadtest_hashes():
+    client = FakeNcertClient()
+    asyncio.run(lt._purge_loadtest_embedding_cache(client, "https://staging.supabase.co", {}))
+    expected = f"in.({','.join(lt._loadtest_question_hashes())})"
+    assert client.deleted_params == {"question_hash": expected}
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
