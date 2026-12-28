@@ -26,6 +26,9 @@ server.ADMIN_PASSWORD = "test-admin-key"  # pragma: allowlist secret
 mock_question = base.mock_question
 full_mock = base.full_mock
 
+import pytest
+from conftest import assert_no_new_check_failures
+
 _passed = []
 _failed = []
 
@@ -37,6 +40,16 @@ def check(label, condition, detail=""):
     else:
         _failed.append(label)
         print(f"  FAIL: {label}  {detail}")
+
+
+@pytest.fixture(autouse=True)
+def _fail_pytest_on_check_failures():
+    """Same pytest-visibility gap as test_answer_quality_fixes.py/test_no_service_key_bearer.py --
+    without this, pytest reports every test_* function here as PASSED regardless of what
+    check() recorded, since none of them use a bare assert."""
+    before = len(_failed)
+    yield
+    assert_no_new_check_failures(_failed, before)
 
 
 DIAGRAM_PREFIX = f"{server.SUPABASE_URL}/storage/v1/object/public/Q-Daigrams-BIO/"

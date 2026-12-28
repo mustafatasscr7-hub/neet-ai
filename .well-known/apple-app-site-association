@@ -1,0 +1,12 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["REPLACE_WITH_APPLE_TEAM_ID.com.neetai.app"],
+        "components": [
+          { "/": "/share/*", "comment": "Shared-chat read-only links" }
+        ]
+      }
+    ]
+  }
+}

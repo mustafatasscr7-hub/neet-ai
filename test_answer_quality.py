@@ -22,6 +22,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 
+import pytest
+from conftest import assert_no_new_check_failures
+
 _passed = []
 _failed = []
 
@@ -33,6 +36,16 @@ def check(label, condition, detail=""):
     else:
         _failed.append(label)
         print(f"  FAIL: {label}" + (f" -- {detail}" if detail else ""))
+
+
+@pytest.fixture(autouse=True)
+def _fail_pytest_on_check_failures():
+    """Same pytest-visibility gap as test_answer_quality_fixes.py/test_no_service_key_bearer.py --
+    without this, pytest reports every test_* function here as PASSED regardless of what
+    check() recorded, since none of them use a bare assert."""
+    before = len(_failed)
+    yield
+    assert_no_new_check_failures(_failed, before)
 
 
 # ---------- fakes ----------
@@ -87,8 +100,18 @@ class Harness:
         async def fake_tier(user_id, plan=None):
             return None
 
+        # answer_cache_log/ncert_retrieval_log logging now goes through _spawn_background too
+        # (they used to be a bare, un-intercepted asyncio.create_task, which this Harness never
+        # saw at all) -- let them actually run instead of sitting in h.spawned, so the
+        # "background regeneration scheduled" len(h.spawned) checks below still count only the
+        # real background regeneration task, exactly as before that change.
+        _RUN_FOR_REAL = {"_log_answer_cache_event", "_log_ncert_retrieval", "_log_ncert_sections_event"}
+
         def fake_spawn(coro):
+            if getattr(getattr(coro, "cr_code", None), "co_name", None) in _RUN_FOR_REAL:
+                return asyncio.ensure_future(coro)
             h.spawned.append(coro)
+            return None
 
         async def fake_search(text, limit=3, **kw):
             return h.ncert_results

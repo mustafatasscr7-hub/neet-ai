@@ -25,6 +25,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 from starlette.requests import Request
 
+import pytest
+from conftest import assert_no_new_check_failures
+
 _passed = []
 _failed = []
 
@@ -36,6 +39,16 @@ def check(label, condition, detail=""):
     else:
         _failed.append(label)
         print(f"  FAIL: {label}" + (f" -- {detail}" if detail else ""))
+
+
+@pytest.fixture(autouse=True)
+def _fail_pytest_on_check_failures():
+    """Same pytest-visibility gap as test_answer_quality_fixes.py/test_no_service_key_bearer.py --
+    without this, pytest reports every test_* function here as PASSED regardless of what
+    check() recorded, since none of them use a bare assert."""
+    before = len(_failed)
+    yield
+    assert_no_new_check_failures(_failed, before)
 
 
 # ---------- fakes ----------
@@ -133,11 +146,25 @@ class Harness:
         async def fake_mistakes(user_id):
             return h.mistakes
 
+        # answer_cache_log/ncert_retrieval_log logging now goes through _spawn_background too
+        # (they used to be a bare, un-intercepted asyncio.create_task, which this Harness never
+        # saw at all) -- let them actually run, so h.cache_events() still reflects the real write
+        # exactly as it did before that change, and they never show up in h.spawned (same as
+        # when they bypassed this interception entirely). Everything else spawned here
+        # (background regeneration, etc.) is still just recorded/swallowed without running.
+        _RUN_FOR_REAL = {"_log_answer_cache_event", "_log_ncert_retrieval", "_log_ncert_sections_event"}
+
+        def fake_spawn(coro):
+            if getattr(getattr(coro, "cr_code", None), "co_name", None) in _RUN_FOR_REAL:
+                return asyncio.ensure_future(coro)
+            h.spawned.append(coro)
+            return None
+
         server.async_client = self.client
         server._stream_qwen = fake_qwen
         server._stream_deepseek = fake_deepseek
         server.check_max_usage_tier = fake_none
-        server._spawn_background = lambda coro: h.spawned.append(coro)
+        server._spawn_background = fake_spawn
         server.search_ncert = fake_search
         server._diagram_exists_for = fake_false
         server.fetch_student_mistake_rows = fake_mistakes

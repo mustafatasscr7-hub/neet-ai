@@ -2769,9 +2769,87 @@ async def _get_verified_identity(authorization: str = Header(None)) -> dict:
     except Exception:
         return empty
 
+# ---------- Plan cache (Redis, shared across workers/replicas) ----------
+# get_user_plan is called at least once per /chat and once per /session/heartbeat request (a
+# plan rarely changes between the two) -- at load, that's two Supabase round trips per student per
+# polling interval for a value that only ever changes via admin_set_user_plan or account deletion
+# (see invalidate_plan_cache below), never on its own. Caching it in Redis -- shared across every
+# worker/replica, same mechanism as the rate limiter above -- turns most repeat lookups into a
+# single Redis GET instead of a Supabase REST round trip. Keyed on the user id ONLY (the verified
+# id the caller already resolved from the Bearer token -- never the raw token or anything else
+# client-supplied), so one user's cached plan can never be read under another's id.
+#
+# Fails open exactly like the rate limiter: any Redis problem, or REDIS_URL unset, just falls
+# straight through to the real DB query below -- never blocks, never raises, never adds more than
+# the same short connect/socket timeout every other Redis call here already uses. Only the plan
+# string get_user_plan itself returns is ever cached -- never daily usage counts or limits used,
+# which must stay live (see check_daily_limit/_fetch_usage_rows, untouched by this).
+#
+# user_plan has no expiry/end-date column (plan is set by hand via admin_set_user_plan, or later
+# by a real payment webhook -- see that function's own comment); there is nothing to clamp the TTL
+# against, so PLAN_CACHE_TTL_SECONDS is used as-is. If an expiring plan field is ever added, clamp
+# the ttl passed to _plan_cache_set to the seconds remaining until it, and skip caching altogether
+# for a plan that's already expired.
+PLAN_CACHE_TTL_SECONDS = int(os.getenv("PLAN_CACHE_TTL_SECONDS", "120"))
+_PLAN_CACHE_KEY_PREFIX = "neet:plan:"
+_plan_cache_hits = 0
+_plan_cache_misses = 0
+_plan_cache_invalidations = 0
+
+async def _plan_cache_get(user_id: str) -> "str | None":
+    """The cached plan string, or None on a cache miss, Redis being unset, or any Redis error --
+    callers can't (and don't need to) tell those apart; all three just fall through to the DB."""
+    now = time.monotonic()
+    if not _redis_available(now):
+        return None
+    try:
+        value = await redis_client.get(_PLAN_CACHE_KEY_PREFIX + user_id)
+        _redis_on_success()
+        return value
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return None
+
+async def _plan_cache_set(user_id: str, plan: str):
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.set(_PLAN_CACHE_KEY_PREFIX + user_id, plan, ex=PLAN_CACHE_TTL_SECONDS)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def invalidate_plan_cache(user_id: str):
+    """The one shared invalidation point -- call this after ANY write that changes what
+    get_user_plan returns for this user, immediately after that write succeeds. Today that's
+    admin_set_user_plan (every plan change in this codebase goes through it -- see its own
+    comment on why: no payment webhook, trial system or expiry job exists yet) and account
+    deletion. The TTL above would eventually self-correct on its own, but a plan change (e.g. a
+    student upgrading to Pro) must be visible to /chat's own budget/model routing immediately,
+    not up to PLAN_CACHE_TTL_SECONDS later. Also clears the Planner's own older, separate 60s
+    in-memory plan cache (_todo_plan_cache) so the two never disagree."""
+    global _plan_cache_invalidations
+    _todo_plan_cache_invalidate(user_id)
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.delete(_PLAN_CACHE_KEY_PREFIX + user_id)
+        _redis_on_success()
+        _plan_cache_invalidations += 1
+    except Exception as exc:
+        _redis_on_failure(exc)
+
 async def get_user_plan(user_id: str) -> str:
+    global _plan_cache_hits, _plan_cache_misses
     if not user_id:
         return "free"
+    cached = await _plan_cache_get(user_id)
+    if cached is not None:
+        _plan_cache_hits += 1
+        return cached
+    _plan_cache_misses += 1
     try:
         async with _timing_step("get_user_plan"):
             resp = await async_client.get(
@@ -2779,9 +2857,11 @@ async def get_user_plan(user_id: str) -> str:
                 params={"user_id": f"eq.{user_id}", "select": "plan", "limit": 1}
             )
         rows = resp.json()
-        return rows[0]["plan"] if rows else "free"
+        plan = rows[0]["plan"] if rows else "free"
     except Exception:
         return "free"
+    await _plan_cache_set(user_id, plan)
+    return plan
 
 # PDF-attachment size/page limits per tier.
 PDF_LIMITS = {
@@ -4870,8 +4950,8 @@ async def _log_ncert_retrieval(language: str, question_subject: Optional[str], t
             json={"language": language, "question_subject": question_subject, "outcome": outcome, "chunks": chunks,
                   "top_raw_score": round(top_raw_score, 4) if top_raw_score is not None else None}
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"NCERT RETRIEVAL LOG FAILED: {e}", flush=True)
 
 # ---------- "From NCERT" exact-quote test feature (NCERT_SECTIONS_ENABLED, default off) ----------
 # Pro/Max only, text doubts only. Separate, additive test of whether a cheap DeepSeek picker call
@@ -5730,8 +5810,8 @@ async def _log_ncert_sections_event(language: str, picked_ids: list, quotes_show
             f"{SUPABASE_URL}/rest/v1/ncert_retrieval_log", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
             json={"language": language, "question_subject": None, "outcome": outcome, "chunks": chunks, "top_raw_score": None}
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"NCERT SECTIONS EVENT LOG FAILED: {e}", flush=True)
 
 # Re-measured 2026-08-24 after backfilling embeddings for the ~80% of pyq rows that had none
 # (984/5,084 -> 5,084/5,084) -- worth re-checking since 4x more embedded content changes what a
@@ -8915,8 +8995,8 @@ async def _log_answer_cache_event(event: str, reason: Optional[str], cache_key: 
             json={"event": event, "reason": reason, "question_hash": cache_key, "prompt_version": ANSWER_CACHE_PROMPT_VERSION,
                   "language": _answer_cache_language(language), "answer_style": _answer_cache_style(answer_style), "is_guest": is_guest}
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"ANSWER CACHE LOG FAILED: event={event} key={cache_key[:12]}: {e}", flush=True)
 
 # Strong references for fire-and-forget regeneration tasks -- asyncio only keeps a weak reference
 # to a running Task, so an unreferenced multi-second model call could be garbage-collected mid-run.
@@ -9790,7 +9870,10 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
     cache_key = _answer_cache_key(text, language, answer_style)
 
     def _cache_log(event, reason=None):
-        asyncio.create_task(_log_answer_cache_event(event, reason, cache_key, language, answer_style, not user_id))
+        # _spawn_background (not a bare asyncio.create_task) keeps a strong reference to this
+        # fire-and-forget telemetry write, so it can't be garbage-collected mid-request under
+        # load -- asyncio only holds a weak reference to a Task nobody else references.
+        _spawn_background(_log_answer_cache_event(event, reason, cache_key, language, answer_style, not user_id))
 
     if cache_skip_reason is None:
         async with _timing_step("answer_cache_lookup"):
@@ -9894,7 +9977,8 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         # Chunks from a clearly different subject are dropped here, so every later "was anything
         # retrieved" check (citation stripping included) treats an all-unrelated set as no retrieval.
         results = _relevant_ncert_chunks(text, retrieved)
-        asyncio.create_task(_log_ncert_retrieval(search_stats.get("language") or retrieval_language, _question_subject(text), search_stats.get("top_raw_score"), retrieved, results, version=search_stats.get("version")))
+        # _spawn_background, not a bare asyncio.create_task -- see _cache_log's own comment above.
+        _spawn_background(_log_ncert_retrieval(search_stats.get("language") or retrieval_language, _question_subject(text), search_stats.get("top_raw_score"), retrieved, results, version=search_stats.get("version")))
     # Whether the model's own "Chapter:" line should be trusted and shown on its own -- not just
     # "was anything retrieved" (results already guarantees that much), but "retrieved confidently
     # enough" per NCERT_OLD_CHAPTER_MIN_SCORE. Passed to _force_citation_when_no_retrieval below in
@@ -10702,7 +10786,8 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                 # retrieval_language is always defined here: ncert_sections_active requires
                 # `not images and not pdf`, which is exactly the branch that sets it (skip_ncert_search,
                 # the only branch that doesn't, requires images=True).
-                asyncio.create_task(_log_ncert_sections_event(retrieval_language, picked_section_ids, quotes_shown, quotes_dropped, picker_latency_ms, total_request_latency_ms, retried, retry_latency_ms, shortlist_size_for_log, shortlist_hit_for_log))
+                # _spawn_background, not a bare asyncio.create_task -- see _cache_log's own comment above.
+                _spawn_background(_log_ncert_sections_event(retrieval_language, picked_section_ids, quotes_shown, quotes_dropped, picker_latency_ms, total_request_latency_ms, retried, retry_latency_ms, shortlist_size_for_log, shortlist_hit_for_log))
                 if quotes_shown:
                     yield _encode_ncert_sections_marker(quotes_shown)
             if cache_skip_reason is None:
@@ -13957,7 +14042,7 @@ async def admin_set_user_plan(req: SetUserPlanRequest, _: None = Depends(verify_
         if resp.status_code >= 400:
             return {"error": resp.text}
 
-        _todo_plan_cache_invalidate(req.user_id)
+        await invalidate_plan_cache(req.user_id)
         result = {"success": True}
         if is_first_paid_transition:
             referral_reward = await _try_credit_referral_reward(req.user_id)
@@ -18699,6 +18784,10 @@ async def account_delete(body: AccountDeleteRequest, _: None = Depends(rate_limi
     except Exception as e:
         print(f"ACCOUNT DELETE FAILED (user_id={user_id}, done so far={summary}): {e}", flush=True)
         raise HTTPException(status_code=500, detail="Could not delete your account. Please try again.")
+    # The user_plan row is already gone (deleted in the ACCOUNT_DELETE_TABLES loop above) -- clear
+    # any cached plan for this id too, so nothing still reads a stale cached plan for an account
+    # that no longer exists.
+    await invalidate_plan_cache(user_id)
     print(f"ACCOUNT DELETED: user_id={user_id} {summary}", flush=True)
     return {"deleted": True}
 
