@@ -216,6 +216,13 @@ def _run_stream_response_with_v2(v2_rows, question="What is Ohm's law?"):
         return None
 
     def fake_spawn(coro):
+        # _log_ncert_retrieval now goes through _spawn_background too (it used to be a bare,
+        # un-intercepted asyncio.create_task, which this Harness never saw at all) -- let it
+        # actually run (drain()'s own sleep(0) below gives it the tick it needs), so this file's
+        # own posts_to("ncert_retrieval_log") checks still see the real write.
+        if getattr(getattr(coro, "cr_code", None), "co_name", None) == "_log_ncert_retrieval":
+            asyncio.ensure_future(coro)
+            return
         coro.close()
 
     async def fake_diagram(text):

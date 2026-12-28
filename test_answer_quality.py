@@ -100,8 +100,18 @@ class Harness:
         async def fake_tier(user_id, plan=None):
             return None
 
+        # answer_cache_log/ncert_retrieval_log logging now goes through _spawn_background too
+        # (they used to be a bare, un-intercepted asyncio.create_task, which this Harness never
+        # saw at all) -- let them actually run instead of sitting in h.spawned, so the
+        # "background regeneration scheduled" len(h.spawned) checks below still count only the
+        # real background regeneration task, exactly as before that change.
+        _RUN_FOR_REAL = {"_log_answer_cache_event", "_log_ncert_retrieval", "_log_ncert_sections_event"}
+
         def fake_spawn(coro):
+            if getattr(getattr(coro, "cr_code", None), "co_name", None) in _RUN_FOR_REAL:
+                return asyncio.ensure_future(coro)
             h.spawned.append(coro)
+            return None
 
         async def fake_search(text, limit=3, **kw):
             return h.ncert_results
