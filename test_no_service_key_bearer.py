@@ -16,20 +16,13 @@ there. In the 16 standalone scripts, there is no separate anon-key concept: whic
 variable each one holds (often named plain SUPABASE_KEY) IS the service key, so both
 "service_key" and "supabase_key" are checked for those files too.
 
-THREE deliberate exceptions: storage_headers() (used by every Supabase Storage call -- Storage,
-unlike most REST/RPC calls here, 400s without an Authorization header present, confirmed directly
-against this project, and does not reject the service key sent this way the way Edge Functions'
-verify_jwt platform check does); mock_locks_headers() (every mock_locks call -- that table has
-RLS enabled with zero policies, and apikey alone resolves to the anon role for PostgREST, not
-service_role, so it 401s on insert there; confirmed directly against this project the same way, and
-fixed the same way); and the one pyq insert inside _mock_question_add_row (pyq has the same
-RLS-enabled-zero-policy gap, confirmed directly once the mock_locks fix stopped masking it --
-scoped to this one insert, since it's the one that actually blocks mock-question-add end to end;
-the ~135 other ADMIN_HEADERS uses of pyq elsewhere in this file were not touched or individually
-verified). Each carries its own explicit marker comment ("storage-api-requires-this-header" /
-"mock-locks-rls-requires-this-header" / "pyq-mock-insert-rls-requires-this-header") on its line;
-any OTHER occurrence, with or without a marker, still fails this test -- the markers are checked
-for correctness below (test_allowed_exceptions_are_correct), not trusted blindly.
+ONE deliberate exception: storage_headers() (used by every Supabase Storage call -- Storage,
+unlike REST/RPC, 400s without an Authorization header present, confirmed directly against this
+project, and does not reject the service key sent this way the way Edge Functions' verify_jwt
+platform check does). That single construction carries an explicit "storage-api-requires-this-
+header" marker comment on its line; any OTHER occurrence, with or without the marker, still fails
+this test -- the marker is checked for correctness below (test_storage_headers_is_the_only_allowed_exception),
+not trusted blindly.
 
 Run with: python test_no_service_key_bearer.py
 """
@@ -59,16 +52,12 @@ SCRIPT_KEY_NAME_RE = re.compile(r"service_key|supabase_key", re.IGNORECASE)
 # Authorization header much further down the file.
 AUTH_BEARER_RE = re.compile(r"Authorization[^\n]{0,20}Bearer[^\n]{0,60}", re.IGNORECASE)
 
-# The two deliberate exceptions (see module docstring) -- a hit whose own source line carries one
-# of these exact markers is set aside as "allowed" instead of a violation, but
-# test_allowed_exceptions_are_correct below still checks there's exactly one of each, that each is
-# in server.py, and that each actually sits inside the function its marker claims, so a marker
-# can't be used to quietly wave through some other, unrelated construction.
-ALLOWED_MARKERS = {
-    "storage-api-requires-this-header": "storage_headers",
-    "mock-locks-rls-requires-this-header": "mock_locks_headers",
-    "pyq-mock-insert-rls-requires-this-header": "_mock_question_add_row",
-}
+# storage_headers() is the one deliberate exception (see module docstring) -- a hit whose own
+# source line carries this exact marker is set aside as "allowed" instead of a violation, but
+# test_storage_headers_is_the_only_allowed_exception below still checks there's exactly one, that
+# it's in server.py, and that it actually sits inside storage_headers(), so the marker can't be
+# used to quietly wave through some other, unrelated construction.
+ALLOW_MARKER = "storage-api-requires-this-header"
 
 _passed = []
 _failed = []
@@ -110,9 +99,8 @@ def find_violations():
             snippet = m.group()
             if name_re.search(snippet):
                 line_no = text.count("\n", 0, m.start()) + 1
-                marker = next((mk for mk in ALLOWED_MARKERS if mk in lines[line_no - 1]), None)
-                if marker:
-                    allowed.append((rel, line_no, snippet.strip(), marker))
+                if ALLOW_MARKER in lines[line_no - 1]:
+                    allowed.append((rel, line_no, snippet.strip()))
                 else:
                     violations.append((rel, line_no, snippet.strip()))
     return violations, allowed
@@ -120,33 +108,31 @@ def find_violations():
 
 def test_no_service_key_as_bearer():
     violations, _ = find_violations()
-    check("no service key sent as Authorization: Bearer anywhere scanned (besides the allowed exceptions)",
+    check("no service key sent as Authorization: Bearer anywhere scanned (besides the one allowed exception)",
           not violations,
           "; ".join(f"{rel}:{line} ({snippet!r})" for rel, line, snippet in violations))
 
 
-def test_allowed_exceptions_are_correct():
+def test_storage_headers_is_the_only_allowed_exception():
     _, allowed = find_violations()
-    check("exactly as many allowed exceptions found as markers defined",
-          len(allowed) == len(ALLOWED_MARKERS), allowed)
-    with open(os.path.join(ROOT, SERVER_FILE), encoding="utf-8") as f:
+    check("exactly one allowed exception found", len(allowed) == 1, allowed)
+    if len(allowed) != 1:
+        return
+    rel, line_no, snippet = allowed[0]
+    check("the allowed exception is in server.py", rel == SERVER_FILE, rel)
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
         lines = f.read().split("\n")
-    seen_markers = set()
-    for rel, line_no, snippet, marker in allowed:
-        seen_markers.add(marker)
-        check(f"{marker}: is in server.py", rel == SERVER_FILE, rel)
-        # The nearest preceding "def NAME(" above the marked line is the function it actually sits
-        # inside -- confirms the marker is attached to its claimed helper itself, not copy-pasted
-        # onto some other construction elsewhere that happens to carry the same comment text.
-        enclosing_def = None
-        for line in reversed(lines[:line_no - 1]):
-            dm = re.match(r"(?:async\s+)?def (\w+)\(", line)
-            if dm:
-                enclosing_def = dm.group(1)
-                break
-        check(f"{marker}: sits inside {ALLOWED_MARKERS[marker]}()", enclosing_def == ALLOWED_MARKERS[marker], enclosing_def)
-        check(f"{marker}: actually uses SUPABASE_SERVICE_KEY", "SUPABASE_SERVICE_KEY" in snippet, snippet)
-    check("every defined marker was actually found once", seen_markers == set(ALLOWED_MARKERS), seen_markers)
+    # The nearest preceding "def NAME(" above the marked line is the function it actually sits
+    # inside -- confirms the marker is attached to storage_headers() itself, not copy-pasted onto
+    # some other construction elsewhere that happens to carry the same comment text.
+    enclosing_def = None
+    for line in reversed(lines[:line_no - 1]):
+        dm = re.match(r"def (\w+)\(", line)
+        if dm:
+            enclosing_def = dm.group(1)
+            break
+    check("the allowed exception sits inside storage_headers()", enclosing_def == "storage_headers", enclosing_def)
+    check("the allowed exception actually uses SUPABASE_SERVICE_KEY", "SUPABASE_SERVICE_KEY" in snippet, snippet)
 
 
 def test_user_jwt_bearer_not_flagged():
@@ -160,7 +146,7 @@ def test_user_jwt_bearer_not_flagged():
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     test_no_service_key_as_bearer()
-    test_allowed_exceptions_are_correct()
+    test_storage_headers_is_the_only_allowed_exception()
     test_user_jwt_bearer_not_flagged()
     print(f"\nTOTAL: {len(_passed)} passed, {len(_failed)} failed")
     sys.exit(1 if _failed else 0)

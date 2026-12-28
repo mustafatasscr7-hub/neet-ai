@@ -2189,30 +2189,6 @@ def storage_headers(extra: Optional[dict] = None) -> dict:
 
 STORAGE_HEADERS = storage_headers()
 
-# service_headers()'s own comment claims apikey alone is "necessary and sufficient" for
-# service-role access to REST/RPC -- confirmed wrong specifically for mock_locks, directly
-# against this project: apikey alone 401s ("new row violates row-level security policy") on
-# INSERT into it, because mock_locks (like most tables here) has RLS enabled with zero policies,
-# and PostgREST only derives the acting role from a decoded Authorization: Bearer JWT -- with
-# none present it falls back to the anon role regardless of which key's value sits in apikey (see
-# anon_headers()'s own comment just below, which states that fallback correctly). apikey alone
-# never raises an error for mock_locks' own calls (SELECT silently returns [], UPDATE/DELETE
-# silently affect 0 rows), so _mock_lock_try_acquire's insert was the only one of the three calls
-# where the gap was ever visible -- it is still there on all three, so all three go through this
-# helper. Same fix shape as storage_headers() above, which already sends Authorization this way
-# safely against this same project.
-def mock_locks_headers(extra: Optional[dict] = None) -> dict:
-    headers = {
-        "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",  # mock-locks-rls-requires-this-header
-        "Content-Type": "application/json",
-    }
-    if extra:
-        headers.update(extra)
-    return headers
-
-MOCK_LOCKS_HEADERS = mock_locks_headers()
-
 # Same reasoning as service_headers() above, for the anon-equivalent SUPABASE_KEY: Supabase's
 # newer "sb_publishable_..." key format is not a JWT and is rejected if ever sent as
 # Authorization: Bearer, so every anon-role call that is NOT made on a specific user's behalf
@@ -16362,7 +16338,7 @@ async def _mock_lock_try_acquire(name: str, holder: str, lease_seconds: int) -> 
     try:
         resp = await async_client.post(
             f"{SUPABASE_URL}/rest/v1/mock_locks",
-            headers={**MOCK_LOCKS_HEADERS,
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json",
                      "Prefer": "resolution=ignore-duplicates,return=representation"},
             json={"mock_name": name, "locked_by": holder, "expires_at": expires_iso},
         )
@@ -16370,7 +16346,7 @@ async def _mock_lock_try_acquire(name: str, holder: str, lease_seconds: int) -> 
             return True  # no existing row -- this insert landed it
         resp2 = await async_client.patch(
             f"{SUPABASE_URL}/rest/v1/mock_locks",
-            headers={**MOCK_LOCKS_HEADERS, "Prefer": "return=representation"},
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
             params={"mock_name": f"eq.{name}", "expires_at": f"lt.{now.isoformat()}"},
             json={"locked_by": holder, "expires_at": expires_iso},
         )
@@ -16381,7 +16357,7 @@ async def _mock_lock_try_acquire(name: str, holder: str, lease_seconds: int) -> 
 async def _mock_lock_release(name: str, holder: str):
     try:
         await async_client.delete(
-            f"{SUPABASE_URL}/rest/v1/mock_locks", headers=MOCK_LOCKS_HEADERS,
+            f"{SUPABASE_URL}/rest/v1/mock_locks", headers=ADMIN_HEADERS,
             params={"mock_name": f"eq.{name}", "locked_by": f"eq.{holder}"},
         )
     except Exception:
@@ -19108,18 +19084,9 @@ async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str,
                     if twin:
                         return {"error": f'Skipped: 1 duplicate already in this mock -- an identical {item["subject"]} question '
                                           f'already exists in "{name}" ({twin.get("review_status")}, position {twin.get("mock_position")}).'}
-                # pyq, like mock_locks, has RLS enabled with zero policies -- apikey alone 401s
-                # here too ("new row violates row-level security policy for table \"pyq\""),
-                # confirmed directly once the mock_locks fix above stopped masking it. Scoped to
-                # this one insert, not a blanket change to every other ADMIN_HEADERS use of pyq
-                # elsewhere in this file (those were never verified to need it, and PATCH/DELETE
-                # under the same apikey-only gap silently affect 0 rows instead of erroring, so a
-                # change there needs its own verification, not a drive-by here).
                 resp = await async_client.post(
                     f"{SUPABASE_URL}/rest/v1/pyq",
-                    headers={**ADMIN_HEADERS,
-                             "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",  # pyq-mock-insert-rls-requires-this-header
-                             "Content-Type": "application/json", "Prefer": "return=representation"},
+                    headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
                     json=item
                 )
         if resp.status_code >= 400:
