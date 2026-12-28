@@ -18,6 +18,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
 import scan_ncert_flip_pairs as scan
 
+import pytest
+from conftest import assert_no_new_check_failures
+
 _passed = []
 _failed = []
 
@@ -29,6 +32,16 @@ def check(label, condition, detail=""):
     else:
         _failed.append(label)
         print(f"  FAIL: {label}" + (f" -- {detail}" if detail else ""))
+
+
+@pytest.fixture(autouse=True)
+def _fail_pytest_on_check_failures():
+    """Same pytest-visibility gap as test_answer_quality_fixes.py/test_no_service_key_bearer.py --
+    without this, pytest reports every test_* function here as PASSED regardless of what
+    check() recorded, since none of them use a bare assert."""
+    before = len(_failed)
+    yield
+    assert_no_new_check_failures(_failed, before)
 
 
 HENLE_WRONG = ("यह भाग मध्यांश में उच्च अंतराकाशी तरल की परासरणता के नियमन में महत्वपूर्ण भूमिका निभाता है। "
