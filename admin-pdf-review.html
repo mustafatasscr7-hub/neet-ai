@@ -175,6 +175,11 @@
   .review-gate-check input { margin: 0; }
   .q-suggestion-hint { font-size: 11px; color: #666; margin-top: 4px; }
   .q-suggestion-hint.confident { color: #4ade80; }
+  .q-suggestion-hint.needs-pick { color: #f97316; }
+  .chapter-guess-apply { color: #4f8ef7; text-decoration: underline; }
+  select.needs-chapter-pick { border-color: #f97316 !important; }
+  .set-all-chapter-row { display: flex; align-items: center; gap: 10px; background: #111; border: 1px solid #2a2a2a; border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; font-size: 12px; color: #ccc; }
+  .set-all-chapter-row select { flex: 1; max-width: 420px; background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 8px 10px; color: #ececec; font-size: 12px; font-family: 'Inter', sans-serif; }
 
   .q-diagram-slot { margin-top: 10px; padding: 10px; border: 1px dashed #2a2a2a; border-radius: 8px; }
   .q-diagram-slot img { max-width: 160px; max-height: 160px; border-radius: 6px; margin-top: 8px; display: block; }
@@ -506,6 +511,12 @@
     <button type="button" class="action-btn primary save-all-btn" onclick="saveAllReviewed()">Save All Reviewed</button>
   </div>
 
+  <div id="setAllChapterRow" class="set-all-chapter-row" style="display:none;">
+    <label for="setAllChapterSelect">Set chapter for all questions in this scan:</label>
+    <select id="setAllChapterSelect"><option value="">Choose a chapter</option></select>
+    <button type="button" class="action-btn" onclick="applySetAllChapter()">Apply to all</button>
+  </div>
+
   <div id="flaggedPagesBanner" style="display:none;background:#ef444415;border:1px solid #ef444450;border-radius:10px;padding:12px 14px;margin-bottom:16px;font-size:12px;color:#ef4444;"></div>
 
   <div class="mock-scope-bar" id="mockReviewTabsBar">
@@ -607,7 +618,7 @@
   let autoSaveTimer = null;
   const MIN_SUBJECT_ROWS_FOR_SUGGESTION = 15;
   const MIN_CONFIDENCE_SCORE = 0.08;
-  const FILENAME_MATCH_THRESHOLD = 0.3;
+  const FILENAME_MATCH_THRESHOLD = 0.6;
 
   // Same source of truth as pyqbank.html's neetSyllabus, kept in sync manually - used both to
   // fill the chapter dropdown with every real chapter (not just already-tagged ones) and to
@@ -658,22 +669,44 @@
 
   // ---------------- Chapter-from-filename matching ----------------
 
+  function singularizeForFilenameMatch(word) {
+    // Crude plural-stripping, not real stemming -- just enough that "Organism" in a filename
+    // matches "Organisms" in a chapter name (and vice versa). "ss" guarded so words like
+    // "glass" don't get mangled. Applied identically to filenames AND chapter names below, so
+    // a singular/plural mismatch never costs a match that would otherwise be exact.
+    return (word.length > 3 && word.endsWith('s') && !word.endsWith('ss')) ? word.slice(0, -1) : word;
+  }
+
   function normalizeForFilenameMatch(text) {
     return text
       .replace(/\.pdf$/i, '')
+      // Real filenames often end in an uploader/compiler credit ("... By Garima Goel") that's
+      // never part of the chapter name -- everything from a standalone "by" onward is dropped
+      // before tokenizing. No NEET_SYLLABUS chapter name contains the word "by".
+      .replace(/\bby\b[\s\S]*$/i, '')
       .replace(/[_-]/g, ' ')
       .replace(/[()]/g, ' ')
-      .replace(/\b(pyq|dpp|practice|practise|questions?|test|mock|nta|qp)\b/gi, ' ')
+      .replace(/\b(pyq|dpp|practice|practise|questions?|test|mock|nta|qp|chapter|pages?|years?|specialized|and|the|of|in|an|to|for|with)\b/gi, ' ')
       .replace(/[^a-zA-Z\s]/g, ' ')
       .toLowerCase()
       .split(/\s+/)
+      .map(singularizeForFilenameMatch)
       .filter(w => w.length > 1);
   }
 
-  function overlapScore(fileTokens, chapterTokens) {
+  // How many of the FILENAME's own meaningful words are found in the chapter name -- a
+  // containment score, not the old Jaccard/union one. A long official chapter name like
+  // "Semiconductor Electronics: Materials, Devices and Simple Circuits" has lots of words a
+  // short filename ("28 Semiconductor Electronics.pdf") was never going to mention; dividing
+  // by the union of both sides penalized the filename for exactly those words it didn't need
+  // (2 matched / 7 union = 0.286, under the old 0.3 threshold, even though every word the
+  // filename actually has is a match). Dividing by the filename's own token count instead
+  // gives 2/2 = 1.0 for that same case, while an unrelated/combined filename (no real overlap)
+  // still scores low or ties between two different chapters either way.
+  function containmentScore(fileTokens, chapterTokens) {
+    if (fileTokens.size === 0) return 0;
     const intersection = [...fileTokens].filter(w => chapterTokens.has(w)).length;
-    const union = new Set([...fileTokens, ...chapterTokens]).size;
-    return union > 0 ? intersection / union : 0;
+    return intersection / fileTokens.size;
   }
 
   // Tuned against real filenames from bio_pdfs_to_process/ - matches "Cell the Unit of Life -
@@ -685,7 +718,7 @@
     let best = null, bestScore = 0, second = 0;
     chapterNames.forEach(chapter => {
       const chapterTokens = new Set(normalizeForFilenameMatch(chapter));
-      const score = overlapScore(fileTokens, chapterTokens);
+      const score = containmentScore(fileTokens, chapterTokens);
       if (score > bestScore) { second = bestScore; best = chapter; bestScore = score; }
       else if (score > second) { second = score; }
     });
@@ -2761,18 +2794,31 @@
 
   // ---------------- Block rendering ----------------
 
+  // A per-question TF-IDF guess (no filename signal, just "this question looks like others
+  // tagged under chapter X") -- shown as a suggestion only (applyChapterHint's hint text), never
+  // auto-applied to the dropdown. Before this, buildChapterOptionsHtml pre-selected it the same
+  // as a confident filename match, so an admin who didn't read every hint could bulk-Save a
+  // whole PDF with wrong per-question guesses silently baked in as real chapters.
+  function pendingChapterGuess(block) {
+    const s = block._suggestion;
+    return (s && s.confident && !s.fromFilename) ? s.suggestions[0] : null;
+  }
+
   function buildChapterOptionsHtml(block) {
     const suggestion = block._suggestion || { confident: false, suggestions: [] };
     // An explicit block.chapter (set only by SimpleTex's "# Chapter Name" headers when pasted
     // via Paste LaTeX mode) is a real signal from the source text itself, so it wins over the
     // TF-IDF/filename guess -- PDF-scanned blocks never set this field, so this is a no-op there.
-    const suggestedChapter = block.chapter || (suggestion.confident ? suggestion.suggestions[0].chapter : null);
-    let html = `<option value="">${suggestedChapter || suggestion.confident ? '— pick chapter —' : '— not enough data yet, pick manually —'}</option>`;
+    // A confident FILENAME match is the other deterministic signal (one whole-PDF match, not a
+    // per-question guess) and is also pre-selected. A TF-IDF-only guess is NOT -- see
+    // pendingChapterGuess above -- so this stays on "— pick chapter —" until a human picks one.
+    const autoChapter = block.chapter || (suggestion.confident && suggestion.fromFilename ? suggestion.suggestions[0].chapter : null);
+    let html = `<option value="">${autoChapter || suggestion.confident ? '— pick chapter —' : '— not enough data yet, pick manually —'}</option>`;
     // Every real NCERT chapter for this subject is selectable, not just ones that already have
     // tagged rows - otherwise a confident filename/TF-IDF match to a never-before-tagged chapter
     // would have no matching <option> to select at all.
     allChaptersForSubject(mockMode ? block.subject : currentSubject).forEach(name => {
-      const sel = name === suggestedChapter ? ' selected' : '';
+      const sel = name === autoChapter ? ' selected' : '';
       html += `<option value="${escapeHtml(name)}"${sel}>${escapeHtml(name)}</option>`;
     });
     return html;
@@ -3088,6 +3134,47 @@
     // in the scanned text (or from a previous edit) shows immediately, not just after the next
     // keystroke in that field.
     container.querySelectorAll('.q-field textarea').forEach(t => updateMathPreview(t.id));
+    renderSetAllChapterRow();
+  }
+
+  // PYQ mode only (mock mode tags each question's chapter individually by hand, see
+  // renderAllBlocks's own mockMode comment) -- lets one confident pick cover a whole scanned
+  // PDF at once, for a filename match that didn't clear FILENAME_MATCH_THRESHOLD/was tied, or
+  // just to fix a handful of per-question guesses in bulk instead of one dropdown at a time.
+  function renderSetAllChapterRow() {
+    const row = document.getElementById('setAllChapterRow');
+    if (!row) return;
+    if (mockMode || blocks.length === 0) { row.style.display = 'none'; return; }
+    row.style.display = 'flex';
+    const sel = document.getElementById('setAllChapterSelect');
+    const prev = sel.value;
+    sel.innerHTML = '<option value="">Choose a chapter</option>' +
+      allChaptersForSubject(currentSubject).map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');
+    if (prev) sel.value = prev;
+  }
+
+  async function applySetAllChapter() {
+    const sel = document.getElementById('setAllChapterSelect');
+    const chapter = sel.value;
+    if (!chapter) { alert('Pick a chapter first.'); return; }
+    const targets = blocks.filter(b => !b.saved);
+    if (targets.length === 0) { alert('No unsaved questions to set.'); return; }
+    const ok = await showConfirmModal(
+      `Set chapter to "${chapter}" for all ${targets.length} unsaved question(s) in this scan? This overwrites any chapter already picked on screen.`,
+      { confirmLabel: 'Set for all' }
+    );
+    if (!ok) return;
+    targets.forEach(b => {
+      const chapterSel = document.getElementById('chapter-' + b.id);
+      if (!chapterSel) return;
+      chapterSel.value = chapter;
+      chapterSel.classList.remove('needs-chapter-pick');
+      const classSel = document.getElementById('class-' + b.id);
+      if (classSel) classSel.value = ''; // cleared first so onChapterChange always re-resolves class for the new chapter
+      onChapterChange(b.id);
+      const hintEl = document.getElementById('chapter-hint-' + b.id);
+      if (hintEl) { hintEl.textContent = 'Set for all questions in this scan.'; hintEl.classList.add('confident'); hintEl.classList.remove('needs-pick'); }
+    });
   }
 
   // ---------------- Formula editor (MathLive) ----------------
@@ -3199,12 +3286,15 @@
 
   function applyChapterHint(block) {
     const hintEl = document.getElementById('chapter-hint-' + block.id);
+    const chapterSel = document.getElementById('chapter-' + block.id);
     if (!hintEl) return;
+    if (chapterSel) chapterSel.classList.remove('needs-chapter-pick');
     if (block.chapter) {
       // Paste-parsed blocks have no _suggestion at all (no TF-IDF classifier involved), so this
       // must come before the "!s return" below rather than as a branch inside it.
       hintEl.textContent = 'From pasted text — verify this is correct.';
       hintEl.classList.add('confident');
+      hintEl.classList.remove('needs-pick');
       const classSel = document.getElementById('class-' + block.id);
       if (classSel && !classSel.value) {
         const cls = resolveClassForChapter(currentSubject, block.chapter);
@@ -3214,20 +3304,45 @@
     }
     const s = block._suggestion;
     if (!s) return;
-    if (s.confident) {
-      hintEl.textContent = s.fromFilename
-        ? `Suggested from the PDF's filename (score ${s.suggestions[0].score.toFixed(2)})`
-        : `Suggested from similar questions (score ${s.suggestions[0].score.toFixed(2)})`;
+    if (s.confident && s.fromFilename) {
+      hintEl.textContent = `Suggested from the PDF's filename (score ${s.suggestions[0].score.toFixed(2)})`;
       hintEl.classList.add('confident');
+      hintEl.classList.remove('needs-pick');
       const classSel = document.getElementById('class-' + block.id);
       if (classSel && !classSel.value) {
         const cls = resolveClassForChapter(currentSubject, s.suggestions[0].chapter);
         if (cls) classSel.value = cls;
       }
+    } else if (s.confident) {
+      // TF-IDF-only guess -- deliberately never auto-filled into the dropdown (see
+      // buildChapterOptionsHtml/pendingChapterGuess) -- this hint plus its "Use" link is the
+      // only way it reaches the chapter field, and only via an explicit click.
+      const guess = s.suggestions[0];
+      hintEl.innerHTML = `Suggested from similar questions (score ${guess.score.toFixed(2)}), not confirmed - ` +
+        `<a href="#" class="chapter-guess-apply" onclick="acceptChapterGuess('${block.id}'); return false;">Use "${escapeHtml(guess.chapter)}"</a>`;
+      hintEl.classList.remove('confident');
+      hintEl.classList.add('needs-pick');
+      if (chapterSel && !chapterSel.value) chapterSel.classList.add('needs-chapter-pick');
     } else {
       hintEl.textContent = 'Not enough tagged data yet for a confident suggestion — pick manually.';
       hintEl.classList.remove('confident');
+      hintEl.classList.remove('needs-pick');
     }
+  }
+
+  // The one-click accept for a TF-IDF-only chapter guess (see applyChapterHint) -- explicitly
+  // chosen by the admin, so this is a normal, confirmed pick from here on, same as if they'd
+  // opened the dropdown and selected it themselves.
+  function acceptChapterGuess(id) {
+    const idx = findBlockIndex(id);
+    if (idx === -1) return;
+    const guess = pendingChapterGuess(blocks[idx]);
+    if (!guess) return;
+    const chapterSel = document.getElementById('chapter-' + id);
+    if (chapterSel) chapterSel.value = guess.chapter;
+    onChapterChange(id);
+    const hintEl = document.getElementById('chapter-hint-' + id);
+    if (hintEl) { hintEl.textContent = `Suggested from similar questions (score ${guess.score.toFixed(2)})`; hintEl.classList.add('confident'); hintEl.classList.remove('needs-pick'); }
   }
 
   function formatSavedTime(ts) {
@@ -3837,6 +3952,22 @@
     const result = checkDuplicates(existingRowsFor(block), fields.question, fields.chapter);
     const btn = document.getElementById('save-btn-' + id);
 
+    // A per-question TF-IDF guess was never auto-applied to the dropdown (buildChapterOptionsHtml/
+    // pendingChapterGuess) -- if it's still blank, require one extra click so the guess can't
+    // slip through as a silent "no chapter" save without the admin ever having seen it. A block
+    // with no suggestion at all (not enough tagged data) is unaffected -- that's the
+    // pre-existing, intentional "leave blank for the Chapter audit tool to catch later" path.
+    const guess = pendingChapterGuess(block);
+    if (guess && !fields.chapter && !block._chapterPickConfirmed) {
+      block._chapterPickConfirmed = true;
+      btn.textContent = 'Save without a chapter?';
+      btn.classList.add('confirm-again');
+      const warnEl = document.getElementById('dup-warning-' + id);
+      warnEl.textContent = `This question's chapter wasn't confirmed - similar questions suggest "${guess.chapter}" (score ${guess.score.toFixed(2)}). Pick a chapter above, or click Save again to save without one.`;
+      warnEl.className = 'q-dup-warning warn';
+      return;
+    }
+
     if (result.exactMatch && !block._dupConfirmed) {
       block._dupConfirmed = true;
       btn.textContent = 'Save anyway?';
@@ -3955,6 +4086,22 @@
       // ever save through their own per-card Save button (saveAddedMockBlock).
       const unsaved = blocks.filter(b => !b.saved && !b.addedViaPicker);
       if (unsaved.length === 0) return;
+
+      // Same "must not be silently saved" rule saveBlock() enforces per-question (see
+      // pendingChapterGuess), applied once for the whole batch here instead of one popup per
+      // question -- a bulk Save is exactly where an unreviewed guess is easiest to miss.
+      const unconfirmedGuessCount = unsaved.filter(b => {
+        const domChapter = document.getElementById('chapter-' + b.id);
+        return pendingChapterGuess(b) && domChapter && !domChapter.value;
+      }).length;
+      if (unconfirmedGuessCount > 0) {
+        const ok = await showConfirmModal(
+          `${unconfirmedGuessCount} question(s) have a suggested chapter (from similar questions) that hasn't been confirmed - they'll be saved with no chapter. Continue?`,
+          { confirmLabel: 'Save without those chapters' }
+        );
+        if (!ok) return;
+      }
+
       const toSave = [];
       const skipped = [];
       let warnedCount = 0;

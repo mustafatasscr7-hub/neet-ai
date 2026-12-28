@@ -20245,6 +20245,366 @@ async def admin_pyq_undo_send_to_review(_: None = Depends(verify_admin)):
     _PYQ_REVIEW_GATE_LAST_SEND = None
     return {"count": len(reverted)}
 
+# ---------- Admin: Chapter audit (admin-pyq-preview.html, admin-key only) ----------
+# Fixes PART B of "wrong/missing PYQ chapters": lets an admin bulk-correct a source PDF whose
+# questions got scattered across the wrong chapters (a missed filename match, or an unconfirmed
+# per-question TF-IDF guess from before admin-pdf-review.html's own PART A fix), or a question
+# with no chapter at all, in a few clicks instead of one row at a time. Every endpoint here is
+# verify_admin only -- CONTRACTOR_PDF_KEY never satisfies that dependency (see
+# verify_admin_or_contractor_pdf's own comment on why that key stays cryptographically inert
+# outside its own explicit allowlist), so a contractor key can never reach any of these.
+
+# The FULL PYQ chapter-tagging syllabus -- same list admin-pdf-review.html's own NEET_SYLLABUS
+# uses (kept in sync manually, same as that page's own comment on its copy), NOT the
+# module-level NEET_SYLLABUS far above, which is the NCERT CONTENT numbering's "rationalised"
+# syllabus with several chapters deliberately dropped (see NCERT_DROPPED_CHAPTERS). A PYQ
+# question can legitimately be tagged under one of those dropped chapters (e.g. "Hydrogen")
+# even though NCERT content no longer numbers it -- reusing the rationalised list here would
+# make this tool unable to ever select those chapters.
+PYQ_CHAPTER_SYLLABUS = {
+    "Biology": {
+        11: ['The Living World', 'Biological Classification', 'Plant Kingdom', 'Animal Kingdom', 'Morphology of Flowering Plants', 'Anatomy of Flowering Plants', 'Structural Organisation in Animals', 'Cell: The Unit of Life', 'Biomolecules', 'Cell Cycle and Cell Division', 'Transport in Plants', 'Mineral Nutrition', 'Photosynthesis in Higher Plants', 'Respiration in Plants', 'Plant Growth and Development', 'Digestion and Absorption', 'Breathing and Exchange of Gases', 'Body Fluids and Circulation', 'Excretory Products and their Elimination', 'Locomotion and Movement', 'Neural Control and Coordination', 'Chemical Coordination and Integration'],
+        12: ['Reproduction in Organisms', 'Sexual Reproduction in Flowering Plants', 'Human Reproduction', 'Reproductive Health', 'Principles of Inheritance and Variation', 'Molecular Basis of Inheritance', 'Evolution', 'Human Health and Disease', 'Strategies for Enhancement in Food Production', 'Microbes in Human Welfare', 'Biotechnology: Principles and Processes', 'Biotechnology and its Applications', 'Organisms and Populations', 'Ecosystem', 'Biodiversity and Conservation', 'Environmental Issues'],
+    },
+    "Physics": {
+        11: ['Units and Measurements', 'Motion in a Straight Line', 'Motion in a Plane', 'Laws of Motion', 'Work, Energy and Power', 'System of Particles and Rotational Motion', 'Gravitation', 'Mechanical Properties of Solids', 'Mechanical Properties of Fluids', 'Thermal Properties of Matter', 'Thermodynamics', 'Kinetic Theory', 'Oscillations', 'Waves', 'Mathematical Tools'],
+        12: ['Electric Charges and Fields', 'Electrostatic Potential and Capacitance', 'Current Electricity', 'Moving Charges and Magnetism', 'Magnetism and Matter', 'Electromagnetic Induction', 'Alternating Current', 'Electromagnetic Waves', 'Ray Optics and Optical Instruments', 'Wave Optics', 'Dual Nature of Radiation and Matter', 'Atoms', 'Nuclei', 'Semiconductor Electronics: Materials, Devices and Simple Circuits'],
+    },
+    "Chemistry": {
+        11: ['Some Basic Concepts of Chemistry', 'Structure of Atom', 'Classification of Elements and Periodicity in Properties of Elements', 'Chemical Bonding and Molecular Structure', 'States of Matter: Gases and Liquids', 'Thermodynamics', 'Equilibrium', 'Redox Reactions', 'Hydrogen', 'The s-Block Elements (Alkali and Alkaline Earth Metals)', 'The p-Block Elements', 'Organic Chemistry: Some Basic Principles and Techniques', 'Hydrocarbons', 'Environmental Chemistry'],
+        12: ['The Solid State', 'Solutions', 'Electrochemistry', 'Chemical Kinetics', 'Surface Chemistry', 'General Principles and Processes of Isolation of Elements', 'The p-Block Elements', 'The d and f Block Elements', 'Coordination Compounds', 'Haloalkanes and Haloarenes', 'Alcohols, Phenols and Ethers', 'Aldehydes, Ketones and Carboxylic Acids', 'Amines', 'Biomolecules', 'Polymers', 'Chemistry in Everyday Life'],
+    },
+}
+
+def _pyq_chapter_to_class(subject: str, chapter: str):
+    """Same rule as admin-pdf-review.html's buildChapterToClass/resolveClassForChapter: a
+    chapter name appearing in both class 11 and 12 for a subject (e.g. Chemistry's "The p-Block
+    Elements") resolves to None -- deliberately ambiguous, never guessed, same as that page
+    never auto-filling its own Class dropdown for one of these."""
+    classes = PYQ_CHAPTER_SYLLABUS.get(subject, {})
+    in11 = chapter in classes.get(11, [])
+    in12 = chapter in classes.get(12, [])
+    if in11 and in12:
+        return None
+    if in11:
+        return 11
+    if in12:
+        return 12
+    return None
+
+async def _pyq_fetch_all_light(params_base: dict, select_cols: str) -> list:
+    """Paginated fetch of every matching pyq row's chosen (light) columns -- same page_size/
+    concurrent-remaining-pages pattern admin_pyq_chapters above already uses, generalized here
+    since the Chapter audit endpoints below need the FULL matching set (not one page) to group
+    or bulk-update correctly, and the real PYQ bank is well past PostgREST's 1000-row cap."""
+    page_size = 1000
+    params = {**params_base, "select": select_cols, "limit": page_size}
+
+    async def fetch_page(offset, headers=ADMIN_HEADERS):
+        return await async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers=headers, params={**params, "offset": offset})
+
+    first_resp = await fetch_page(0, headers={**ADMIN_HEADERS, "Prefer": "count=exact"})
+    if first_resp.status_code >= 400:
+        raise RuntimeError(first_resp.text)
+    rows = first_resp.json()
+    content_range = first_resp.headers.get("content-range", "")
+    total = int(content_range.split("/")[-1]) if "/" in content_range else len(rows)
+    remaining_offsets = list(range(page_size, total, page_size))
+    if remaining_offsets:
+        remaining_responses = await asyncio.gather(*(fetch_page(o) for o in remaining_offsets))
+        for resp in remaining_responses:
+            if resp.status_code >= 400:
+                raise RuntimeError(resp.text)
+            rows.extend(resp.json())
+    return rows
+
+# Every Chapter audit action excludes rejected rows (dead content, not worth fixing) but keeps
+# everything else -- pending/needs_fix rows stay exactly that after a chapter fix (requirement:
+# "rows pending review are included and stay pending"); these endpoints only ever touch
+# chapter/class, never review_status or any attribution field.
+_CHAPTER_AUDIT_BASE_FILTER = {"is_active": "eq.true", "source": "eq.pyq", "review_status": "neq.rejected"}
+
+@app.get("/admin/pyq-chapter-audit/multi-chapter-pdfs")
+async def admin_pyq_chapter_audit_multi_chapter_pdfs(subject: str = None, _: None = Depends(verify_admin)):
+    """Every source PDF whose questions ended up spread across more than one real chapter --
+    the admin-upload bug this whole task fixes (PART A), surfaced here for the questions
+    already in the bank before that fix existed. "(no chapter)" rows count toward a PDF's
+    total but never count as one of its "chapters" on their own -- a PDF with one real chapter
+    plus some blanks isn't the multi-chapter problem this list is for; those blanks show up in
+    /admin/pyq-chapter-audit/no-chapter instead, filterable by this same source_pdf_filename."""
+    if subject is not None and subject not in ("Biology", "Physics", "Chemistry"):
+        return {"error": "Invalid subject"}
+    try:
+        params = {**_CHAPTER_AUDIT_BASE_FILTER, "source_pdf_filename": "not.is.null"}
+        if subject:
+            params["subject"] = f"eq.{subject}"
+        rows = await _pyq_fetch_all_light(params, "subject,chapter,source_pdf_filename")
+    except Exception as e:
+        print(f"ADMIN PYQ CHAPTER AUDIT MULTI-CHAPTER PDFS ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+    by_pdf = {}
+    for r in rows:
+        filename = (r.get("source_pdf_filename") or "").strip()
+        if not filename:
+            continue
+        entry = by_pdf.setdefault(filename, {"source_pdf_filename": filename, "subject": r.get("subject"), "total": 0, "by_chapter": {}})
+        entry["total"] += 1
+        chapter = (r.get("chapter") or "").strip() or None
+        entry["by_chapter"][chapter] = entry["by_chapter"].get(chapter, 0) + 1
+
+    results = []
+    for entry in by_pdf.values():
+        distinct_chapters = [c for c in entry["by_chapter"] if c]
+        if len(distinct_chapters) <= 1:
+            continue  # not actually spread across more than one real chapter
+        # Picked among REAL chapters only -- entry["by_chapter"] can also hold a None key for
+        # "(no chapter)" rows, and that bucket being the single largest (common when most of a
+        # PDF's rows are blank, per PART A no longer force-guessing one) must never make
+        # top_chapter itself null; share is still computed against the PDF's full total below.
+        top_chapter, top_count = max(
+            ((c, n) for c, n in entry["by_chapter"].items() if c), key=lambda kv: kv[1])
+        results.append({
+            "source_pdf_filename": entry["source_pdf_filename"], "subject": entry["subject"],
+            "total": entry["total"], "chapters_count": len(distinct_chapters),
+            "top_chapter": top_chapter, "top_chapter_count": top_count,
+            "top_chapter_share": round(top_count / entry["total"], 3) if entry["total"] else 0,
+        })
+    results.sort(key=lambda e: e["total"], reverse=True)
+    return {"pdfs": results}
+
+@app.get("/admin/pyq-chapter-audit/pdf-breakdown")
+async def admin_pyq_chapter_audit_pdf_breakdown(source_pdf_filename: str, _: None = Depends(verify_admin)):
+    """The per-chapter counts behind one row of multi-chapter-pdfs above, for the drill-down
+    view (click a PDF to see where its questions actually landed) before picking a bulk target."""
+    filename = (source_pdf_filename or "").strip()
+    if not filename:
+        return {"error": "source_pdf_filename is required"}
+    try:
+        params = {**_CHAPTER_AUDIT_BASE_FILTER, "source_pdf_filename": f"eq.{filename}"}
+        rows = await _pyq_fetch_all_light(params, "subject,chapter")
+    except Exception as e:
+        print(f"ADMIN PYQ CHAPTER AUDIT PDF BREAKDOWN ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    by_chapter = {}
+    subject = None
+    for r in rows:
+        subject = subject or r.get("subject")
+        chapter = (r.get("chapter") or "").strip() or None
+        by_chapter[chapter] = by_chapter.get(chapter, 0) + 1
+    breakdown = sorted(({"chapter": c, "count": n} for c, n in by_chapter.items()), key=lambda e: e["count"], reverse=True)
+    return {"source_pdf_filename": filename, "subject": subject, "total": len(rows), "breakdown": breakdown}
+
+async def _pyq_chapter_audit_list(or_filter: str, subject: str, review_status: str,
+                                   source_pdf_filename: str, offset: int, limit: int):
+    params = {**_CHAPTER_AUDIT_BASE_FILTER, "or": or_filter,
+              "select": "id,subject,language,chapter,question,review_status,source_pdf_filename,year,class,uploader_name",
+              "order": "id.asc", "limit": limit, "offset": offset}
+    if subject:
+        if subject not in ("Biology", "Physics", "Chemistry"):
+            raise ValueError("Invalid subject")
+        params["subject"] = f"eq.{subject}"
+    if review_status:
+        if review_status not in PYQ_REVIEW_STATUSES:
+            raise ValueError("Invalid review_status")
+        params["review_status"] = f"eq.{review_status}"
+    if source_pdf_filename:
+        params["source_pdf_filename"] = f"eq.{source_pdf_filename}"
+    resp = await async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers={**ADMIN_HEADERS, "Prefer": "count=exact"}, params=params)
+    if resp.status_code >= 400:
+        raise RuntimeError(resp.text)
+    rows = resp.json()
+    content_range = resp.headers.get("content-range", "")
+    total = int(content_range.split("/")[-1]) if "/" in content_range else len(rows)
+    return rows, total
+
+@app.get("/admin/pyq-chapter-audit/no-chapter")
+async def admin_pyq_chapter_audit_no_chapter(subject: str = None, review_status: str = None,
+                                              source_pdf_filename: str = None,
+                                              offset: int = 0, limit: int = 100,
+                                              _: None = Depends(verify_admin)):
+    """Paginated, checkbox-friendly list of every chapter-less row, filterable by subject/
+    review status/source PDF -- the bulk target list for /admin/pyq-chapter-audit/bulk-set's
+    ids mode."""
+    limit = max(1, min(limit, 500))
+    try:
+        rows, total = await _pyq_chapter_audit_list(
+            "(chapter.is.null,chapter.eq.)", subject, review_status, source_pdf_filename, offset, limit)
+    except ValueError as e:
+        return {"error": str(e)}
+    except Exception as e:
+        print(f"ADMIN PYQ CHAPTER AUDIT NO CHAPTER ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    return {"rows": rows, "total": total, "offset": offset, "limit": limit}
+
+@app.get("/admin/pyq-chapter-audit/no-source-pdf")
+async def admin_pyq_chapter_audit_no_source_pdf(subject: str = None, review_status: str = None,
+                                                 offset: int = 0, limit: int = 100,
+                                                 _: None = Depends(verify_admin)):
+    """Rows with no source_pdf_filename at all -- listed for manual handling (requirement 3),
+    never a bulk-action target here since there's no PDF to scope a fix to."""
+    limit = max(1, min(limit, 500))
+    try:
+        rows, total = await _pyq_chapter_audit_list(
+            "(source_pdf_filename.is.null,source_pdf_filename.eq.)", subject, review_status, None, offset, limit)
+    except ValueError as e:
+        return {"error": str(e)}
+    except Exception as e:
+        print(f"ADMIN PYQ CHAPTER AUDIT NO SOURCE PDF ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    return {"rows": rows, "total": total, "offset": offset, "limit": limit}
+
+class PyqChapterAuditBulkSetRequest(BaseModel):
+    subject: str
+    chapter: str
+    source_pdf_filename: Optional[str] = None  # "Set all to chapter" mode (whole PDF)
+    ids: Optional[List[str]] = None            # "No chapter" checkbox-list mode
+
+# One global "last bulk change" slot, same reasoning as _PYQ_REVIEW_GATE_LAST_SEND right above:
+# there's only ever one real admin using this tool at a time in practice, and "the last change"
+# is explicitly what the task asks to be undoable, not an arbitrary earlier one.
+_PYQ_CHAPTER_AUDIT_LAST_BULK: Optional[dict] = None  # {"rows": [{"id","chapter","class"}...], "chapter", "class_", "class_touched", "count"} or None
+
+async def _pyq_chapter_audit_refresh_embeddings(rows: list) -> int:
+    """Awaited (not fire-and-forget) refresh for every row a Chapter audit bulk action just
+    changed -- build_pyq_embedding_text includes the chapter text, so a stale embedding after a
+    chapter fix would silently defeat the whole point of this tool (retrieval would keep
+    matching on the OLD chapter). Bounded concurrency, same idea as other concurrent-fetch loops
+    in this file, so a big PDF's worth of rows doesn't fire hundreds of simultaneous embedding
+    calls at once. Returns how many actually succeeded, for the caller's visible result."""
+    sem = asyncio.Semaphore(8)
+    async def one(row):
+        async with sem:
+            try:
+                embed_text = build_pyq_embedding_text(
+                    row["question"], row.get("chapter"),
+                    row.get("option_a"), row.get("option_b"), row.get("option_c"), row.get("option_d")
+                )
+                embedding = await get_embedding(embed_text)
+                resp = await async_client.patch(
+                    f"{SUPABASE_URL}/rest/v1/pyq", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+                    params={"id": f"eq.{row['id']}"}, json={"embedding": embedding}
+                )
+                return resp.status_code < 400
+            except Exception as e:
+                print(f"CHAPTER AUDIT EMBEDDING REFRESH FAILED id={row.get('id')}: {e}", flush=True)
+                return False
+    outcomes = await asyncio.gather(*(one(r) for r in rows))
+    return sum(1 for ok in outcomes if ok)
+
+@app.post("/admin/pyq-chapter-audit/bulk-set")
+async def admin_pyq_chapter_audit_bulk_set(body: PyqChapterAuditBulkSetRequest, _: None = Depends(verify_admin)):
+    """Sets chapter (and class, only when the curriculum maps that chapter unambiguously to one
+    -- see _pyq_chapter_to_class) for either a whole source PDF's rows or an explicit id list,
+    refreshes every changed row's embedding through the exact same helper a normal single-row
+    edit uses, and remembers what it changed so /admin/pyq-chapter-audit/undo can put it back.
+    Never touches review_status or any attribution field (requirement 4)."""
+    global _PYQ_CHAPTER_AUDIT_LAST_BULK
+    if body.subject not in ("Biology", "Physics", "Chemistry"):
+        return {"error": "Invalid subject"}
+    chapter = (body.chapter or "").strip()
+    if not chapter:
+        return {"error": "chapter is required"}
+    has_filename = bool((body.source_pdf_filename or "").strip())
+    has_ids = bool(body.ids)
+    if has_filename == has_ids:
+        return {"error": "Provide exactly one of source_pdf_filename or ids"}
+    select_cols = "id,chapter,class,question,option_a,option_b,option_c,option_d"
+    try:
+        if has_filename:
+            filename = body.source_pdf_filename.strip()
+            params = {**_CHAPTER_AUDIT_BASE_FILTER, "source_pdf_filename": f"eq.{filename}", "subject": f"eq.{body.subject}"}
+            before_rows = await _pyq_fetch_all_light(params, select_cols)
+        else:
+            ids = [i for i in body.ids if _UUID_RE.match(i)]
+            if not ids:
+                return {"error": "No valid ids provided"}
+            before_rows = []
+            for i in range(0, len(ids), PYQ_BULK_BATCH_SIZE):
+                chunk = ids[i:i + PYQ_BULK_BATCH_SIZE]
+                resp = await async_client.get(
+                    f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+                    params={**_CHAPTER_AUDIT_BASE_FILTER, "id": f"in.({','.join(chunk)})",
+                            "subject": f"eq.{body.subject}", "select": select_cols})
+                if resp.status_code >= 400:
+                    return {"error": resp.text}
+                before_rows.extend(resp.json())
+
+        if not before_rows:
+            return {"count": 0}
+
+        new_class = _pyq_chapter_to_class(body.subject, chapter)
+        update_fields = {"chapter": chapter}
+        # Only written when the curriculum resolves it unambiguously -- same as
+        # admin-pdf-review.html's resolveClassForChapter, which leaves the Class dropdown alone
+        # (never clears it) for a chapter that spans both 11 and 12.
+        if new_class is not None:
+            update_fields["class"] = new_class
+        target_ids = [r["id"] for r in before_rows]
+        updated, err = await _patch_pyq_batched(target_ids, update_fields, select_cols, "Set chapter")
+        if err:
+            return {"error": err, "count": len(updated)}
+
+        embeddings_refreshed = await _pyq_chapter_audit_refresh_embeddings(updated)
+        _invalidate_processed_pdfs_cache()  # chapter/class changes affect per-PDF counts
+        before_by_id = {r["id"]: {"chapter": r.get("chapter"), "class": r.get("class")} for r in before_rows}
+        _PYQ_CHAPTER_AUDIT_LAST_BULK = {
+            "rows": [{"id": rid, **before_by_id[rid]} for rid in target_ids if rid in before_by_id],
+            "chapter": chapter, "class_": new_class, "class_touched": new_class is not None,
+            "count": len(updated),
+        }
+        return {"count": len(updated), "embeddings_refreshed": embeddings_refreshed, "class": new_class}
+    except Exception as e:
+        print(f"ADMIN PYQ CHAPTER AUDIT BULK SET ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+@app.get("/admin/pyq-chapter-audit/last-bulk")
+async def admin_pyq_chapter_audit_last_bulk(_: None = Depends(verify_admin)):
+    """Whether there's a Chapter audit bulk change waiting to be undone -- read on opening the
+    panel so the Undo button still shows up after a page reload, not only right after the
+    change that created it. Same pattern as /admin/pyq-send-to-review-last."""
+    if not _PYQ_CHAPTER_AUDIT_LAST_BULK or not _PYQ_CHAPTER_AUDIT_LAST_BULK.get("rows"):
+        return {"available": False}
+    return {"available": True, "count": _PYQ_CHAPTER_AUDIT_LAST_BULK["count"], "chapter": _PYQ_CHAPTER_AUDIT_LAST_BULK["chapter"]}
+
+@app.post("/admin/pyq-chapter-audit/undo")
+async def admin_pyq_chapter_audit_undo(_: None = Depends(verify_admin)):
+    """Reverts the last Chapter audit bulk change, row by row (each one can have had a
+    different chapter/class before the change, unlike a uniform bulk-set) -- but ONLY for rows
+    still exactly as that change left them (chapter = the value it set, and class too when it
+    touched class), so a row a human already re-tagged in the meantime is left alone rather than
+    silently reverted out from under that decision. Same safety rule
+    /admin/pyq-undo-send-to-review already uses for its own one-shot undo slot."""
+    global _PYQ_CHAPTER_AUDIT_LAST_BULK
+    last = _PYQ_CHAPTER_AUDIT_LAST_BULK
+    if not last or not last.get("rows"):
+        return {"error": "Nothing to undo"}
+    sem = asyncio.Semaphore(8)
+    async def restore(row):
+        async with sem:
+            params = {"id": f"eq.{row['id']}", "chapter": f"eq.{last['chapter']}",
+                      "select": "id,question,chapter,option_a,option_b,option_c,option_d"}
+            json_body = {"chapter": row.get("chapter")}
+            if last["class_touched"]:
+                params["class"] = "is.null" if last["class_"] is None else f"eq.{last['class_']}"
+                json_body["class"] = row.get("class")
+            resp = await async_client.patch(
+                f"{SUPABASE_URL}/rest/v1/pyq",
+                headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+                params=params, json=json_body
+            )
+            if resp.status_code >= 400:
+                return None
+            restored = resp.json()
+            return restored[0] if restored else None
+    results = await asyncio.gather(*(restore(r) for r in last["rows"]))
+    reverted = [r for r in results if r]
+    if reverted:
+        await _pyq_chapter_audit_refresh_embeddings(reverted)
+        _invalidate_processed_pdfs_cache()
+    _PYQ_CHAPTER_AUDIT_LAST_BULK = None
+    return {"count": len(reverted)}
+
 # ---------- Contractor Queue "Duplicates" button ----------
 # Checks the contractor's still-pending uploads against the whole bank AND the rest of the
 # queue, reusing /admin/pyq-duplicates' own 50% token-overlap rule and the per-subject corpus
