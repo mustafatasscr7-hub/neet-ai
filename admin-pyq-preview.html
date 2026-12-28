@@ -256,6 +256,21 @@
     .collapse-body { display: none; padding: 0 12px 12px 12px; }
     .collapse-panel.open .collapse-body { display: block; }
     .contractor-counts-error { font-size: 11px; color: #ef4444; margin-bottom: 8px; }
+    /* Chapter audit panel -- its own sub-nav row (reuses dup-toggle-btn's look/active state),
+       a filter row, and a result/progress line, same visual language as the rest of this page. */
+    .chapter-audit-subnav { display: flex; gap: 8px; margin-bottom: 12px; }
+    .chapter-audit-filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+    .chapter-audit-filters select, .chapter-audit-filters input[type="text"] {
+      background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 8px; padding: 6px 10px;
+      color: #ececec; font-size: 12px; font-family: 'Inter', sans-serif;
+    }
+    .chapter-audit-note { font-size: 12px; color: #666; margin: 8px 0; }
+    .chapter-audit-result { font-size: 12px; margin-top: 10px; }
+    .chapter-audit-result.ok { color: #4ade80; }
+    .chapter-audit-result.err { color: #ef4444; }
+    .chapter-audit-breakdown { margin: 6px 0 10px 0; padding: 10px; border: 1px solid #1e1e1e; border-radius: 8px; font-size: 12px; color: #ccc; }
+    .chapter-audit-breakdown-row { display: flex; justify-content: space-between; padding: 3px 0; }
+    .chapter-audit-undo-bar { display: flex; align-items: center; gap: 10px; background: #f9731612; border: 1px solid #f9731650; border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 12px; color: #f97316; }
     /* Contractor payout tally table -- compact to match the other admin tables/cards. At desktop
        width (>=1100px, see #dashboard's max-width) all 11 columns fit with no horizontal scroll
        (headers wrap onto a second line rather than forcing the table wider); below that the wrap
@@ -730,6 +745,26 @@
       </div>
     </div>
 
+    <div class="collapse-panel" id="chapterAuditPanel">
+      <div class="collapse-header" onclick="toggleChapterAuditPanelOpen()">
+        <span class="collapse-chevron">▸</span>
+        <span>Chapter audit</span>
+        <span class="collapse-summary" id="chapterAuditHeaderSummary">…</span>
+      </div>
+      <div class="collapse-body">
+        <div id="chapterAuditUndoBar" class="chapter-audit-undo-bar" style="display:none;">
+          <span id="chapterAuditUndoText"></span>
+          <button type="button" class="dup-toggle-btn" onclick="undoChapterAuditBulk()">Undo</button>
+        </div>
+        <div class="chapter-audit-subnav">
+          <button type="button" class="dup-toggle-btn active" id="chapterAuditNavMulti" onclick="switchChapterAuditView('multi')">Multi-chapter PDFs</button>
+          <button type="button" class="dup-toggle-btn" id="chapterAuditNavNoChapter" onclick="switchChapterAuditView('nochapter')">No chapter</button>
+          <button type="button" class="dup-toggle-btn" id="chapterAuditNavNoSource" onclick="switchChapterAuditView('nosource')">No source PDF</button>
+        </div>
+        <div id="chapterAuditBody">Loading...</div>
+      </div>
+    </div>
+
     <div class="bulk-action-bar" id="bulkActionBar">
       <label class="check-label"><input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this.checked)"/> Select all on this page</label>
       <span class="bulk-count" id="bulkSelectedCount">0 selected</span>
@@ -834,6 +869,405 @@
     // whichever card the pill lives on, in any mode, not its own view.
     let dupMatchPanelOpenIds = new Set();
     let dupMatchData = {};
+
+    // ---------------- Chapter audit panel ----------------
+    // PART B of "fix wrong/missing PYQ chapters": bulk-correct a source PDF whose questions
+    // got scattered across the wrong chapters, or a question with no chapter at all, instead of
+    // editing one row at a time. Talks only to the /admin/pyq-chapter-audit/* endpoints (admin
+    // key only -- CONTRACTOR_PDF_KEY 401s on every one of them, same as every other route on
+    // this page).
+    let chapterAuditPanelOpen = false;
+    let chapterAuditLoadedOnce = false;
+    let chapterAuditView = 'multi'; // 'multi' | 'nochapter' | 'nosource'
+    let chapterAuditMultiSubjectFilter = '';
+    let chapterAuditNoChapterFilters = { subject: '', review_status: '', source_pdf_filename: '' };
+    let chapterAuditNoChapterOffset = 0;
+    let chapterAuditNoSourceFilters = { subject: '', review_status: '' };
+    let chapterAuditNoSourceOffset = 0;
+    const CHAPTER_AUDIT_PAGE_SIZE = 50;
+    let chapterAuditSelectedIds = new Set();
+    let chapterAuditOpenBreakdownFor = null; // source_pdf_filename currently expanded, or null
+    let chapterAuditBusy = false; // true while a bulk-set/undo request is in flight
+
+    // Same full PYQ chapter-tagging syllabus as admin-pdf-review.html's own NEET_SYLLABUS (kept
+    // in sync manually, same as that page's own comment on its copy) -- NOT the NCERT-content
+    // "rationalised" syllabus, which drops several chapters a PYQ question can still legitimately
+    // be tagged under (e.g. "Hydrogen").
+    const CHAPTER_AUDIT_SYLLABUS = {
+      Biology: {
+        11: ['The Living World', 'Biological Classification', 'Plant Kingdom', 'Animal Kingdom', 'Morphology of Flowering Plants', 'Anatomy of Flowering Plants', 'Structural Organisation in Animals', 'Cell: The Unit of Life', 'Biomolecules', 'Cell Cycle and Cell Division', 'Transport in Plants', 'Mineral Nutrition', 'Photosynthesis in Higher Plants', 'Respiration in Plants', 'Plant Growth and Development', 'Digestion and Absorption', 'Breathing and Exchange of Gases', 'Body Fluids and Circulation', 'Excretory Products and their Elimination', 'Locomotion and Movement', 'Neural Control and Coordination', 'Chemical Coordination and Integration'],
+        12: ['Reproduction in Organisms', 'Sexual Reproduction in Flowering Plants', 'Human Reproduction', 'Reproductive Health', 'Principles of Inheritance and Variation', 'Molecular Basis of Inheritance', 'Evolution', 'Human Health and Disease', 'Strategies for Enhancement in Food Production', 'Microbes in Human Welfare', 'Biotechnology: Principles and Processes', 'Biotechnology and its Applications', 'Organisms and Populations', 'Ecosystem', 'Biodiversity and Conservation', 'Environmental Issues']
+      },
+      Physics: {
+        11: ['Units and Measurements', 'Motion in a Straight Line', 'Motion in a Plane', 'Laws of Motion', 'Work, Energy and Power', 'System of Particles and Rotational Motion', 'Gravitation', 'Mechanical Properties of Solids', 'Mechanical Properties of Fluids', 'Thermal Properties of Matter', 'Thermodynamics', 'Kinetic Theory', 'Oscillations', 'Waves', 'Mathematical Tools'],
+        12: ['Electric Charges and Fields', 'Electrostatic Potential and Capacitance', 'Current Electricity', 'Moving Charges and Magnetism', 'Magnetism and Matter', 'Electromagnetic Induction', 'Alternating Current', 'Electromagnetic Waves', 'Ray Optics and Optical Instruments', 'Wave Optics', 'Dual Nature of Radiation and Matter', 'Atoms', 'Nuclei', 'Semiconductor Electronics: Materials, Devices and Simple Circuits']
+      },
+      Chemistry: {
+        11: ['Some Basic Concepts of Chemistry', 'Structure of Atom', 'Classification of Elements and Periodicity in Properties of Elements', 'Chemical Bonding and Molecular Structure', 'States of Matter: Gases and Liquids', 'Thermodynamics', 'Equilibrium', 'Redox Reactions', 'Hydrogen', 'The s-Block Elements (Alkali and Alkaline Earth Metals)', 'The p-Block Elements', 'Organic Chemistry: Some Basic Principles and Techniques', 'Hydrocarbons', 'Environmental Chemistry'],
+        12: ['The Solid State', 'Solutions', 'Electrochemistry', 'Chemical Kinetics', 'Surface Chemistry', 'General Principles and Processes of Isolation of Elements', 'The p-Block Elements', 'The d and f Block Elements', 'Coordination Compounds', 'Haloalkanes and Haloarenes', 'Alcohols, Phenols and Ethers', 'Aldehydes, Ketones and Carboxylic Acids', 'Amines', 'Biomolecules', 'Polymers', 'Chemistry in Everyday Life']
+      }
+    };
+
+    function chapterAuditChaptersFor(subject) {
+      const s = CHAPTER_AUDIT_SYLLABUS[subject];
+      return s ? [...s[11], ...s[12]].sort() : [];
+    }
+
+    function chapterAuditSubjectOptionsHtml(selected) {
+      return ['', 'Biology', 'Physics', 'Chemistry'].map(s =>
+        `<option value="${s}"${s === selected ? ' selected' : ''}>${s || 'All subjects'}</option>`).join('');
+    }
+
+    function chapterAuditReviewStatusOptionsHtml(selected) {
+      return ['', 'pending', 'approved', 'needs_fix'].map(s =>
+        `<option value="${s}"${s === selected ? ' selected' : ''}>${s || 'Any status'}</option>`).join('');
+    }
+
+    function toggleChapterAuditPanelOpen() {
+      chapterAuditPanelOpen = !chapterAuditPanelOpen;
+      document.getElementById('chapterAuditPanel').classList.toggle('open', chapterAuditPanelOpen);
+      if (chapterAuditPanelOpen && !chapterAuditLoadedOnce) {
+        chapterAuditLoadedOnce = true;
+        checkChapterAuditUndoAvailable();
+        renderChapterAuditView();
+      }
+    }
+
+    async function checkChapterAuditUndoAvailable() {
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-chapter-audit/last-bulk`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        const bar = document.getElementById('chapterAuditUndoBar');
+        if (data.available) {
+          document.getElementById('chapterAuditUndoText').textContent =
+            `Last change: set ${data.count} question(s) to "${data.chapter}".`;
+          bar.style.display = 'flex';
+        } else {
+          bar.style.display = 'none';
+        }
+      } catch (e) { /* undo bar just stays hidden */ }
+    }
+
+    async function undoChapterAuditBulk() {
+      if (chapterAuditBusy) return;
+      if (!(await showConfirmModal('Undo the last Chapter audit change? Rows a human has re-tagged since are left alone.', { confirmLabel: 'Undo' }))) return;
+      chapterAuditBusy = true;
+      const bar = document.getElementById('chapterAuditUndoBar');
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-chapter-audit/undo`, { method: 'POST', headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { alert('Undo failed: ' + data.error); return; }
+        alert(`Reverted ${data.count} question(s).`);
+        bar.style.display = 'none';
+        renderChapterAuditView();
+      } catch (e) {
+        alert('Undo failed - check connection.');
+      } finally {
+        chapterAuditBusy = false;
+      }
+    }
+
+    function switchChapterAuditView(view) {
+      chapterAuditView = view;
+      ['Multi', 'NoChapter', 'NoSource'].forEach(key => {
+        const map = { Multi: 'multi', NoChapter: 'nochapter', NoSource: 'nosource' };
+        document.getElementById('chapterAuditNav' + key).classList.toggle('active', map[key] === view);
+      });
+      renderChapterAuditView();
+    }
+
+    function renderChapterAuditView() {
+      if (chapterAuditView === 'multi') return loadChapterAuditMulti();
+      if (chapterAuditView === 'nochapter') return loadChapterAuditNoChapter();
+      return loadChapterAuditNoSourcePdf();
+    }
+
+    // ---- Multi-chapter PDFs ----
+
+    async function loadChapterAuditMulti() {
+      const body = document.getElementById('chapterAuditBody');
+      body.innerHTML = `
+        <div class="chapter-audit-filters">
+          <select id="chapterAuditMultiSubject" onchange="chapterAuditMultiSubjectFilter = this.value; loadChapterAuditMulti()">
+            ${chapterAuditSubjectOptionsHtml(chapterAuditMultiSubjectFilter)}
+          </select>
+        </div>
+        <div id="chapterAuditMultiList">Loading...</div>
+      `;
+      const list = document.getElementById('chapterAuditMultiList');
+      try {
+        const params = chapterAuditMultiSubjectFilter ? `?subject=${encodeURIComponent(chapterAuditMultiSubjectFilter)}` : '';
+        const res = await fetch(`${API_BASE}/admin/pyq-chapter-audit/multi-chapter-pdfs${params}`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { list.textContent = 'Could not load: ' + data.error; return; }
+        const pdfs = data.pdfs || [];
+        const headerSummary = document.getElementById('chapterAuditHeaderSummary');
+        if (headerSummary) headerSummary.textContent = `${pdfs.length} multi-chapter PDF${pdfs.length === 1 ? '' : 's'}`;
+        if (pdfs.length === 0) { list.innerHTML = '<div class="chapter-audit-note">No source PDF is currently spread across more than one chapter.</div>'; return; }
+        list.innerHTML = `<div class="contractor-tally-wrap"><table class="contractor-tally-table">
+          <thead><tr><th>Source PDF</th><th>Subject</th><th>Total</th><th>Chapters</th><th>Top chapter</th><th>Share</th><th></th></tr></thead>
+          <tbody>${pdfs.map(chapterAuditMultiRowHtml).join('')}</tbody>
+        </table></div>`;
+      } catch (e) {
+        list.textContent = 'Could not reach server.';
+      }
+    }
+
+    function chapterAuditMultiRowHtml(p) {
+      const fname = escapeHtml(p.source_pdf_filename);
+      const key = encodeURIComponent(p.source_pdf_filename);
+      const isOpen = chapterAuditOpenBreakdownFor === p.source_pdf_filename;
+      return `<tr>
+        <td>${fname}</td>
+        <td>${escapeHtml(p.subject || '')}</td>
+        <td>${p.total}</td>
+        <td>${p.chapters_count}</td>
+        <td>${escapeHtml(p.top_chapter || '')}</td>
+        <td>${Math.round(p.top_chapter_share * 100)}%</td>
+        <td>
+          <button type="button" class="dup-toggle-btn" onclick="toggleChapterAuditBreakdown('${key}')">${isOpen ? 'Hide' : 'Details'}</button>
+        </td>
+      </tr>
+      ${isOpen ? `<tr><td colspan="7"><div class="chapter-audit-breakdown" id="chapterAuditBreakdown-${key}">Loading...</div>
+        <div class="chapter-audit-filters">
+          <select id="chapterAuditSetAllSelect-${key}">${chapterAuditChaptersFor(p.subject).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')}</select>
+          <button type="button" class="q-approve-btn" onclick="setAllChapterAuditPdf('${key}', '${escapeHtml(p.subject)}', ${p.total})">Set all to chapter</button>
+        </div>
+        <div class="chapter-audit-result" id="chapterAuditSetAllResult-${key}"></div>
+      </td></tr>` : ''}`;
+    }
+
+    async function toggleChapterAuditBreakdown(key) {
+      const filename = decodeURIComponent(key);
+      chapterAuditOpenBreakdownFor = (chapterAuditOpenBreakdownFor === filename) ? null : filename;
+      await loadChapterAuditMulti();
+      if (!chapterAuditOpenBreakdownFor) return;
+      const el = document.getElementById('chapterAuditBreakdown-' + key);
+      if (!el) return;
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-chapter-audit/pdf-breakdown?source_pdf_filename=${encodeURIComponent(filename)}`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { el.textContent = 'Could not load: ' + data.error; return; }
+        el.innerHTML = (data.breakdown || []).map(b =>
+          `<div class="chapter-audit-breakdown-row"><span>${escapeHtml(b.chapter || '(no chapter)')}</span><span>${b.count}</span></div>`).join('');
+      } catch (e) {
+        el.textContent = 'Could not reach server.';
+      }
+    }
+
+    async function setAllChapterAuditPdf(key, subject, total) {
+      if (chapterAuditBusy) return;
+      const filename = decodeURIComponent(key);
+      const sel = document.getElementById('chapterAuditSetAllSelect-' + key);
+      const chapter = sel ? sel.value : '';
+      if (!chapter) { alert('Pick a chapter first.'); return; }
+      const ok = await showConfirmModal(
+        `Set chapter to "${chapter}" for all ${total} question(s) in "${filename}"? This can be undone right after.`,
+        { confirmLabel: 'Set all' }
+      );
+      if (!ok) return;
+      const resultEl = document.getElementById('chapterAuditSetAllResult-' + key);
+      chapterAuditBusy = true;
+      if (resultEl) { resultEl.textContent = 'Updating... this can take a moment (embeddings are being refreshed too).'; resultEl.className = 'chapter-audit-result'; }
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-chapter-audit/bulk-set`, {
+          method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ subject, chapter, source_pdf_filename: filename })
+        });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { if (resultEl) { resultEl.textContent = 'Failed: ' + data.error; resultEl.className = 'chapter-audit-result err'; } return; }
+        if (resultEl) {
+          resultEl.textContent = `Set ${data.count} question(s) to "${chapter}" (${data.embeddings_refreshed} embedding(s) refreshed).`;
+          resultEl.className = 'chapter-audit-result ok';
+        }
+        chapterAuditOpenBreakdownFor = null;
+        checkChapterAuditUndoAvailable();
+        loadChapterAuditMulti();
+      } catch (e) {
+        if (resultEl) { resultEl.textContent = 'Failed - check connection.'; resultEl.className = 'chapter-audit-result err'; }
+      } finally {
+        chapterAuditBusy = false;
+      }
+    }
+
+    // ---- No chapter ----
+
+    function chapterAuditFilterRowHtml(filters, sourcePdfFilter) {
+      return `
+        <select onchange="chapterAuditNoChapterFilters.subject = this.value; chapterAuditNoChapterOffset = 0; loadChapterAuditNoChapter()">
+          ${chapterAuditSubjectOptionsHtml(filters.subject)}
+        </select>
+        <select onchange="chapterAuditNoChapterFilters.review_status = this.value; chapterAuditNoChapterOffset = 0; loadChapterAuditNoChapter()">
+          ${chapterAuditReviewStatusOptionsHtml(filters.review_status)}
+        </select>
+        ${sourcePdfFilter ? `<input type="text" placeholder="Source PDF filename" value="${escapeHtml(filters.source_pdf_filename)}"
+          onchange="chapterAuditNoChapterFilters.source_pdf_filename = this.value; chapterAuditNoChapterOffset = 0; loadChapterAuditNoChapter()"/>` : ''}
+      `;
+    }
+
+    async function loadChapterAuditNoChapter() {
+      const body = document.getElementById('chapterAuditBody');
+      chapterAuditSelectedIds.clear();
+      body.innerHTML = `
+        <div class="chapter-audit-filters">${chapterAuditFilterRowHtml(chapterAuditNoChapterFilters, true)}</div>
+        <div id="chapterAuditNoChapterList">Loading...</div>
+      `;
+      const list = document.getElementById('chapterAuditNoChapterList');
+      try {
+        const params = new URLSearchParams({ offset: String(chapterAuditNoChapterOffset), limit: String(CHAPTER_AUDIT_PAGE_SIZE) });
+        if (chapterAuditNoChapterFilters.subject) params.set('subject', chapterAuditNoChapterFilters.subject);
+        if (chapterAuditNoChapterFilters.review_status) params.set('review_status', chapterAuditNoChapterFilters.review_status);
+        if (chapterAuditNoChapterFilters.source_pdf_filename) params.set('source_pdf_filename', chapterAuditNoChapterFilters.source_pdf_filename);
+        const res = await fetch(`${API_BASE}/admin/pyq-chapter-audit/no-chapter?${params.toString()}`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { list.textContent = 'Could not load: ' + data.error; return; }
+        const rows = data.rows || [];
+        const headerSummary = document.getElementById('chapterAuditHeaderSummary');
+        if (headerSummary && chapterAuditView === 'nochapter') headerSummary.textContent = `${data.total} question(s) with no chapter`;
+        if (rows.length === 0) { list.innerHTML = '<div class="chapter-audit-note">No matching questions.</div>'; return; }
+        list.innerHTML = `
+          <div class="chapter-audit-filters">
+            <label class="check-label"><input type="checkbox" id="chapterAuditSelectAll" onchange="toggleChapterAuditSelectAll(this.checked)"/> Select all on this page</label>
+            <span id="chapterAuditSelectedCount" class="chapter-audit-note">0 selected</span>
+            <select id="chapterAuditBulkSelect">${chapterAuditChaptersFor(chapterAuditNoChapterFilters.subject || rows[0].subject).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')}</select>
+            <button type="button" class="q-approve-btn" onclick="setChapterAuditSelected()">Set chapter for selected</button>
+          </div>
+          <div class="contractor-tally-wrap"><table class="contractor-tally-table">
+            <thead><tr><th></th><th>Subject</th><th>Question</th><th>Status</th><th>Source PDF</th></tr></thead>
+            <tbody>${rows.map(chapterAuditNoChapterRowHtml).join('')}</tbody>
+          </table></div>
+          <div class="pagination">
+            <button onclick="chapterAuditNoChapterOffset = Math.max(0, chapterAuditNoChapterOffset - ${CHAPTER_AUDIT_PAGE_SIZE}); loadChapterAuditNoChapter()" ${chapterAuditNoChapterOffset === 0 ? 'disabled' : ''}>← Prev</button>
+            <span class="page-info">${chapterAuditNoChapterOffset + 1}-${chapterAuditNoChapterOffset + rows.length} of ${data.total}</span>
+            <button onclick="chapterAuditNoChapterOffset += ${CHAPTER_AUDIT_PAGE_SIZE}; loadChapterAuditNoChapter()" ${chapterAuditNoChapterOffset + rows.length >= data.total ? 'disabled' : ''}>Next →</button>
+          </div>
+          <div class="chapter-audit-result" id="chapterAuditBulkResult"></div>
+        `;
+      } catch (e) {
+        list.textContent = 'Could not reach server.';
+      }
+    }
+
+    function chapterAuditNoChapterRowHtml(r) {
+      const preview = (r.question || '').slice(0, 100);
+      return `<tr>
+        <td><input type="checkbox" class="chapter-audit-row-check" value="${r.id}" onchange="onChapterAuditRowCheck()"/></td>
+        <td>${escapeHtml(r.subject || '')}</td>
+        <td>${escapeHtml(preview)}${(r.question || '').length > 100 ? '…' : ''}</td>
+        <td>${escapeHtml(r.review_status || '')}</td>
+        <td>${escapeHtml(r.source_pdf_filename || '')}</td>
+      </tr>`;
+    }
+
+    function toggleChapterAuditSelectAll(checked) {
+      document.querySelectorAll('.chapter-audit-row-check').forEach(cb => { cb.checked = checked; });
+      onChapterAuditRowCheck();
+    }
+
+    function onChapterAuditRowCheck() {
+      chapterAuditSelectedIds = new Set(
+        [...document.querySelectorAll('.chapter-audit-row-check:checked')].map(cb => cb.value)
+      );
+      const countEl = document.getElementById('chapterAuditSelectedCount');
+      if (countEl) countEl.textContent = `${chapterAuditSelectedIds.size} selected`;
+    }
+
+    async function setChapterAuditSelected() {
+      if (chapterAuditBusy) return;
+      if (chapterAuditSelectedIds.size === 0) { alert('Select at least one question first.'); return; }
+      const sel = document.getElementById('chapterAuditBulkSelect');
+      const chapter = sel ? sel.value : '';
+      if (!chapter) { alert('Pick a chapter first.'); return; }
+      const ids = [...chapterAuditSelectedIds];
+      // The subject filter may be "All subjects" -- every currently-checked row's subject must
+      // actually agree in that case, since the endpoint takes one subject for the whole call
+      // (it resolves class from subject+chapter) and silently drops any id whose subject
+      // doesn't match.
+      const checkedSubjects = new Set([...document.querySelectorAll('.chapter-audit-row-check:checked')]
+        .map(cb => cb.closest('tr').children[1].textContent));
+      if (checkedSubjects.size > 1) { alert('Selected questions span more than one subject - filter by subject first, or select questions from one subject at a time.'); return; }
+      const effectiveSubject = chapterAuditNoChapterFilters.subject || [...checkedSubjects][0];
+      const ok = await showConfirmModal(`Set chapter to "${chapter}" for ${ids.length} selected question(s)?`, { confirmLabel: 'Set chapter' });
+      if (!ok) return;
+      const resultEl = document.getElementById('chapterAuditBulkResult');
+      chapterAuditBusy = true;
+      if (resultEl) { resultEl.textContent = 'Updating... this can take a moment (embeddings are being refreshed too).'; resultEl.className = 'chapter-audit-result'; }
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-chapter-audit/bulk-set`, {
+          method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ subject: effectiveSubject, chapter, ids })
+        });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { if (resultEl) { resultEl.textContent = 'Failed: ' + data.error; resultEl.className = 'chapter-audit-result err'; } return; }
+        if (resultEl) {
+          resultEl.textContent = `Set ${data.count} question(s) to "${chapter}" (${data.embeddings_refreshed} embedding(s) refreshed).`;
+          resultEl.className = 'chapter-audit-result ok';
+        }
+        checkChapterAuditUndoAvailable();
+        loadChapterAuditNoChapter();
+      } catch (e) {
+        if (resultEl) { resultEl.textContent = 'Failed - check connection.'; resultEl.className = 'chapter-audit-result err'; }
+      } finally {
+        chapterAuditBusy = false;
+      }
+    }
+
+    // ---- No source PDF (manual handling only, no bulk action) ----
+
+    async function loadChapterAuditNoSourcePdf() {
+      const body = document.getElementById('chapterAuditBody');
+      body.innerHTML = `
+        <div class="chapter-audit-filters">
+          <select onchange="chapterAuditNoSourceFilters.subject = this.value; chapterAuditNoSourceOffset = 0; loadChapterAuditNoSourcePdf()">
+            ${chapterAuditSubjectOptionsHtml(chapterAuditNoSourceFilters.subject)}
+          </select>
+          <select onchange="chapterAuditNoSourceFilters.review_status = this.value; chapterAuditNoSourceOffset = 0; loadChapterAuditNoSourcePdf()">
+            ${chapterAuditReviewStatusOptionsHtml(chapterAuditNoSourceFilters.review_status)}
+          </select>
+        </div>
+        <div class="chapter-audit-note">These questions have no source PDF on file - no bulk action here, handle case by case in the main review queue above.</div>
+        <div id="chapterAuditNoSourceList">Loading...</div>
+      `;
+      const list = document.getElementById('chapterAuditNoSourceList');
+      try {
+        const params = new URLSearchParams({ offset: String(chapterAuditNoSourceOffset), limit: String(CHAPTER_AUDIT_PAGE_SIZE) });
+        if (chapterAuditNoSourceFilters.subject) params.set('subject', chapterAuditNoSourceFilters.subject);
+        if (chapterAuditNoSourceFilters.review_status) params.set('review_status', chapterAuditNoSourceFilters.review_status);
+        const res = await fetch(`${API_BASE}/admin/pyq-chapter-audit/no-source-pdf?${params.toString()}`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { list.textContent = 'Could not load: ' + data.error; return; }
+        const rows = data.rows || [];
+        const headerSummary = document.getElementById('chapterAuditHeaderSummary');
+        if (headerSummary && chapterAuditView === 'nosource') headerSummary.textContent = `${data.total} question(s) with no source PDF`;
+        if (rows.length === 0) { list.innerHTML = '<div class="chapter-audit-note">No matching questions.</div>'; return; }
+        list.innerHTML = `
+          <div class="contractor-tally-wrap"><table class="contractor-tally-table">
+            <thead><tr><th>Subject</th><th>Chapter</th><th>Question</th><th>Status</th></tr></thead>
+            <tbody>${rows.map(r => `<tr>
+              <td>${escapeHtml(r.subject || '')}</td>
+              <td>${escapeHtml(r.chapter || '(no chapter)')}</td>
+              <td>${escapeHtml((r.question || '').slice(0, 100))}${(r.question || '').length > 100 ? '…' : ''}</td>
+              <td>${escapeHtml(r.review_status || '')}</td>
+            </tr>`).join('')}</tbody>
+          </table></div>
+          <div class="pagination">
+            <button onclick="chapterAuditNoSourceOffset = Math.max(0, chapterAuditNoSourceOffset - ${CHAPTER_AUDIT_PAGE_SIZE}); loadChapterAuditNoSourcePdf()" ${chapterAuditNoSourceOffset === 0 ? 'disabled' : ''}>← Prev</button>
+            <span class="page-info">${chapterAuditNoSourceOffset + 1}-${chapterAuditNoSourceOffset + rows.length} of ${data.total}</span>
+            <button onclick="chapterAuditNoSourceOffset += ${CHAPTER_AUDIT_PAGE_SIZE}; loadChapterAuditNoSourcePdf()" ${chapterAuditNoSourceOffset + rows.length >= data.total ? 'disabled' : ''}>Next →</button>
+          </div>
+        `;
+      } catch (e) {
+        list.textContent = 'Could not reach server.';
+      }
+    }
 
     // Auto-approve (pyq_auto_approve.sql) -- codes auto_check can put in a row's auto_reasons.
     // chemical_formula/latex collapse to the same "Formula" chip on a card (autoReasonChipsHtml
