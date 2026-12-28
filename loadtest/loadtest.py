@@ -611,6 +611,7 @@ class StageMetrics:
         self.dropped = 0
         self.ttft = []
         self.total_time = []
+        self.stopped_reason = None  # set by _stage_watchdog if a stop rule trips mid-stage
 
     def record_success(self, ttft: float, total: float):
         self.requests += 1
@@ -627,6 +628,12 @@ class StageMetrics:
         self.requests += 1
         self.exceptions += 1
         self.dropped += 1
+
+    def bad_count(self) -> int:
+        """Non-200 responses plus dropped/failed streams -- the numerator for the live error-rate
+        stop rule (_watchdog_should_stop_for_errors); 429s are included here on purpose (a
+        rate-limited student is still a failed request from the student's point of view)."""
+        return sum(self.errors_by_status.values()) + self.dropped
 
 
 class RunState:
@@ -720,8 +727,67 @@ async def student_loop(client, user, target, stage_deadline, state, metrics, thi
         await asyncio.sleep(max(0.0, min(random.uniform(think_min, think_max), remaining)))
 
 
+# ---------------------------------------------------------------- run: live stop rules
+#
+# The loadtest tool otherwise only reports a summary once a stage's full duration has elapsed --
+# with no live circuit breaker, a stage against a genuinely broken backend would keep hammering it
+# (and burning through real think-time/request budget) for the rest of its configured minutes
+# instead of stopping as soon as that's obviously pointless. Both decisions below are pure
+# (no sleeping, no network) so they're unit-testable without real timing; _stage_watchdog is the
+# thin async wrapper that calls them on a timer and flips the same `state.stop` Ctrl+C uses.
+
+def _watchdog_should_stop_for_errors(total_requests: int, bad_requests: int, threshold: float, min_requests: int) -> bool:
+    """threshold is a fraction (0.05 == 5%). Never trips before `min_requests` requests have
+    completed -- a 1/3 failure rate in the stage's first few seconds is noise, not a signal."""
+    if total_requests < min_requests:
+        return False
+    return (bad_requests / total_requests) > threshold
+
+
+def _watchdog_should_stop_for_health(health_fail_since, now: float, fail_seconds: float) -> bool:
+    """health_fail_since is the monotonic() time /health/ready first started failing, or None
+    while it's healthy -- the caller owns resetting it to None on any successful check."""
+    return health_fail_since is not None and (now - health_fail_since) >= fail_seconds
+
+
+async def _stage_watchdog(client: httpx.AsyncClient, target: str, state: "RunState", metrics: StageMetrics,
+                           stage_deadline: float, interval: float = 5.0, health_fail_seconds: float = 30.0,
+                           error_rate_threshold: float = 0.05, min_requests_for_error_check: int = 20):
+    """Polls /health/ready every `interval` seconds for the rest of the stage, and sets
+    state.stop (the same flag Ctrl+C sets, already checked by every student_loop iteration) the
+    moment either stop rule trips: /health/ready failing for `health_fail_seconds` straight, or
+    the stage's own live error rate (StageMetrics.bad_count() / requests so far) going over
+    `error_rate_threshold` once at least `min_requests_for_error_check` requests have completed.
+    Sets metrics.stopped_reason so the report can say WHY a stage ended early instead of looking
+    like it simply ran its full duration."""
+    health_fail_since = None
+    while not state.stop and time.monotonic() < stage_deadline:
+        await asyncio.sleep(min(interval, max(0.0, stage_deadline - time.monotonic())))
+        if state.stop or time.monotonic() >= stage_deadline:
+            break
+        now = time.monotonic()
+        try:
+            resp = await client.get(f"{target}/health/ready", timeout=10)
+            healthy = resp.status_code == 200
+        except Exception:
+            healthy = False
+        health_fail_since = None if healthy else (health_fail_since or now)
+        if _watchdog_should_stop_for_health(health_fail_since, now, health_fail_seconds):
+            metrics.stopped_reason = f"/health/ready failed for over {health_fail_seconds:.0f}s"
+            print(f"\nSTOPPING STAGE: {metrics.stopped_reason}.", file=sys.stderr)
+            state.stop = True
+            return
+        if _watchdog_should_stop_for_errors(metrics.requests, metrics.bad_count(), error_rate_threshold, min_requests_for_error_check):
+            rate = metrics.bad_count() / metrics.requests
+            metrics.stopped_reason = f"error rate {rate:.1%} ({metrics.bad_count()}/{metrics.requests}) over the {error_rate_threshold:.0%} threshold"
+            print(f"\nSTOPPING STAGE: {metrics.stopped_reason}.", file=sys.stderr)
+            state.stop = True
+            return
+
+
 async def run_stage(client, pool, target, duration, state, think_min, think_max,
-                     burst_pct, stagger_seconds, loadtest_key, off_topic_ratio=0.15):
+                     burst_pct, stagger_seconds, loadtest_key, off_topic_ratio=0.15,
+                     watchdog: bool = True, error_rate_threshold: float = 0.05):
     metrics = StageMetrics()
     stage_deadline = time.monotonic() + duration
     concurrency = len(pool)
@@ -744,14 +810,21 @@ async def run_stage(client, pool, target, duration, state, think_min, think_max,
 
     tasks = [asyncio.create_task(one_student(i, user)) for i, user in enumerate(pool)]
     release_task = asyncio.create_task(release_burst()) if burst_count else None
+    watchdog_task = asyncio.create_task(
+        _stage_watchdog(client, target, state, metrics, stage_deadline, error_rate_threshold=error_rate_threshold)
+    ) if watchdog else None
     await asyncio.gather(*tasks, return_exceptions=True)
     if release_task:
         release_task.cancel()
+    if watchdog_task:
+        watchdog_task.cancel()
     return metrics
 
 
 def print_stage_summary(concurrency, metrics, duration):
     achieved_rps = metrics.requests / duration if duration else 0.0
+    if metrics.stopped_reason:
+        print(f"  STOPPED EARLY: {metrics.stopped_reason}")
     print(f"  chat requests: {metrics.requests}  errors: {sum(metrics.errors_by_status.values())}  "
           f"429s: {metrics.rate_limited}  dropped streams: {metrics.dropped}  achieved RPS: {achieved_rps:.2f}")
     if metrics.ttft:
@@ -774,10 +847,16 @@ def write_report(path: Path, target: str, results, args):
         f"- Off-topic question ratio: {args.off_topic_ratio:.0%}",
         "",
     ]
-    for concurrency, m in results:
+    for concurrency, m, stage_start_utc, stage_end_utc in results:
         achieved_rps = m.requests / args.stage_seconds if args.stage_seconds else 0.0
         lines += [
             f"## Stage: {concurrency} concurrent students", "",
+            f"- Stage start (UTC): {stage_start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+            f"- Stage end (UTC): {stage_end_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        ]
+        if m.stopped_reason:
+            lines.append(f"- STOPPED EARLY: {m.stopped_reason}")
+        lines += [
             f"- chat requests: {m.requests}",
             f"- errors by HTTP status: {m.errors_by_status or 'none'}",
             f"- 429 (rate limited) count: {m.rate_limited}",
@@ -845,11 +924,16 @@ async def cmd_run(args):
                     f"by hand via /admin/set-user-plan, then retry."
                 )
 
-            print(f"\n=== Stage: {concurrency} concurrent students for {args.stage_seconds}s ===")
+            stage_start_utc = datetime.now(timezone.utc)
+            print(f"\n=== Stage: {concurrency} concurrent students for {args.stage_seconds}s "
+                  f"(start {stage_start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}) ===")
             metrics = await run_stage(client, pool, target, args.stage_seconds, state,
                                        args.think_min, args.think_max, args.burst_pct, args.stagger_seconds,
-                                       loadtest_key, args.off_topic_ratio)
-            results.append((concurrency, metrics))
+                                       loadtest_key, args.off_topic_ratio,
+                                       error_rate_threshold=args.max_error_rate / 100)
+            stage_end_utc = datetime.now(timezone.utc)
+            results.append((concurrency, metrics, stage_start_utc, stage_end_utc))
+            print(f"  end {stage_end_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}")
             print_stage_summary(concurrency, metrics, args.stage_seconds)
 
     write_report(report_path, target, results, args)
@@ -894,6 +978,11 @@ def build_parser():
     p_run.add_argument("--off-topic-ratio", type=float, default=0.15,
                         help="fraction (0-1) of questions drawn from OFFTOPIC_QUESTIONS instead of QUESTIONS -- "
                              "matches server.py's FAKE_EMBEDDINGS off-topic/on-topic split to real traffic's own shape")
+    p_run.add_argument("--max-error-rate", type=float, default=5.0,
+                        help="stop the current stage early (same as Ctrl+C) if its own live error rate -- non-200 "
+                             "responses and dropped/failed streams, over all /chat attempts so far -- goes over this "
+                             "%% once at least 20 requests have completed. Also stops early if /health/ready fails "
+                             "for more than 30s straight; both checks run every 5s via _stage_watchdog.")
 
     return parser
 

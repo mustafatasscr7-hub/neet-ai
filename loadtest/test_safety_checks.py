@@ -11,6 +11,7 @@ needs an async .get()), never a real httpx.AsyncClient.
 import asyncio
 import importlib.util
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -211,6 +212,91 @@ def test_pick_question_default_ratio_is_mostly_on_topic_but_sometimes_off_topic(
 
 def test_offtopic_questions_contain_no_on_topic_text():
     assert set(lt.OFFTOPIC_QUESTIONS).isdisjoint(set(lt.QUESTIONS))
+
+
+# ---------------------------------------------------------------- live stop rules (Stage 2)
+
+def test_watchdog_should_stop_for_errors_waits_for_min_requests():
+    assert lt._watchdog_should_stop_for_errors(total_requests=10, bad_requests=5, threshold=0.05, min_requests=20) is False
+
+
+def test_watchdog_should_stop_for_errors_trips_over_threshold():
+    assert lt._watchdog_should_stop_for_errors(total_requests=25, bad_requests=2, threshold=0.05, min_requests=20) is True
+
+
+def test_watchdog_should_stop_for_errors_stays_quiet_under_threshold():
+    assert lt._watchdog_should_stop_for_errors(total_requests=25, bad_requests=1, threshold=0.05, min_requests=20) is False
+
+
+def test_watchdog_should_stop_for_health_never_trips_while_healthy():
+    assert lt._watchdog_should_stop_for_health(health_fail_since=None, now=1000.0, fail_seconds=30.0) is False
+
+
+def test_watchdog_should_stop_for_health_trips_once_fail_window_elapses():
+    assert lt._watchdog_should_stop_for_health(health_fail_since=50.0, now=79.9, fail_seconds=30.0) is False
+    assert lt._watchdog_should_stop_for_health(health_fail_since=50.0, now=80.0, fail_seconds=30.0) is True
+
+
+def test_stage_metrics_bad_count_includes_dropped_and_every_status():
+    m = lt.StageMetrics()
+    m.record_success(1.0, 2.0)
+    m.record_status(402)
+    m.record_status(429)
+    m.record_dropped()
+    assert m.bad_count() == 3  # 402 + 429 + dropped, success excluded
+    assert m.requests == 4
+
+
+class _FakeHealthClient:
+    """get() always answers /health/ready; everything else (student_loop's own calls, never
+    exercised in these watchdog-only tests) is unused. Once `healthy_sequence` is exhausted it
+    keeps repeating its last value -- timing-sensitive tests shouldn't risk an IndexError over an
+    extra tick or two of real asyncio scheduling overhead."""
+    def __init__(self, healthy_sequence):
+        self._sequence = list(healthy_sequence)
+        self._i = 0
+
+    async def get(self, url, timeout=None):
+        healthy = self._sequence[min(self._i, len(self._sequence) - 1)]
+        self._i += 1
+        return FakeResponse({}, status_code=200 if healthy else 503)
+
+
+def test_stage_watchdog_stops_on_sustained_health_failure():
+    client = _FakeHealthClient([False, False, False, False])
+    state = lt.RunState(max_requests=0)
+    metrics = lt.StageMetrics()
+    deadline = time.monotonic() + 1.0
+    asyncio.run(lt._stage_watchdog(client, "https://staging", state, metrics, deadline,
+                                    interval=0.05, health_fail_seconds=0.1, error_rate_threshold=1.0))
+    assert state.stop is True
+    assert metrics.stopped_reason and "health" in metrics.stopped_reason.lower()
+
+
+def test_stage_watchdog_stops_on_high_error_rate():
+    client = _FakeHealthClient([True, True, True, True, True])
+    state = lt.RunState(max_requests=0)
+    metrics = lt.StageMetrics()
+    for _ in range(25):
+        metrics.record_status(500)  # well over any reasonable error-rate threshold
+    deadline = time.monotonic() + 1.0
+    asyncio.run(lt._stage_watchdog(client, "https://staging", state, metrics, deadline,
+                                    interval=0.05, health_fail_seconds=100.0, error_rate_threshold=0.05))
+    assert state.stop is True
+    assert metrics.stopped_reason and "error rate" in metrics.stopped_reason.lower()
+
+
+def test_stage_watchdog_leaves_a_healthy_low_error_stage_alone():
+    client = _FakeHealthClient([True, True, True])
+    state = lt.RunState(max_requests=0)
+    metrics = lt.StageMetrics()
+    for _ in range(25):
+        metrics.record_success(1.0, 2.0)
+    deadline = time.monotonic() + 0.2
+    asyncio.run(lt._stage_watchdog(client, "https://staging", state, metrics, deadline,
+                                    interval=0.05, health_fail_seconds=30.0, error_rate_threshold=0.05))
+    assert state.stop is False
+    assert metrics.stopped_reason is None
 
 
 # ---------------------------------------------------------------- seed-ncert / cleanup NCERT rows
