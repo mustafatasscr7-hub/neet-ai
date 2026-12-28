@@ -13856,6 +13856,11 @@ async def admin_loadtest_timing(request: Request):
             "chat_current": _chat_inflight.current, "chat_peak": _chat_inflight.peak,
             "outbound_current": _outbound_inflight.current, "outbound_peak": _outbound_inflight.peak,
         },
+        # Redis plan cache (see get_user_plan/invalidate_plan_cache) -- counted on every request
+        # regardless of environment, surfaced here (staging-only, like the rest of this endpoint).
+        "plan_cache": {
+            "hits": _plan_cache_hits, "misses": _plan_cache_misses, "invalidations": _plan_cache_invalidations,
+        },
     }
 
 async def _probe_one_client(client: httpx.AsyncClient, n: int) -> list:
