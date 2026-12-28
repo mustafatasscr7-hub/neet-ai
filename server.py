@@ -3716,15 +3716,71 @@ def _fake_embeddings_mode() -> bool:
     # read outside APP_ENV=="staging".
     return APP_ENV == "staging" and os.getenv("FAKE_EMBEDDINGS", "false").lower() == "true"
 
-def _fake_deterministic_vector(text: str, dims: int) -> list:
-    """FAKE_EMBEDDINGS stand-in for a real embedding call -- same text always maps to the same
-    vector (so a staging load-test run is reproducible across retries), with no real
-    OpenAI/Gemini call made. Values are plain pseudo-random floats, not unit-normalized or
-    semantically meaningful -- pgvector's distance operators still run on them so retrieval
-    queries exercise the real SQL/index path end-to-end, just against meaningless scores."""
+def _fake_noise_vector(text: str, dims: int) -> list:
+    """Plain pseudo-random floats, not unit-normalized or semantically meaningful, seeded off
+    `text` alone so the same text always produces the same vector. Used both as
+    _fake_deterministic_vector's off-topic output and as its last-resort fallback when this
+    environment has no real embedded NCERT row to anchor an on-topic vector to."""
     seed = int(hashlib.sha256(text.encode()).hexdigest(), 16)
     rng = random.Random(seed)
     return [rng.uniform(-1.0, 1.0) for _ in range(dims)]
+
+# One real embedding per (column, language), fetched from THIS environment's own ncert_content
+# at most once per process and reused for the rest of its life -- see _fake_reference_embedding.
+# None = not looked up yet; False = looked, this environment has no embedded row for it (never
+# retried every request after that).
+_fake_reference_embedding_cache = {}
+
+async def _fake_reference_embedding(column: str, language: str) -> "list | str | None":
+    """A real, already-embedded ncert_content row's own vector -- the on-topic anchor
+    _fake_deterministic_vector hands back for every on-topic fake-embeddings query, so retrieval
+    actually matches something real (one ncert_search call, the normal-case shape) instead of
+    every query taking NCERT retrieval's expensive multi-variant merge fallback. Looked up once,
+    lazily, on whichever request needs it first, and reused unchanged after that -- deliberately
+    never refreshed or varied per-query: every on-topic query mapping to the SAME real row is
+    exactly as cheap to retrieve and just as effective at exercising the real single-match code
+    path as a different row per query would be, with far less to build. None if this environment
+    (e.g. a staging DB with no NCERT rows embedded yet) genuinely has nothing to anchor to --
+    callers fall back to plain noise in that case, same as before this existed."""
+    key = (column, language)
+    cached = _fake_reference_embedding_cache.get(key)
+    if cached is not None:
+        return cached if cached is not False else None
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/ncert_content",
+            headers=ADMIN_HEADERS,
+            params={"select": column, column: "not.is.null", "language": f"eq.{language}", "limit": 1},
+        )
+        rows = resp.json() if resp.status_code == 200 else []
+        vector = rows[0][column] if rows and rows[0].get(column) is not None else None
+    except Exception as e:
+        print(f"FAKE EMBEDDINGS: reference lookup failed ({column}, {language}): {e}", flush=True)
+        vector = None
+    _fake_reference_embedding_cache[key] = vector if vector is not None else False
+    return vector
+
+async def _fake_deterministic_vector(text: str, dims: int, column: str, language: str) -> list:
+    """FAKE_EMBEDDINGS stand-in for a real embedding call -- same text always maps to the same
+    choice, with no real OpenAI/Gemini call made. Two modes, matching real traffic's own shape
+    instead of the plain-noise vector this used to always return regardless of content (which
+    never reliably matched anything AND never reliably triggered the off-topic skip-gate either --
+    see _OFFTOPIC_GATE_MARGIN -- so nearly every fake-embeddings query fell through into
+    _match_with_merge_fallback's expensive multi-variant retry path, firing up to ~17 extra
+    Supabase calls for a single doubt):
+    - A deliberately off-topic query (see _is_off_topic_pyq_query -- the same denylist PYQ search
+      already uses to recognize generic chit-chat with zero real NEET-syllabus overlap) gets plain
+      noise, unrelated to any real content -- the off-topic gate fires on its very first attempt,
+      one search call, same as a genuine off-topic doubt.
+    - Everything else (the overwhelming majority, matching real traffic -- see loadtest/'s own
+      --off-topic-ratio) gets back a REAL embedding already in this environment's own NCERT table
+      (_fake_reference_embedding) -- retrieval matches it immediately, one search call, same as a
+      genuine on-topic doubt's normal case. Falls back to plain noise only if this environment
+      has no embedded NCERT row at all for `language` to anchor to."""
+    if _is_off_topic_pyq_query(text):
+        return _fake_noise_vector(text, dims)
+    reference = await _fake_reference_embedding(column, language)
+    return reference if reference is not None else _fake_noise_vector(text, dims)
 
 async def get_embedding(text: str):
     question_hash = hashlib.sha256(normalize_for_cache_key(text).encode()).hexdigest()
@@ -3745,7 +3801,7 @@ async def get_embedding(text: str):
         return cached[0]["embedding"]
 
     if _fake_embeddings_mode():
-        embedding = _fake_deterministic_vector(text, 1536)
+        embedding = await _fake_deterministic_vector(text, 1536, "embedding", "en")
     else:
         # AsyncOpenAI (openai_async_client) -- migrated from a sync client specifically so a burst of
         # concurrent embedding calls (see _match_with_merge_fallback's retry variants) can achieve real
@@ -4007,7 +4063,7 @@ async def _get_gemini_query_embedding(text: str):
     failed search lookup (see its own retry-then-empty fallback) instead of raising out of the
     student's /chat response."""
     if _fake_embeddings_mode():
-        return _fake_deterministic_vector(text, 3072)
+        return await _fake_deterministic_vector(text, 3072, "embedding_gemini", "hi")
     try:
         resp = await asyncio.wait_for(
             asyncio.to_thread(gemini_client.models.embed_content, model="gemini-embedding-001", contents=text),
@@ -4509,11 +4565,12 @@ async def search_ncert(query: str, limit: int = 3, stats: dict = None):
         # NCERT_MATCH_THRESHOLD_HI again, no data migration needed either way.
         hi_limit = max(limit, NCERT_HI_CHUNK_LIMIT)
         async def _search(embedding):
-            response = await async_client.post(
-                f"{SUPABASE_URL}/rest/v1/rpc/match_ncert_hi_gemini",
-                headers=headers,
-                json={"query_embedding": embedding, "match_threshold": 0, "match_count": max(hi_limit, 10)}
-            )
+            async with _timing_step("ncert_search"):
+                response = await async_client.post(
+                    f"{SUPABASE_URL}/rest/v1/rpc/match_ncert_hi_gemini",
+                    headers=headers,
+                    json={"query_embedding": embedding, "match_threshold": 0, "match_count": max(hi_limit, 10)}
+                )
             if response.status_code != 200:
                 return None, None
             candidates = _filter_results(response.json())
@@ -4536,11 +4593,12 @@ async def search_ncert(query: str, limit: int = 3, stats: dict = None):
         # of it use the same one) -- see NCERT_MATCH_THRESHOLD_EN_SHORT.
         threshold = _ncert_threshold_en(query)
         async def _search(embedding):
-            response = await async_client.post(
-                f"{SUPABASE_URL}/rest/v1/rpc/match_ncert",
-                headers=headers,
-                json={"query_embedding": embedding, "match_threshold": 0, "match_count": max(limit, 10), "filter_language": language}
-            )
+            async with _timing_step("ncert_search"):
+                response = await async_client.post(
+                    f"{SUPABASE_URL}/rest/v1/rpc/match_ncert",
+                    headers=headers,
+                    json={"query_embedding": embedding, "match_threshold": 0, "match_count": max(limit, 10), "filter_language": language}
+                )
             if response.status_code != 200:
                 return None, None
             candidates = _filter_results(response.json())
@@ -13650,6 +13708,20 @@ async def _redis_round_trip_samples(n: int) -> list:
         samples.append(time.monotonic() - start)
     return samples
 
+def _ncert_search_calls_per_chat() -> "float | None":
+    """Average number of ncert_search RPC round trips (match_ncert / match_ncert_hi_gemini --
+    see _timing_step("ncert_search") at both call sites) per /chat request, over the same
+    _TIMING_WINDOW_SECONDS window every other step here covers: chat.ncert_search's own sample
+    count divided by chat.total's. Not a true per-request distribution (that would need its own
+    counter threaded through every request), just this window's average -- enough to see whether
+    a change (like FAKE_EMBEDDINGS' on-topic/off-topic split) moved it, which is all a loadtest
+    report needs. None until at least one /chat request has completed in the window."""
+    search_stats = _timing_percentiles("chat.ncert_search")
+    total_stats = _timing_percentiles("chat.total")
+    if not search_stats or not total_stats or not total_stats["n"]:
+        return None
+    return round(search_stats["n"] / total_stats["n"], 2)
+
 @app.get("/admin/loadtest-timing")
 async def admin_loadtest_timing(request: Request):
     if APP_ENV != "staging":
@@ -13665,6 +13737,7 @@ async def admin_loadtest_timing(request: Request):
         "env": APP_ENV,
         "region": os.getenv("RAILWAY_REGION") or os.getenv("RAILWAY_REPLICA_REGION") or None,
         "steps": _timing_snapshot(),
+        "ncert_search_calls_per_chat": _ncert_search_calls_per_chat(),
         "event_loop_lag_seconds": _event_loop_lag_percentiles(),
         "round_trip_seconds": {
             "supabase": _round_trip_percentiles(supabase_samples),

@@ -50,27 +50,52 @@ _PRODUCTION_LOOKALIKE_HINTS = ("api.neet-ai.com", "neet-ai-production", "neet-ai
 # no book or question-bank text. Fake-AI mode never actually reads these (it ignores the
 # question and streams synthetic filler), so their content only needs to look plausible in
 # logs/traces, not be accurate.
+#
+# Reworded from an earlier version of this list specifically so every one of these is new text
+# server.py's embedding_cache has never seen before: a prior run (under the old, pre-fix
+# FAKE_EMBEDDINGS, which handed back a meaningless random vector for every question regardless
+# of content) would have permanently cached that meaningless vector under the OLD wording's own
+# question_hash, and that stale cache entry would keep returning the old, un-anchored vector for
+# this wording too -- masking the fix this run is specifically meant to exercise. New wording
+# sidesteps that without needing to touch the staging DB at all.
 QUESTIONS = [
-    "What is the difference between osmosis and diffusion?",
-    "How does Newton's second law apply to a block sliding down a frictionless incline?",
-    "Explain the process of photosynthesis in a few steps.",
-    "What is the difference between mitosis and meiosis?",
-    "How do you balance a redox reaction?",
-    "What is the SI unit of electric resistance and how is it defined?",
-    "Explain Mendel's law of segregation with an example.",
-    "What is the difference between an exothermic and an endothermic reaction?",
-    "How does the human heart pump blood through the body?",
-    "What is the equivalent resistance of three resistors connected in series?",
-    "Explain the structure and function of a neuron.",
-    "What is the difference between kinetic energy and potential energy?",
-    "How does natural selection lead to evolution over time?",
-    "What is the ideal gas equation and what does each term in it mean?",
-    "Explain the difference between a covalent bond and an ionic bond.",
-    "What happens during the light and dark reactions of photosynthesis?",
-    "How is the pH of a solution calculated from its hydrogen ion concentration?",
-    "What is the law of conservation of momentum?",
-    "Explain the structure of DNA and its role in heredity.",
-    "What is the difference between an artery and a vein?",
+    "Explain how osmosis differs from diffusion.",
+    "Apply Newton's second law to a block sliding down a frictionless incline.",
+    "Walk through the main steps of photosynthesis.",
+    "Contrast mitosis with meiosis.",
+    "Describe how to balance a redox reaction.",
+    "Define the SI unit of electric resistance.",
+    "State Mendel's law of segregation, with an example.",
+    "Contrast an exothermic reaction with an endothermic one.",
+    "Describe how the human heart pumps blood through the body.",
+    "Find the equivalent resistance of three resistors connected in series.",
+    "Describe the structure and function of a neuron.",
+    "Contrast kinetic energy with potential energy.",
+    "Explain how natural selection drives evolution over time.",
+    "State the ideal gas equation and explain each term in it.",
+    "Contrast a covalent bond with an ionic bond.",
+    "Describe what happens during the light and dark reactions of photosynthesis.",
+    "Explain how the pH of a solution is calculated from its hydrogen ion concentration.",
+    "State the law of conservation of momentum.",
+    "Describe the structure of DNA and its role in heredity.",
+    "Contrast an artery with a vein.",
+]
+
+# Deliberately NOT NEET-related -- every one of these contains a term from server.py's own
+# OFF_TOPIC_PYQ_TERMS denylist (_is_off_topic_pyq_query), which FAKE_EMBEDDINGS now reads to
+# decide which of its two synthetic-vector modes a question gets (see _fake_deterministic_vector
+# on server.py). These exercise the "genuinely off-topic" mode: the off-topic skip-gate should
+# fire on the very first attempt, one ncert_search call, same as a real off-topic chit-chat
+# doubt -- never the expensive multi-variant merge fallback.
+OFFTOPIC_QUESTIONS = [
+    "Who won the last cricket world cup?",
+    "What's the capital of Australia?",
+    "Can you recommend a good Bollywood movie?",
+    "How do I change a flat tire on my car?",
+    "Who is the current prime minister of India?",
+    "What's a good recipe for a birthday cake?",
+    "Which football club won the most recent Olympics gold?",
+    "Who is your favourite actor or actress?",
 ]
 
 
@@ -425,8 +450,13 @@ class RunState:
 
 # ---------------------------------------------------------------- run: one virtual student
 
+def pick_question(off_topic_ratio: float) -> str:
+    pool = OFFTOPIC_QUESTIONS if random.random() < off_topic_ratio else QUESTIONS
+    return random.choice(pool)
+
+
 async def student_loop(client, user, target, stage_deadline, state, metrics, think_min, think_max,
-                        loadtest_key, burst_event):
+                        loadtest_key, burst_event, off_topic_ratio=0.15):
     headers = {
         "Authorization": f"Bearer {user['token']}",
         "X-Device-Id": user["device_id"],
@@ -452,7 +482,7 @@ async def student_loop(client, user, target, stage_deadline, state, metrics, thi
 
         if not state.allow_request():
             break
-        question = random.choice(QUESTIONS)
+        question = pick_question(off_topic_ratio)
         start = time.monotonic()
         first_byte_at = None
         status = None
@@ -491,7 +521,7 @@ async def student_loop(client, user, target, stage_deadline, state, metrics, thi
 
 
 async def run_stage(client, pool, target, duration, state, think_min, think_max,
-                     burst_pct, stagger_seconds, loadtest_key):
+                     burst_pct, stagger_seconds, loadtest_key, off_topic_ratio=0.15):
     metrics = StageMetrics()
     stage_deadline = time.monotonic() + duration
     concurrency = len(pool)
@@ -510,7 +540,7 @@ async def run_stage(client, pool, target, duration, state, think_min, think_max,
             jitter = random.uniform(0, stagger_seconds)
             await asyncio.sleep(max(0.0, min(jitter, stage_deadline - time.monotonic())))
         await student_loop(client, user, target, stage_deadline, state, metrics, think_min, think_max,
-                            loadtest_key, burst_event if i in burst_indices else None)
+                            loadtest_key, burst_event if i in burst_indices else None, off_topic_ratio)
 
     tasks = [asyncio.create_task(one_student(i, user)) for i, user in enumerate(pool)]
     release_task = asyncio.create_task(release_burst()) if burst_count else None
@@ -541,6 +571,7 @@ def write_report(path: Path, target: str, results, args):
         f"- Stage duration: {args.stage_seconds}s",
         f"- Burst: {args.burst_pct}% of each stage, think time: {args.think_min}-{args.think_max}s",
         f"- Global request cap: {args.max_requests or 'none'}",
+        f"- Off-topic question ratio: {args.off_topic_ratio:.0%}",
         "",
     ]
     for concurrency, m in results:
@@ -617,7 +648,7 @@ async def cmd_run(args):
             print(f"\n=== Stage: {concurrency} concurrent students for {args.stage_seconds}s ===")
             metrics = await run_stage(client, pool, target, args.stage_seconds, state,
                                        args.think_min, args.think_max, args.burst_pct, args.stagger_seconds,
-                                       loadtest_key)
+                                       loadtest_key, args.off_topic_ratio)
             results.append((concurrency, metrics))
             print_stage_summary(concurrency, metrics, args.stage_seconds)
 
@@ -652,6 +683,9 @@ def build_parser():
                         help="auto-refresh every account's sign-in token if the oldest one is older than this, before each stage")
     p_run.add_argument("--max-non-pro-pct", type=float, default=5.0,
                         help="refuse to start a stage if more than this %% of its accounts are not on the 'pro' plan")
+    p_run.add_argument("--off-topic-ratio", type=float, default=0.15,
+                        help="fraction (0-1) of questions drawn from OFFTOPIC_QUESTIONS instead of QUESTIONS -- "
+                             "matches server.py's FAKE_EMBEDDINGS off-topic/on-topic split to real traffic's own shape")
 
     return parser
 

@@ -328,14 +328,142 @@ def test_title_and_summarize_fake_paths_never_touch_deepseek(title_client):
 
 # ---------------------------------------------------------------- fake embeddings
 
-def test_fake_deterministic_vector_shape_and_determinism():
-    v1 = server._fake_deterministic_vector("osmosis", 1536)
-    v2 = server._fake_deterministic_vector("osmosis", 1536)
-    v3 = server._fake_deterministic_vector("diffusion", 1536)
+@pytest.fixture(autouse=True)
+def _reset_fake_reference_cache():
+    """_fake_reference_embedding_cache lives for the whole process, not per-request -- reset it
+    around every test in this file so one test's fake ncert_content row never leaks into
+    another's assertions."""
+    saved = dict(server._fake_reference_embedding_cache)
+    server._fake_reference_embedding_cache.clear()
+    yield
+    server._fake_reference_embedding_cache.clear()
+    server._fake_reference_embedding_cache.update(saved)
+
+
+class _NcertRefClient:
+    """GET /rest/v1/ncert_content -> one fake "real" row (or none, if `has_row` is False);
+    anything else (embedding_cache) -> empty, same as a cache miss. Counts ncert_content GETs so
+    tests can assert the lookup only ever happens once (then stays cached)."""
+    def __init__(self, has_row=True, column="embedding", vector=None):
+        self.has_row = has_row
+        self.column = column
+        self.vector = vector if vector is not None else [0.5] * 1536
+        self.ncert_content_gets = 0
+
+    async def get(self, url, headers=None, params=None, **k):
+        class R:
+            def __init__(self, status_code, data):
+                self.status_code = status_code
+                self._data = data
+            def json(self):
+                return self._data
+        if "ncert_content" in url:
+            self.ncert_content_gets += 1
+            rows = [{self.column: self.vector}] if self.has_row else []
+            return R(200, rows)
+        return R(200, [])  # embedding_cache: always a miss
+
+    async def post(self, *a, **k):
+        class R:
+            status_code = 201
+        return R()
+
+
+def test_fake_noise_vector_shape_and_determinism():
+    v1 = server._fake_noise_vector("osmosis", 1536)
+    v2 = server._fake_noise_vector("osmosis", 1536)
+    v3 = server._fake_noise_vector("diffusion", 1536)
     assert len(v1) == 1536
     assert v1 == v2  # reproducible across runs/retries
     assert v1 != v3
     assert all(-1.0 <= x <= 1.0 for x in v1)
+
+
+@pytest.mark.parametrize("off_topic_text", [
+    "who won the last cricket world cup",
+    "what's the capital of Australia",
+    "can you recommend a good Bollywood movie",
+    "how do I change a flat tire on my car",
+])
+def test_fake_deterministic_vector_off_topic_uses_noise_and_skips_the_db(off_topic_text):
+    client = _NcertRefClient()
+    saved = server.async_client
+    server.async_client = client
+    try:
+        vector = asyncio.run(server._fake_deterministic_vector(off_topic_text, 1536, "embedding", "en"))
+    finally:
+        server.async_client = saved
+    assert vector == server._fake_noise_vector(off_topic_text, 1536)
+    assert vector != client.vector
+    assert client.ncert_content_gets == 0  # off-topic never even looks at the reference row
+
+
+def test_fake_deterministic_vector_on_topic_matches_the_real_reference_row():
+    client = _NcertRefClient(vector=[0.25] * 1536)
+    saved = server.async_client
+    server.async_client = client
+    try:
+        v1 = asyncio.run(server._fake_deterministic_vector("what is osmosis", 1536, "embedding", "en"))
+        v2 = asyncio.run(server._fake_deterministic_vector("explain photosynthesis", 1536, "embedding", "en"))
+    finally:
+        server.async_client = saved
+    assert v1 == client.vector
+    assert v2 == client.vector  # every on-topic query anchors to the SAME real row, by design
+    assert client.ncert_content_gets == 1  # looked up once, then reused from cache
+
+
+def test_fake_reference_embedding_falls_back_to_noise_when_this_env_has_none():
+    client = _NcertRefClient(has_row=False)
+    saved = server.async_client
+    server.async_client = client
+    try:
+        vector = asyncio.run(server._fake_deterministic_vector("what is osmosis", 1536, "embedding", "en"))
+    finally:
+        server.async_client = saved
+    assert vector == server._fake_noise_vector("what is osmosis", 1536)
+    assert client.ncert_content_gets == 1
+
+
+def test_fake_reference_embedding_cached_across_calls_even_on_errors():
+    client = _NcertRefClient(vector=[0.9] * 3072, column="embedding_gemini")
+    saved = server.async_client
+    server.async_client = client
+    try:
+        asyncio.run(server._fake_reference_embedding("embedding_gemini", "hi"))
+        asyncio.run(server._fake_reference_embedding("embedding_gemini", "hi"))
+        asyncio.run(server._fake_reference_embedding("embedding_gemini", "hi"))
+    finally:
+        server.async_client = saved
+    assert client.ncert_content_gets == 1
+
+
+def test_get_embedding_fake_mode_on_topic_returns_real_reference():
+    server.APP_ENV = "staging"
+    os.environ["FAKE_EMBEDDINGS"] = "true"
+    client = _NcertRefClient(vector=[0.4] * 1536)
+    saved_async_client, saved_openai = server.async_client, server.openai_async_client
+    server.async_client = client
+    server.openai_async_client = None  # AttributeError if the fake branch skips through
+    try:
+        embedding = asyncio.run(server.get_embedding("what is osmosis"))
+    finally:
+        server.async_client, server.openai_async_client = saved_async_client, saved_openai
+    assert embedding == client.vector
+
+
+def test_get_embedding_fake_mode_off_topic_returns_noise_not_reference():
+    server.APP_ENV = "staging"
+    os.environ["FAKE_EMBEDDINGS"] = "true"
+    client = _NcertRefClient(vector=[0.4] * 1536)
+    saved_async_client, saved_openai = server.async_client, server.openai_async_client
+    server.async_client = client
+    server.openai_async_client = None
+    try:
+        embedding = asyncio.run(server.get_embedding("who won the last cricket world cup"))
+    finally:
+        server.async_client, server.openai_async_client = saved_async_client, saved_openai
+    assert embedding != client.vector
+    assert embedding == server._fake_noise_vector("who won the last cricket world cup", 1536)
 
 
 def test_get_embedding_fake_mode_skips_openai():
@@ -363,6 +491,23 @@ def test_get_embedding_fake_mode_skips_openai():
     finally:
         server.async_client = saved_async_client
     assert len(embedding) == 1536
+
+
+def test_loadtest_tool_question_pools_match_servers_own_off_topic_classifier():
+    """Cross-check against loadtest/loadtest.py's own QUESTIONS/OFFTOPIC_QUESTIONS pools: every
+    OFFTOPIC_QUESTIONS entry must trip server.py's _is_off_topic_pyq_query (the same classifier
+    _fake_deterministic_vector reads), and no QUESTIONS entry may -- otherwise the loadtest tool's
+    85/15 split wouldn't actually exercise FAKE_EMBEDDINGS' two modes the way it looks like it
+    does."""
+    import importlib.util
+    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "loadtest", "loadtest.py")
+    spec = importlib.util.spec_from_file_location("loadtest_script_xcheck", script_path)
+    lt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lt)
+    for q in lt.OFFTOPIC_QUESTIONS:
+        assert server._is_off_topic_pyq_query(q), f"not recognized as off-topic: {q!r}"
+    for q in lt.QUESTIONS:
+        assert not server._is_off_topic_pyq_query(q), f"wrongly recognized as off-topic: {q!r}"
 
 
 if __name__ == "__main__":

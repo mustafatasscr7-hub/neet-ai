@@ -170,5 +170,30 @@ def test_select_pool_reuses_accounts_when_short(capsys):
     assert "reusing accounts" in capsys.readouterr().err
 
 
+# ---------------------------------------------------------------- pick_question / off-topic ratio
+
+def test_pick_question_zero_ratio_always_on_topic():
+    for _ in range(200):
+        assert lt.pick_question(0.0) in lt.QUESTIONS
+
+
+def test_pick_question_full_ratio_always_off_topic():
+    for _ in range(200):
+        assert lt.pick_question(1.0) in lt.OFFTOPIC_QUESTIONS
+
+
+def test_pick_question_default_ratio_is_mostly_on_topic_but_sometimes_off_topic():
+    # Matches server.py's own FAKE_EMBEDDINGS off-topic classifier (_is_off_topic_pyq_query) --
+    # every OFFTOPIC_QUESTIONS entry must actually be recognized as off-topic by it, or the
+    # skip-gate this whole split exists to exercise would never fire for them on staging.
+    picks = [lt.pick_question(0.15) for _ in range(2000)]
+    off_topic_share = sum(1 for p in picks if p in lt.OFFTOPIC_QUESTIONS) / len(picks)
+    assert 0.08 < off_topic_share < 0.25  # ~15% with sampling slack, not 0% or 100%
+
+
+def test_offtopic_questions_contain_no_on_topic_text():
+    assert set(lt.OFFTOPIC_QUESTIONS).isdisjoint(set(lt.QUESTIONS))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -168,6 +168,32 @@ def test_timing_percentiles_and_snapshot_basic_shape():
     assert "nonexistent.step" not in snap
 
 
+# ---------- _ncert_search_calls_per_chat ----------
+
+def test_ncert_search_calls_per_chat_none_without_any_chat_requests():
+    server.APP_ENV = "staging"
+    assert server._ncert_search_calls_per_chat() is None
+    server._record_timing("chat.ncert_search", 0.01)  # a step with no chat.total yet
+    assert server._ncert_search_calls_per_chat() is None
+
+
+def test_ncert_search_calls_per_chat_averages_over_the_window():
+    server.APP_ENV = "staging"
+    for _ in range(4):
+        server._record_timing("chat.total", 1.0)
+    for _ in range(6):  # 1.5 ncert_search calls/request on average over these 4 requests
+        server._record_timing("chat.ncert_search", 0.02)
+    assert server._ncert_search_calls_per_chat() == 1.5
+
+
+def test_ncert_search_calls_per_chat_one_to_one_when_every_request_matches_once():
+    server.APP_ENV = "staging"
+    for _ in range(10):
+        server._record_timing("chat.total", 1.0)
+        server._record_timing("chat.ncert_search", 0.02)
+    assert server._ncert_search_calls_per_chat() == 1.0
+
+
 def test_record_timing_prunes_samples_older_than_the_window():
     server.APP_ENV = "staging"
     now = server.time.monotonic()
@@ -398,6 +424,7 @@ def test_loadtest_timing_200_with_correct_key_shape_and_no_secrets(timing_client
     assert body["env"] == "staging"
     assert "region" in body
     assert body["steps"]["chat.auth_check"]["n"] == 1
+    assert body["ncert_search_calls_per_chat"] is None  # no chat.ncert_search/chat.total samples seeded
     assert body["event_loop_lag_seconds"] is None or "p50" in body["event_loop_lag_seconds"]
     assert body["round_trip_seconds"]["redis"] == {"configured": False}
     supabase_rt = body["round_trip_seconds"]["supabase"]

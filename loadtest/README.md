@@ -86,6 +86,13 @@ python loadtest.py cleanup
   same re-sign-in `refresh-tokens` does by hand; (2) queries that stage's accounts' plans and
   refuses to start the stage -- with a clear message, not a silent bad result -- if more than
   `--max-non-pro-pct` (default 5%) of them are not on the `pro` plan.
+- `--off-topic-ratio` (default 0.15) is the fraction of questions drawn from a deliberately
+  off-topic pool (`OFFTOPIC_QUESTIONS` in loadtest.py) instead of the on-topic `QUESTIONS` pool --
+  matches real traffic's own on-topic/off-topic split, and the server's FAKE_EMBEDDINGS mode
+  reads the same classifier (`_is_off_topic_pyq_query`) to decide which of its two synthetic-
+  vector modes a question gets, so this ratio is what actually determines how often NCERT
+  retrieval takes its cheap single-match path (on-topic, matches a real row; off-topic, the gate
+  fires immediately) versus its expensive multi-variant fallback.
 - `cleanup` deletes exactly the accounts `setup` created (and their `active_sessions`,
   `usage_log` and `provider_usage_log` rows), then removes `.loadtest_users.json`. Run it after
   every test; run it again (it's a no-op without a state file) if you're ever unsure whether it
