@@ -4,7 +4,7 @@ from starlette.datastructures import MutableHeaders
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List, Dict, Union
-from collections import OrderedDict, Counter
+from collections import OrderedDict, Counter, defaultdict, deque
 from contextlib import asynccontextmanager
 import asyncio
 import contextvars
@@ -205,7 +205,12 @@ async def lifespan(app: FastAPI):
     # _repair_stuck_processed_pdfs's own docstring for why this matters beyond the Processed PDFs
     # list's own read-time "Interrupted" computation.
     _spawn_background(_repair_stuck_processed_pdfs())
+    # Staging-only diagnostic (see loadtest/README.md and GET /admin/loadtest-timing); the loop
+    # itself checks _timing_enabled() on every tick, so starting it unconditionally costs
+    # production nothing beyond one idle asyncio task sleeping 100ms at a time.
+    lag_monitor_task = asyncio.create_task(_event_loop_lag_monitor())
     yield
+    lag_monitor_task.cancel()
     geoip_task.cancel()
     keepalive_task.cancel()
     await async_client.aclose()
@@ -2121,7 +2126,8 @@ async def _rate_take_redis(limits) -> "str | None":
     for _, max_requests, window in limits:
         args.append(str(max_requests))
         args.append(str(window))
-    blocked = await _redis_rate_script(keys=keys, args=args, client=redis_client)
+    async with _timing_step("redis_rate_take"):
+        blocked = await _redis_rate_script(keys=keys, args=args, client=redis_client)
     return blocked[len(_REDIS_KEY_PREFIX):] if blocked else None
 
 async def _rate_take_async(limits) -> "str | None":
@@ -2155,6 +2161,131 @@ def _loadtest_bypass(request: Request) -> bool:
         return False
     return hmac.compare_digest(request.headers.get("X-Loadtest-Key", ""), key)
 
+# ---------- Staging-only step-timing instrumentation (loadtest diagnosis, see loadtest/README.md) ----------
+# Diagnoses where /chat, /session/heartbeat and /chats/sync actually spend their time under the
+# loadtest/ tool's concurrency. In-memory only, last 10 minutes, read back through GET
+# /admin/loadtest-timing (below /health/ready). Zero effect outside staging, and zero effect on
+# any OTHER endpoint that happens to share one of the timed helper functions (get_user_plan, etc.)
+# below: _timing_endpoint_var defaults to "" everywhere except inside the three endpoints that set
+# it at their own top, and every entry point here is a no-op whenever it's "".
+_TIMING_WINDOW_SECONDS = 600
+_timing_samples: "dict[str, deque]" = defaultdict(deque)
+_timing_endpoint_var: "contextvars.ContextVar[str]" = contextvars.ContextVar("_timing_endpoint", default="")
+
+def _timing_enabled() -> bool:
+    return APP_ENV == "staging"
+
+def _record_timing(step: str, elapsed: float):
+    if not _timing_enabled():
+        return
+    now = time.monotonic()
+    dq = _timing_samples[step]
+    dq.append((now, elapsed))
+    cutoff = now - _TIMING_WINDOW_SECONDS
+    while dq and dq[0][0] < cutoff:
+        dq.popleft()
+
+class _NullTimer:
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *exc):
+        return False
+
+_NULL_TIMER = _NullTimer()
+
+class _Timer:
+    __slots__ = ("step", "_start")
+    def __init__(self, step: str):
+        self.step = step
+    async def __aenter__(self):
+        self._start = time.monotonic()
+        return self
+    async def __aexit__(self, *exc):
+        _record_timing(self.step, time.monotonic() - self._start)
+        return False
+
+def _timing_step(step: str):
+    """Async context manager timing one named step under "<endpoint>.<step>", endpoint coming
+    from _timing_endpoint_var -- a true no-op (one context-var read, nothing else) unless called
+    from inside one of the three instrumented endpoints, on staging."""
+    endpoint = _timing_endpoint_var.get()
+    if not endpoint or not _timing_enabled():
+        return _NULL_TIMER
+    return _Timer(f"{endpoint}.{step}")
+
+def _timing_percentiles(step: str) -> "dict | None":
+    dq = _timing_samples.get(step)
+    if not dq:
+        return None
+    now = time.monotonic()
+    cutoff = now - _TIMING_WINDOW_SECONDS
+    values = sorted(v for t, v in dq if t >= cutoff)
+    if not values:
+        return None
+    def pct(p):
+        return round(values[min(len(values) - 1, int(len(values) * p))], 4)
+    return {"p50": pct(0.50), "p95": pct(0.95), "p99": pct(0.99), "max": round(values[-1], 4), "n": len(values)}
+
+def _timing_snapshot() -> dict:
+    return {step: _timing_percentiles(step) for step in sorted(_timing_samples) if _timing_percentiles(step)}
+
+# A 100ms-sleep loop that measures how much LATER than 100ms it actually wakes up -- real lag here
+# means something is hogging the event loop (a blocking call, or raw CPU work) long enough to delay
+# every other coroutine's own wakeup, which would explain slow responses even while Railway's
+# process-level CPU% looks low (one core pegged briefly, many times over, can still average low).
+_event_loop_lag_samples: "deque" = deque()
+
+async def _event_loop_lag_monitor():
+    interval = 0.1
+    while True:
+        start = time.monotonic()
+        await asyncio.sleep(interval)
+        if _timing_enabled():
+            lag = max(0.0, (time.monotonic() - start) - interval)
+            now = time.monotonic()
+            _event_loop_lag_samples.append((now, lag))
+            cutoff = now - _TIMING_WINDOW_SECONDS
+            while _event_loop_lag_samples and _event_loop_lag_samples[0][0] < cutoff:
+                _event_loop_lag_samples.popleft()
+
+def _event_loop_lag_percentiles() -> "dict | None":
+    if not _event_loop_lag_samples:
+        return None
+    now = time.monotonic()
+    cutoff = now - _TIMING_WINDOW_SECONDS
+    values = sorted(v for t, v in _event_loop_lag_samples if t >= cutoff)
+    if not values:
+        return None
+    def pct(p):
+        return round(values[min(len(values) - 1, int(len(values) * p))], 4)
+    return {"p50": pct(0.50), "p95": pct(0.95), "max": round(values[-1], 4), "n": len(values)}
+
+# Sets _timing_endpoint_var BEFORE FastAPI resolves this request's dependencies (auth check,
+# rate limiting), not inside the route body -- by the time a route body starts running, its
+# own Depends() calls have already executed, too late for _timing_step() inside them to see the
+# right endpoint name. Starlette spawns the actual route dispatch as a task from inside
+# call_next() (see BaseHTTPMiddleware.__call__), but that task copies ITS CURRENT context at
+# spawn time, which already has whatever this function set a moment earlier on the same
+# coroutine -- so the value set here does reach every Depends() and the route body, even though
+# they run in a separate task. /chat's own total/until-stream-start timing is recorded directly
+# by its streaming wrapper (see _timed_chat_stream below) instead of here, since call_next()
+# returns once headers are ready, well before a streamed body actually finishes sending.
+_TIMING_ENDPOINTS = {"/chat": "chat", "/session/heartbeat": "heartbeat", "/chats/sync": "sync"}
+_timing_request_start_var: "contextvars.ContextVar[float]" = contextvars.ContextVar("_timing_request_start", default=0.0)
+
+@app.middleware("http")
+async def _staging_timing_middleware(request: Request, call_next):
+    endpoint = _TIMING_ENDPOINTS.get(request.url.path) if _timing_enabled() else None
+    if not endpoint:
+        return await call_next(request)
+    start = time.monotonic()
+    _timing_endpoint_var.set(endpoint)
+    _timing_request_start_var.set(start)
+    response = await call_next(request)
+    if endpoint != "chat":
+        _record_timing(f"{endpoint}.total", time.monotonic() - start)
+    return response
+
 async def _rate_backstop(request: Request):
     if _loadtest_bypass(request):
         return
@@ -2187,14 +2318,18 @@ def rate_limit(max_requests: int, window_seconds: int, by: str = "device"):
             keys = _rate_limit_keys(request, max_requests, window_seconds, verified_user_id, by)
             if _loadtest_bypass(request):
                 keys = [k for k in keys if not k[0].startswith(("ip:", "g:"))]
-            if keys and await _rate_take_async(keys):
+            async with _timing_step("rate_limit"):
+                blocked = keys and await _rate_take_async(keys)
+            if blocked:
                 raise HTTPException(status_code=429, detail=RATE_LIMIT_DETAIL)
     else:
         async def dependency(request: Request, _: None = Depends(_rate_backstop)):
             keys = _rate_limit_keys(request, max_requests, window_seconds, "", by)
             if _loadtest_bypass(request):
                 keys = [k for k in keys if not k[0].startswith(("ip:", "g:"))]
-            if keys and await _rate_take_async(keys):
+            async with _timing_step("rate_limit"):
+                blocked = keys and await _rate_take_async(keys)
+            if blocked:
                 raise HTTPException(status_code=429, detail=RATE_LIMIT_DETAIL)
     dependency.rate_limit_spec = (max_requests, window_seconds, by)  # read by test_rate_limits.py
     return dependency
@@ -2407,10 +2542,11 @@ async def _get_verified_user_id(authorization: str = Header(None)) -> str:
     if not token:
         return ""
     try:
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/auth/v1/user",
-            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {token}"},
-        )
+        async with _timing_step("auth_check"):
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/auth/v1/user",
+                headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {token}"},
+            )
         if resp.status_code != 200:
             return ""
         data = resp.json()
@@ -2447,10 +2583,11 @@ async def get_user_plan(user_id: str) -> str:
     if not user_id:
         return "free"
     try:
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
-            params={"user_id": f"eq.{user_id}", "select": "plan", "limit": 1}
-        )
+        async with _timing_step("get_user_plan"):
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+                params={"user_id": f"eq.{user_id}", "select": "plan", "limit": 1}
+            )
         rows = resp.json()
         return rows[0]["plan"] if rows else "free"
     except Exception:
@@ -2782,10 +2919,11 @@ async def session_heartbeat(req: SessionHeartbeatRequest, request: Request, veri
         now = datetime.now(timezone.utc)
         active_cutoff = now - timedelta(minutes=DEVICE_SESSION_ACTIVE_WINDOW_MINUTES)
 
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/active_sessions", headers=ADMIN_HEADERS,
-            params={"user_id": f"eq.{req.user_id}", "select": "*"}
-        )
+        async with _timing_step("active_sessions_get"):
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/active_sessions", headers=ADMIN_HEADERS,
+                params={"user_id": f"eq.{req.user_id}", "select": "*"}
+            )
         rows = resp.json() if resp.status_code == 200 else []
         rows = await _expire_due_grace_periods(rows)
         existing = next((r for r in rows if r["device_id"] == req.device_id), None)
@@ -2803,11 +2941,12 @@ async def session_heartbeat(req: SessionHeartbeatRequest, request: Request, veri
             # unconditionally regardless of kick_grace_deadline -- the device being kicked never
             # saw a warning at all, it just silently flipped straight to "kicked" once the
             # deadline lapsed with zero advance notice.
-            await async_client.patch(
-                f"{SUPABASE_URL}/rest/v1/active_sessions", headers=ADMIN_HEADERS,
-                params={"id": f"eq.{existing['id']}"},
-                json={"last_active_at": now.isoformat(), "device_label": req.device_label or existing.get("device_label")}
-            )
+            async with _timing_step("active_sessions_patch"):
+                await async_client.patch(
+                    f"{SUPABASE_URL}/rest/v1/active_sessions", headers=ADMIN_HEADERS,
+                    params={"id": f"eq.{existing['id']}"},
+                    json={"last_active_at": now.isoformat(), "device_label": req.device_label or existing.get("device_label")}
+                )
             if existing.get("kick_grace_deadline"):
                 return {"status": "warning", "grace_period_ends_at": existing["kick_grace_deadline"], "plan": plan, "device_limit": limit}
             return {"status": "ok"}
@@ -2818,24 +2957,26 @@ async def session_heartbeat(req: SessionHeartbeatRequest, request: Request, veri
             # is concerned, it shouldn't inherit standing from the session that got kicked.
             # Location is re-resolved too -- a genuine relogin may well be from a different place.
             location = await _lookup_session_location(_client_ip(request))
-            patch_resp = await async_client.patch(
-                f"{SUPABASE_URL}/rest/v1/active_sessions",
-                headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
-                params={"id": f"eq.{existing['id']}"},
-                json={"kicked_at": None, "kick_grace_deadline": None, "created_at": now.isoformat(),
-                      "last_active_at": now.isoformat(), "device_label": req.device_label or existing.get("device_label"),
-                      "location": location}
-            )
+            async with _timing_step("active_sessions_relogin_patch"):
+                patch_resp = await async_client.patch(
+                    f"{SUPABASE_URL}/rest/v1/active_sessions",
+                    headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+                    params={"id": f"eq.{existing['id']}"},
+                    json={"kicked_at": None, "kick_grace_deadline": None, "created_at": now.isoformat(),
+                          "last_active_at": now.isoformat(), "device_label": req.device_label or existing.get("device_label"),
+                          "location": location}
+                )
             working_row = patch_resp.json()[0] if patch_resp.status_code == 200 else {"id": existing["id"], "device_id": req.device_id, "created_at": now.isoformat()}
         else:
             # Brand-new device for this user.
             location = await _lookup_session_location(_client_ip(request))
-            insert_resp = await async_client.post(
-                f"{SUPABASE_URL}/rest/v1/active_sessions",
-                headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
-                json={"user_id": req.user_id, "device_id": req.device_id, "device_label": req.device_label or "Unknown device",
-                      "location": location}
-            )
+            async with _timing_step("active_sessions_insert"):
+                insert_resp = await async_client.post(
+                    f"{SUPABASE_URL}/rest/v1/active_sessions",
+                    headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+                    json={"user_id": req.user_id, "device_id": req.device_id, "device_label": req.device_label or "Unknown device",
+                          "location": location}
+                )
             if insert_resp.status_code not in (200, 201):
                 return {"status": "ok"}
             working_row = insert_resp.json()[0]
@@ -2853,11 +2994,12 @@ async def session_heartbeat(req: SessionHeartbeatRequest, request: Request, veri
         oldest = active_others[0]
         if not oldest.get("kick_grace_deadline"):
             deadline = (now + timedelta(minutes=DEVICE_SESSION_GRACE_PERIOD_MINUTES)).isoformat()
-            await async_client.patch(
-                f"{SUPABASE_URL}/rest/v1/active_sessions", headers=ADMIN_HEADERS,
-                params={"id": f"eq.{oldest['id']}"},
-                json={"kick_grace_deadline": deadline}
-            )
+            async with _timing_step("active_sessions_grace_patch"):
+                await async_client.patch(
+                    f"{SUPABASE_URL}/rest/v1/active_sessions", headers=ADMIN_HEADERS,
+                    params={"id": f"eq.{oldest['id']}"},
+                    json={"kick_grace_deadline": deadline}
+                )
         # This request is from the NEW device that just logged in -- it isn't the one at risk,
         # so it never sees "warning" itself (that used to be the actual bug: this response goes
         # to whoever is CALLING right now, which is the new device, not oldest/old device this
@@ -2986,11 +3128,12 @@ async def _fetch_usage_rows(table: str, id_field: str, id_value: str):
     today = _ist_today()
     yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
     try:
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/{table}", headers=ADMIN_HEADERS,
-            params={id_field: f"eq.{id_value}", "usage_date": f"in.({yesterday},{today})",
-                    "select": "usage_date,tokens_used,limit_reached_at"}
-        )
+        async with _timing_step("check_free_cooldown"):
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/{table}", headers=ADMIN_HEADERS,
+                params={id_field: f"eq.{id_value}", "usage_date": f"in.({yesterday},{today})",
+                        "select": "usage_date,tokens_used,limit_reached_at"}
+            )
         return today, yesterday, {r["usage_date"]: r for r in resp.json()}
     except Exception as e:
         print(f"USAGE ROWS FETCH FAILED ({table}, {id_field}={id_value}): {e}", flush=True)
@@ -3048,10 +3191,11 @@ async def _check_plan_daily_limit(user_id: str, budget: int):
     usage_date row naturally appears the moment real midnight IST passes."""
     today = _ist_today()
     try:
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/usage_log", headers=ADMIN_HEADERS,
-            params={"user_id": f"eq.{user_id}", "usage_date": f"eq.{today}", "select": "tokens_used"}
-        )
+        async with _timing_step("check_daily_limit"):
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/usage_log", headers=ADMIN_HEADERS,
+                params={"user_id": f"eq.{user_id}", "usage_date": f"eq.{today}", "select": "tokens_used"}
+            )
         rows = resp.json()
     except Exception as e:
         # Fails open -- same principle as get_user_plan(): a transient DB error here should not
@@ -10854,7 +10998,8 @@ async def _is_duplicate_chat_request(request_id: str) -> bool:
             # SET NX EX: True (key didn't exist, now set) -> not a duplicate; None (key already
             # there) -> a duplicate. Same 60s TTL as the in-memory version, via EX so Redis itself
             # expires the key -- no sweep needed.
-            first_seen = await redis_client.set(_REDIS_DUP_PREFIX + request_id, "1", nx=True, ex=_CHAT_REQUEST_ID_TTL_SECONDS)
+            async with _timing_step("redis_dup_check"):
+                first_seen = await redis_client.set(_REDIS_DUP_PREFIX + request_id, "1", nx=True, ex=_CHAT_REQUEST_ID_TTL_SECONDS)
             _redis_on_success()
             return not first_seen
         except Exception as exc:
@@ -10938,6 +11083,26 @@ async def _log_safety_flag(category: str, text: str, user_id: str, ip: str, devi
     except Exception:
         pass
 
+# Staging-only diagnostic (see loadtest/README.md): records "chat.until_stream_start" (first
+# chunk) and "chat.total" (last chunk) against the request's real arrival time -- captured by
+# _staging_timing_middleware before auth/rate-limit/budget even ran, not just this handler
+# body's own start -- so these two numbers cover the whole request, not only the part after its
+# dependencies resolved. A true no-op off staging: both _timing_request_start_var.get() and the
+# _record_timing() writes below do nothing when _timing_enabled() is False.
+async def _timed_chat_stream(gen):
+    if not _timing_enabled():
+        async for chunk in gen:
+            yield chunk
+        return
+    start = _timing_request_start_var.get()
+    first = True
+    async for chunk in gen:
+        if first:
+            _record_timing("chat.until_stream_start", time.monotonic() - start)
+            first = False
+        yield chunk
+    _record_timing("chat.total", time.monotonic() - start)
+
 @app.post("/chat")
 async def chat(message: Message, request: Request, _: None = Depends(rate_limit(15, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
     if await _is_duplicate_chat_request(request.headers.get("X-Request-Id", "")):
@@ -10958,7 +11123,7 @@ async def chat(message: Message, request: Request, _: None = Depends(rate_limit(
     await validate_image_limits(message.images, message.user_id)
     chat_status_code = _leading_chat_status_code(message.text, message.history, message.images, message.pdf, message.pdf_history, message.image_history)
     return StreamingResponse(
-       _sanitize_stream_output(stream_response(message.text, message.history, message.images, message.pdf, message.answer_style, message.student_name, message.language, message.user_id, message.personalize, message.key_points, message.skip_cache, ip, message.running_summary, message.dropped_question, message.dropped_answer, message.pdf_history, message.pdf_name, message.pdf_ref, message.image_history)),
+       _timed_chat_stream(_sanitize_stream_output(stream_response(message.text, message.history, message.images, message.pdf, message.answer_style, message.student_name, message.language, message.user_id, message.personalize, message.key_points, message.skip_cache, ip, message.running_summary, message.dropped_question, message.dropped_answer, message.pdf_history, message.pdf_name, message.pdf_ref, message.image_history))),
         media_type="text/plain",
         headers={_CHAT_STATUS_HEADER: chat_status_code} if chat_status_code else None
     )
@@ -11187,10 +11352,11 @@ async def chats_sync(chat_id: Optional[str] = Query(None), if_none_match: Option
                       verified_user_id: str = Depends(_get_verified_user_id)):
     if not verified_user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    resp = await async_client.get(
-        f"{SUPABASE_URL}/rest/v1/chats", headers=ADMIN_HEADERS,
-        params={"user_id": f"eq.{verified_user_id}", "select": "id,updated_at", "order": "updated_at.desc"},
-    )
+    async with _timing_step("chats_get"):
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/chats", headers=ADMIN_HEADERS,
+            params={"user_id": f"eq.{verified_user_id}", "select": "id,updated_at", "order": "updated_at.desc"},
+        )
     rows = resp.json() if resp.status_code == 200 else []
     chat_count = len(rows)
     latest_updated_at = rows[0]["updated_at"] if rows else None
@@ -13214,6 +13380,70 @@ async def health_ready():
         content=json.dumps(payload),
         media_type="application/json",
     )
+
+# ---------- Staging-only loadtest diagnosis endpoint (see loadtest/README.md) ----------
+# Read-only, in-memory only (nothing here is written to any table), gated the same way the
+# loadtest/ tool's own per-IP rate-limit bypass is -- APP_ENV must be "staging" (404 everywhere
+# else, same as the endpoint not existing) AND the caller's X-Loadtest-Key header must match
+# LOADTEST_KEY (403 otherwise), reusing _loadtest_bypass's exact constant-time comparison.
+def _round_trip_percentiles(samples: list) -> dict:
+    if not samples:
+        return {"p50": None, "max": None, "n": 0}
+    values = sorted(samples)
+    def pct(p):
+        return round(values[min(len(values) - 1, int(len(values) * p))], 4)
+    return {"p50": pct(0.50), "max": round(values[-1], 4), "n": len(values)}
+
+async def _supabase_round_trip_samples(n: int) -> list:
+    # Same trivial, student-data-free table /health/ready itself pings -- see that endpoint's
+    # own comment for why neet_exam_dates specifically.
+    samples = []
+    for _ in range(n):
+        start = time.monotonic()
+        try:
+            await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/neet_exam_dates?select=year&limit=1",
+                headers=ADMIN_HEADERS, timeout=_HEALTH_READY_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            continue
+        samples.append(time.monotonic() - start)
+    return samples
+
+async def _redis_round_trip_samples(n: int) -> list:
+    if redis_client is None:
+        return []
+    samples = []
+    for _ in range(n):
+        start = time.monotonic()
+        try:
+            await redis_client.ping()
+        except Exception:
+            continue
+        samples.append(time.monotonic() - start)
+    return samples
+
+@app.get("/admin/loadtest-timing")
+async def admin_loadtest_timing(request: Request):
+    if APP_ENV != "staging":
+        raise HTTPException(status_code=404)
+    if not _loadtest_bypass(request):
+        raise HTTPException(status_code=403, detail="Invalid or missing X-Loadtest-Key")
+    supabase_samples = await _supabase_round_trip_samples(10)
+    redis_samples = await _redis_round_trip_samples(10)
+    redis_round_trip = {"configured": False} if redis_client is None else {
+        "configured": True, **_round_trip_percentiles(redis_samples)
+    }
+    return {
+        "env": APP_ENV,
+        "region": os.getenv("RAILWAY_REGION") or os.getenv("RAILWAY_REPLICA_REGION") or None,
+        "steps": _timing_snapshot(),
+        "event_loop_lag_seconds": _event_loop_lag_percentiles(),
+        "round_trip_seconds": {
+            "supabase": _round_trip_percentiles(supabase_samples),
+            "redis": redis_round_trip,
+        },
+    }
 
 # ---------- Admin: PYQ data management (admin-dashboard.html only, not linked from any student page) ----------
 
