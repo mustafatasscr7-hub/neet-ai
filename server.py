@@ -13722,6 +13722,26 @@ def _ncert_search_calls_per_chat() -> "float | None":
         return None
     return round(search_stats["n"] / total_stats["n"], 2)
 
+# The three timed endpoints (_TIMING_ENDPOINTS above) all route through get_user_plan() at least
+# once, and _timing_step("get_user_plan") inside it already buckets each call under
+# "<endpoint>.get_user_plan" via the same _timing_endpoint_var every other step here uses -- so
+# this is read-only surfacing of data _timing_snapshot() already has, not a new counter. Added so
+# a loadtest report can confirm "/chat calls it exactly once" directly, instead of eyeballing
+# steps["chat.get_user_plan"]["n"] against steps["chat.total"]["n"] by hand.
+def _get_user_plan_calls_per_endpoint() -> dict:
+    out = {}
+    for endpoint in _TIMING_ENDPOINTS.values():
+        calls = _timing_percentiles(f"{endpoint}.get_user_plan")
+        total = _timing_percentiles(f"{endpoint}.total")
+        calls_n = calls["n"] if calls else 0
+        total_n = total["n"] if total else 0
+        out[endpoint] = {
+            "calls": calls_n,
+            "requests": total_n,
+            "per_request": round(calls_n / total_n, 2) if total_n else None,
+        }
+    return out
+
 @app.get("/admin/loadtest-timing")
 async def admin_loadtest_timing(request: Request):
     if APP_ENV != "staging":
@@ -13738,6 +13758,7 @@ async def admin_loadtest_timing(request: Request):
         "region": os.getenv("RAILWAY_REGION") or os.getenv("RAILWAY_REPLICA_REGION") or None,
         "steps": _timing_snapshot(),
         "ncert_search_calls_per_chat": _ncert_search_calls_per_chat(),
+        "get_user_plan_calls_per_endpoint": _get_user_plan_calls_per_endpoint(),
         "event_loop_lag_seconds": _event_loop_lag_percentiles(),
         "round_trip_seconds": {
             "supabase": _round_trip_percentiles(supabase_samples),

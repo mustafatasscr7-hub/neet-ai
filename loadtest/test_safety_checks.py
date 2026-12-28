@@ -158,6 +158,23 @@ def test_non_pro_fraction_counts_missing_and_non_pro_plans_the_same_way():
     assert pct == 75.0
 
 
+# ---------------------------------------------------------------- setup --append
+
+def test_next_loadtest_email_index_empty_list_starts_at_zero():
+    assert lt._next_loadtest_email_index([]) == 0
+
+
+def test_next_loadtest_email_index_continues_after_the_highest_existing_one():
+    users = [{"email": "loadtest+0@example.invalid"}, {"email": "loadtest+49@example.invalid"},
+              {"email": "loadtest+12@example.invalid"}]
+    assert lt._next_loadtest_email_index(users) == 50
+
+
+def test_next_loadtest_email_index_ignores_non_matching_emails():
+    users = [{"email": "loadtest+5@example.invalid"}, {"email": "someone-else@example.com"}, {}]
+    assert lt._next_loadtest_email_index(users) == 6
+
+
 def test_select_pool_exact_count_uses_one_account_per_student():
     users = [{"id": str(i)} for i in range(5)]
     pool = lt.select_pool(users, 5)

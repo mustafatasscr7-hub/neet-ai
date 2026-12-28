@@ -194,6 +194,37 @@ def test_ncert_search_calls_per_chat_one_to_one_when_every_request_matches_once(
     assert server._ncert_search_calls_per_chat() == 1.0
 
 
+# ---------- _get_user_plan_calls_per_endpoint ----------
+
+def test_get_user_plan_calls_per_endpoint_all_zero_without_any_requests():
+    server.APP_ENV = "staging"
+    out = server._get_user_plan_calls_per_endpoint()
+    assert set(out) == {"chat", "heartbeat", "sync"}
+    for endpoint_stats in out.values():
+        assert endpoint_stats == {"calls": 0, "requests": 0, "per_request": None}
+
+
+def test_get_user_plan_calls_per_endpoint_flags_chat_calling_it_twice():
+    server.APP_ENV = "staging"
+    for _ in range(5):
+        server._record_timing("chat.total", 1.0)
+        server._record_timing("chat.get_user_plan", 0.1)
+        server._record_timing("chat.get_user_plan", 0.1)  # the known duplicate call, see get_user_plan's own call sites
+    assert server._get_user_plan_calls_per_endpoint()["chat"] == {"calls": 10, "requests": 5, "per_request": 2.0}
+
+
+def test_get_user_plan_calls_per_endpoint_tracks_heartbeat_and_sync_independently():
+    server.APP_ENV = "staging"
+    for _ in range(4):
+        server._record_timing("heartbeat.total", 0.5)
+        server._record_timing("heartbeat.get_user_plan", 0.1)
+    for _ in range(3):
+        server._record_timing("sync.total", 0.2)  # sync never calls get_user_plan today
+    out = server._get_user_plan_calls_per_endpoint()
+    assert out["heartbeat"] == {"calls": 4, "requests": 4, "per_request": 1.0}
+    assert out["sync"] == {"calls": 0, "requests": 3, "per_request": 0.0}
+
+
 def test_record_timing_prunes_samples_older_than_the_window():
     server.APP_ENV = "staging"
     now = server.time.monotonic()
@@ -425,6 +456,7 @@ def test_loadtest_timing_200_with_correct_key_shape_and_no_secrets(timing_client
     assert "region" in body
     assert body["steps"]["chat.auth_check"]["n"] == 1
     assert body["ncert_search_calls_per_chat"] is None  # no chat.ncert_search/chat.total samples seeded
+    assert set(body["get_user_plan_calls_per_endpoint"]) == {"chat", "heartbeat", "sync"}
     assert body["event_loop_lag_seconds"] is None or "p50" in body["event_loop_lag_seconds"]
     assert body["round_trip_seconds"]["redis"] == {"configured": False}
     supabase_rt = body["round_trip_seconds"]["supabase"]

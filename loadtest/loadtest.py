@@ -298,52 +298,83 @@ def _random_password() -> str:
     return "Lt-" + "".join(random.choices(string.ascii_letters + string.digits, k=24))
 
 
+_LOADTEST_EMAIL_RE = re.compile(r"^loadtest\+(\d+)@example\.invalid$")
+
+
+def _next_loadtest_email_index(users: list) -> int:
+    """One past the highest loadtest+N@example.invalid index already in `users` -- so a
+    setup --append run never reuses, and can never collide with, an existing account's email."""
+    indices = [int(m.group(1)) for u in users for m in [_LOADTEST_EMAIL_RE.match(u.get("email", ""))] if m]
+    return max(indices) + 1 if indices else 0
+
+
+async def _raise_users_to_pro(client: httpx.AsyncClient, target: str, admin_password: str, users: list):
+    for u in users:
+        try:
+            await client.post(f"{target}/admin/set-user-plan", headers={"X-Admin-Key": admin_password},
+                               json={"user_id": u["id"], "plan": "pro"})
+        except Exception as e:
+            print(f"  warning: could not raise plan for {u['id']}: {e}", file=sys.stderr)
+
+
 async def cmd_setup(args):
     supabase_url = require_staging_supabase_url()
     service_key = require_env("STAGING_SUPABASE_SERVICE_KEY")
     admin_password = os.environ.get("STAGING_ADMIN_PASSWORD", "")
     target = validate_target(args.target)
 
+    existing_users = []
+    start_index = 0
     if STATE_FILE.exists():
-        fail(f"{STATE_FILE.name} already exists -- run `cleanup` first, or remove it if you know it's stale")
+        if not args.append:
+            fail(f"{STATE_FILE.name} already exists -- run `cleanup` first, pass --append to add "
+                 f"{args.count} more accounts on top of the existing ones, or remove the file if "
+                 f"you know it's stale")
+        existing_users = json.loads(STATE_FILE.read_text())
+        start_index = _next_loadtest_email_index(existing_users)
+    elif args.append:
+        fail(f"--append given but {STATE_FILE.name} does not exist -- run setup without --append first")
 
     headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}", "Content-Type": "application/json"}
-    users = []
+    # Only the auth-user creation (an admin/service-role action, not subject to the password-grant
+    # rate limit below) happens in this loop -- sign-in is deferred to _refresh_user_tokens just
+    # below, which already signs a whole list of accounts in ONE AT A TIME (never concurrently)
+    # and retries any 429 in backed-off rounds. Reusing it here (instead of an inline sign-in
+    # right after each creation, as this used to do) means a fresh batch gets the exact same
+    # rate-limit handling refresh-tokens already relies on, instead of a second, untested copy of
+    # it -- and a user whose sign-in never succeeds is simply never added to `new_users` below,
+    # rather than silently creating an orphaned auth user with no corresponding account entry.
+    new_users = []
     async with httpx.AsyncClient(timeout=30) as client:
         await preflight_check(client, target)
         for i in range(args.count):
-            email = f"loadtest+{i}@example.invalid"
+            idx = start_index + i
+            email = f"loadtest+{idx}@example.invalid"
             password = _random_password()
             resp = await client.post(
                 f"{supabase_url}/auth/v1/admin/users", headers=headers,
                 json={"email": email, "password": password, "email_confirm": True},
             )
             if resp.status_code not in (200, 201):
-                print(f"  user {i}: FAILED to create (status {resp.status_code})", file=sys.stderr)
+                print(f"  user {idx}: FAILED to create (status {resp.status_code})", file=sys.stderr)
                 continue
             user_id = resp.json()["id"]
-            login = await client.post(
-                f"{supabase_url}/auth/v1/token?grant_type=password", headers=headers,
-                json={"email": email, "password": password},
-            )
-            if login.status_code != 200:
-                print(f"  user {i}: created but sign-in FAILED (status {login.status_code})", file=sys.stderr)
-                continue
-            token = login.json()["access_token"]
-            if admin_password:
-                try:
-                    await client.post(
-                        f"{target}/admin/set-user-plan", headers={"X-Admin-Key": admin_password},
-                        json={"user_id": user_id, "plan": "pro"},
-                    )
-                except Exception as e:
-                    print(f"  user {i}: could not raise plan: {e}", file=sys.stderr)
-            users.append({"id": user_id, "email": email, "password": password, "token": token,
-                          "device_id": str(uuid.uuid4()),
-                          "signed_in_at": datetime.now(timezone.utc).isoformat()})
+            new_users.append({"id": user_id, "email": email, "password": password,
+                               "device_id": str(uuid.uuid4())})
             if (i + 1) % 25 == 0 or i + 1 == args.count:
                 print(f"  created {i + 1}/{args.count}")
 
+        print(f"  signing in {len(new_users)} new account(s) (one at a time, backing off on Supabase's own rate limit)...")
+        refreshed, failed_ids = await _refresh_user_tokens(new_users, supabase_url, service_key)
+        failed_ids = set(failed_ids)
+        if failed_ids:
+            print(f"  {len(failed_ids)} new account(s) never signed in -- dropped, not saved", file=sys.stderr)
+        new_users = [u for u in new_users if u["id"] not in failed_ids]
+
+        if admin_password:
+            await _raise_users_to_pro(client, target, admin_password, new_users)
+
+    users = existing_users + new_users
     STATE_FILE.write_text(json.dumps(users, indent=2))
     try:
         os.chmod(STATE_FILE, 0o600)
@@ -351,7 +382,8 @@ async def cmd_setup(args):
         pass  # best-effort on platforms without POSIX permission bits (e.g. Windows)
     plan_note = "raised to 'pro' (950,000 tokens/day)" if admin_password else \
         "left at the default plan -- set STAGING_ADMIN_PASSWORD to raise it so accounts don't hit the free daily cap mid-run"
-    print(f"\nCreated {len(users)}/{args.count} test accounts, plan {plan_note}.")
+    verb = "Added" if args.append else "Created"
+    print(f"\n{verb} {len(new_users)}/{args.count} test accounts (total now {len(users)}), plan {plan_note}.")
     print(f"Saved to {STATE_FILE} -- keep this file out of git (it holds real session tokens).")
 
 
@@ -833,6 +865,9 @@ def build_parser():
     p_setup = sub.add_parser("setup", help="create N test accounts on staging")
     p_setup.add_argument("--count", type=int, required=True)
     p_setup.add_argument("--target", default=DEFAULT_TARGET)
+    p_setup.add_argument("--append", action="store_true",
+                          help="add --count new accounts on top of the existing state file instead "
+                               "of refusing when one already exists; never touches the accounts already there")
 
     sub.add_parser("seed-ncert", help="insert ~8 dummy LOADTEST-marked ncert_content rows so "
                                        "FAKE_EMBEDDINGS' on-topic path has something real to match")
