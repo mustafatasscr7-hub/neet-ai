@@ -2153,11 +2153,12 @@ async def _check_otp_limits(phone: str, ip: str):
 
 # Supabase's newer "sb_secret_..." key format (unlike the legacy service_role JWT it will
 # eventually replace) is rejected outright if it is ever sent as Authorization: Bearer -- apikey
-# alone is both necessary and sufficient for service-role access to REST/Storage/RPC, so every
-# server-side call authenticated with SUPABASE_SERVICE_KEY goes through this one helper instead
-# of building its own header dict, to keep that one fact true everywhere at once. This has no
-# effect on a USER's own "Authorization: Bearer <their access token>" headers elsewhere in this
-# file -- those are a completely different credential and are untouched by this.
+# alone is both necessary and sufficient for service-role access to REST/RPC, so every REST/RPC
+# call authenticated with SUPABASE_SERVICE_KEY goes through this one helper instead of building
+# its own header dict, to keep that one fact true everywhere at once. This has no effect on a
+# USER's own "Authorization: Bearer <their access token>" headers elsewhere in this file -- those
+# are a completely different credential and are untouched by this. Storage is NOT the same API --
+# see storage_headers() just below, which this one used to claim (wrongly) also covered Storage.
 def service_headers(extra: Optional[dict] = None) -> dict:
     headers = {"apikey": SUPABASE_SERVICE_KEY, "Content-Type": "application/json"}
     if extra:
@@ -2165,6 +2166,28 @@ def service_headers(extra: Optional[dict] = None) -> dict:
     return headers
 
 ADMIN_HEADERS = service_headers()
+
+# Unlike REST/RPC above, Supabase's Storage API 400s with "headers must have required property
+# 'authorization'" if the Authorization header is absent, confirmed directly against this
+# project -- apikey alone, sufficient everywhere else, is not enough here. Storage does accept
+# the service key sent this way (it does not try to decode it as a JWT the way Edge Functions'
+# verify_jwt platform check does, which is the specific thing the "rejected outright" warning
+# above is actually about), so this is the one deliberate place in this codebase that puts
+# SUPABASE_SERVICE_KEY into an Authorization: Bearer header -- every Storage call (`/storage/v1/
+# ...`) must go through this helper instead of ADMIN_HEADERS/service_headers(), which 400 there.
+# test_no_service_key_bearer.py allows exactly this one construction (see its ALLOWLIST) and
+# still flags any other.
+def storage_headers(extra: Optional[dict] = None) -> dict:
+    headers = {
+        "apikey": SUPABASE_SERVICE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",  # storage-api-requires-this-header
+        "Content-Type": "application/json",
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+STORAGE_HEADERS = storage_headers()
 
 # Same reasoning as service_headers() above, for the anon-equivalent SUPABASE_KEY: Supabase's
 # newer "sb_publishable_..." key format is not a JWT and is rejected if ever sent as
@@ -6622,7 +6645,7 @@ async def _fetch_chat_upload_pdf_bytes(ref: str, user_id: str) -> Optional[bytes
     if not path or not path.endswith(".pdf"):
         return None
     async def _get():
-        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=ADMIN_HEADERS, timeout=30)
+        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=STORAGE_HEADERS, timeout=30)
         resp.raise_for_status()
         return resp.content
     try:
@@ -6781,7 +6804,7 @@ async def _fetch_chat_upload_image_bytes(ref: str, user_id: str) -> Optional[tup
     if not path or path.endswith(".pdf") or ".thumb." in path:
         return None
     async def _get():
-        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=ADMIN_HEADERS, timeout=30)
+        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=STORAGE_HEADERS, timeout=30)
         resp.raise_for_status()
         return resp
     try:
@@ -8014,10 +8037,15 @@ _EMOJI_RE = re.compile(
     "]+"
 )
 
+_EM_DASH_RE = re.compile(r"[ \t]*—[ \t]*")
+
 def _clean_plain_text(s: str) -> str:
     """Em dash -> spaced hyphen, emoji stripped. Only ever applied to text already confirmed to
-    be OUTSIDE a code fence, inline code span, or math delimiter -- see _sanitize_text_scan."""
-    return _EMOJI_RE.sub("", s.replace("—", " - "))
+    be OUTSIDE a code fence, inline code span, or math delimiter -- see _sanitize_text_scan.
+    Consumes any horizontal whitespace already touching the dash before inserting exactly one
+    space on each side -- a plain s.replace(chr(0x2014), " - ") doubled up to "word  -  word"
+    whenever the source (the normal case) already had a space on each side of the em dash."""
+    return _EMOJI_RE.sub("", _EM_DASH_RE.sub(" - ", s))
 
 _CODE_MATH_MARKER_RE = re.compile(r"```|\$\$|\$|`")
 _MARKER_OPEN_STATE = {"```": "fence", "`": "inline_code", "$$": "display_math", "$": "inline_math"}
@@ -8718,7 +8746,7 @@ async def _refetch_images_as_attachments(refs: list, user_id: str) -> list:
         path = _chat_upload_path(ref, user_id)
         if not path or path.endswith(".pdf"):
             continue
-        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=ADMIN_HEADERS, timeout=30)
+        resp = await async_client.get(f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", headers=STORAGE_HEADERS, timeout=30)
         resp.raise_for_status()
         mime = resp.headers.get("content-type", "image/png").split(";")[0].strip()
         attachments.append(_RefetchedImageAttachment(base64.b64encode(resp.content).decode("ascii"), mime))
@@ -17049,16 +17077,10 @@ async def admin_pyq_diagram_upload(body: DiagramUploadRequest, _: None = Depends
     import uuid
     path = f"{uuid.uuid4().hex}.{ext}"
     try:
-        # apikey alone 400s on Supabase's Storage API ("headers must have required property
-        # 'authorization'"), confirmed directly against this project -- service_headers() (used
-        # for the rest of this codebase's Storage calls, including chat uploads) never sets it.
-        # Added here, scoped to just this endpoint, since it's what this change needs to actually
-        # work; the same gap elsewhere is a separate, broader fix not made as part of this one.
         response = http_requests.post(
             f"{SUPABASE_URL}/storage/v1/object/Q-Daigrams-BIO/{path}",
-            headers=service_headers({
+            headers=storage_headers({
                 "Content-Type": best_content_type or body.media_type,
-                "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
                 "cache-control": DIAGRAM_CACHE_CONTROL,
             }),
             data=file_bytes
@@ -17090,13 +17112,10 @@ async def admin_diagram_upload(body: DiagramUploadRequest, _: None = Depends(ver
     import uuid
     path = f"{uuid.uuid4().hex}.{ext}"
     try:
-        # See /admin/pyq-diagram-upload's identical comment on the added Authorization header --
-        # same Storage API requirement, same bucket-agnostic gap, fixed the same way here.
         response = http_requests.post(
             f"{SUPABASE_URL}/storage/v1/object/{DIAGRAMS_BUCKET}/{path}",
-            headers=service_headers({
+            headers=storage_headers({
                 "Content-Type": best_content_type or body.media_type,
-                "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
                 "cache-control": DIAGRAM_CACHE_CONTROL,
             }),
             data=file_bytes
@@ -17201,7 +17220,7 @@ async def _sign_chat_upload_paths(paths) -> Dict[str, tuple]:
             missing.append(path)
     for i in range(0, len(missing), CHAT_UPLOAD_SIGN_MAX_REFS):
         resp = await async_client.post(
-            f"{SUPABASE_URL}/storage/v1/object/sign/{CHAT_UPLOADS_BUCKET}", headers=ADMIN_HEADERS, timeout=15,
+            f"{SUPABASE_URL}/storage/v1/object/sign/{CHAT_UPLOADS_BUCKET}", headers=STORAGE_HEADERS, timeout=15,
             json={"expiresIn": CHAT_UPLOAD_URL_TTL_SECONDS, "paths": missing[i:i + CHAT_UPLOAD_SIGN_MAX_REFS]}
         )
         if resp.status_code >= 400:
@@ -17269,7 +17288,7 @@ async def _cleanup_deleted_chat_uploads(user_id: str, deleted_messages: list) ->
         # Batched, same 100-per-call shape as /account/delete's own storage cleanup below.
         for i in range(0, len(to_delete), 100):
             resp = await async_client.request(
-                "DELETE", f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}", headers=ADMIN_HEADERS, timeout=30,
+                "DELETE", f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}", headers=STORAGE_HEADERS, timeout=30,
                 json={"prefixes": to_delete[i:i + 100]}
             )
             if resp.status_code >= 400:
@@ -17285,7 +17304,7 @@ async def _store_chat_upload(path: str, file_bytes: bytes, media_type: str) -> d
     which only read `url` (they save it, so it works for CHAT_UPLOAD_URL_TTL_SECONDS)."""
     response = await async_client.post(
         f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", timeout=60,
-        headers={**ADMIN_HEADERS, "Content-Type": media_type, "cache-control": f"max-age={CHAT_UPLOAD_URL_TTL_SECONDS}"},
+        headers={**STORAGE_HEADERS, "Content-Type": media_type, "cache-control": f"max-age={CHAT_UPLOAD_URL_TTL_SECONDS}"},
         content=file_bytes
     )
     if response.status_code >= 400:
@@ -17676,7 +17695,7 @@ async def _account_list_storage_folder(bucket: str, folder: str) -> set:
     paths, offset = set(), 0
     while True:
         resp = await async_client.post(
-            f"{SUPABASE_URL}/storage/v1/object/list/{bucket}", headers=ADMIN_HEADERS, timeout=30,
+            f"{SUPABASE_URL}/storage/v1/object/list/{bucket}", headers=STORAGE_HEADERS, timeout=30,
             json={"prefix": folder, "limit": 1000, "offset": offset}
         )
         if resp.status_code >= 400:
@@ -17751,7 +17770,7 @@ async def account_delete(body: AccountDeleteRequest, _: None = Depends(rate_limi
             upload_paths = sorted(bucket_paths)
             for i in range(0, len(upload_paths), 100):
                 resp = await async_client.request(
-                    "DELETE", f"{SUPABASE_URL}/storage/v1/object/{bucket}", headers=ADMIN_HEADERS, timeout=30,
+                    "DELETE", f"{SUPABASE_URL}/storage/v1/object/{bucket}", headers=STORAGE_HEADERS, timeout=30,
                     json={"prefixes": upload_paths[i:i + 100]}
                 )
                 if resp.status_code >= 400:
@@ -18137,7 +18156,7 @@ async def admin_diagram_delete(diagram_id: int, _: None = Depends(verify_admin))
             # removing the DB row, since an orphaned storage object is harmless either way.
             await async_client.delete(
                 f"{SUPABASE_URL}/storage/v1/object/{DIAGRAMS_BUCKET}/{storage_path}",
-                headers=ADMIN_HEADERS
+                headers=STORAGE_HEADERS
             )
         del_resp = await async_client.delete(
             f"{SUPABASE_URL}/rest/v1/diagrams",
@@ -18765,7 +18784,7 @@ async def _delete_unshared_mock_diagrams(rows: list):
             continue
         path = url[len(prefix):]
         try:
-            resp = await async_client.delete(f"{SUPABASE_URL}/storage/v1/object/Q-Daigrams-BIO/{path}", headers=ADMIN_HEADERS)
+            resp = await async_client.delete(f"{SUPABASE_URL}/storage/v1/object/Q-Daigrams-BIO/{path}", headers=STORAGE_HEADERS)
             if resp.status_code >= 400:
                 print(f"MOCK DELETE STORAGE CLEANUP FAILED ({path}): {resp.status_code}", flush=True)
         except Exception as e:
