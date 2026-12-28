@@ -199,7 +199,7 @@ def _run_stream_response_with_v2(v2_rows, question="What is Ohm's law?"):
     async def fake_stream(system, messages, user_id, ip, endpoint, billing_context=None, force_qwen=False, max_tokens=None):
         yield "VISUAL_INTENT: no\n\nAnswer:\n- Ohm's law: V = IR."
 
-    async def fake_tier(user_id):
+    async def fake_tier(user_id, plan=None):
         return None
 
     def fake_spawn(coro):

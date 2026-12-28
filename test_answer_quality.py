@@ -84,7 +84,7 @@ class Harness:
             h.systems.append(system)
             yield h.model_outputs.pop(0)
 
-        async def fake_tier(user_id):
+        async def fake_tier(user_id, plan=None):
             return None
 
         def fake_spawn(coro):

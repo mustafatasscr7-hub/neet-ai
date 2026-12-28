@@ -75,7 +75,7 @@ class Harness:
             h.messages.append(messages)
             yield h.model_output
 
-        async def fake_tier(user_id):
+        async def fake_tier(user_id, plan=None):
             return None
 
         def fake_spawn(coro):

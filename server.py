@@ -3441,7 +3441,7 @@ async def _log_max_usage_alert(user_id: str, tokens_used: int, tier: str, action
     except Exception as e:
         print(f"MAX USAGE ALERT LOG FAILED: {e}", flush=True)
 
-async def check_max_usage_tier(user_id: str) -> "str | None":
+async def check_max_usage_tier(user_id: str, plan: "str | None" = None) -> "str | None":
     """Max plan only (returns None immediately for any other plan) -- silent breakeven backstop.
     NEVER blocks, NEVER shown to the student in any form. This used to be a two-tier escalation
     (a "soft zone" starting at the same number that's now MAX_DAILY_TOKEN_CAP, logged for manual
@@ -3455,8 +3455,11 @@ async def check_max_usage_tier(user_id: str) -> "str | None":
     of today's text-doubt calls, though there shouldn't be any more once blocked) onto Qwen-Flash
     -- cheap, flat-rate, no peak surcharge -- instead of the normal peak/off-peak DeepSeek routing.
     Image/PDF doubts are never affected: Gemini is the only vision-capable model available, so
-    there is no cheaper substitute to downgrade to."""
-    plan = await get_user_plan(user_id)
+    there is no cheaper substitute to downgrade to. `plan`, when given, is this same user's plan
+    already fetched by the caller this request -- skips a second get_user_plan DB round trip
+    instead of re-fetching what enforce_daily_budget just looked up a moment earlier."""
+    if plan is None:
+        plan = await get_user_plan(user_id)
     if plan != "max":
         return None
     today = _ist_today()
@@ -3478,9 +3481,10 @@ async def check_max_usage_tier(user_id: str) -> "str | None":
         return "breakeven"
     return None
 
-async def enforce_daily_budget(user_id: str, ip: str = ""):
+async def enforce_daily_budget(user_id: str, ip: str = "", plan: "str | None" = None):
     if user_id:
-        plan = await get_user_plan(user_id)
+        if plan is None:
+            plan = await get_user_plan(user_id)
         if plan == "pro":
             await _check_plan_daily_limit(user_id, DAILY_TOKEN_LIMIT_PRO)
         elif plan == "max":
@@ -9643,7 +9647,7 @@ def _neutralize_ref_data_tags(s: str) -> str:
         return s
     return _REF_DATA_TAG_RE.sub(lambda m: m.group(0).replace('<', '').replace('>', ''), s)
 
-async def stream_response(text: str, history: list = [], images: list = [], pdf: str = None, answer_style: str = "detailed", student_name: str = "", language: str = "en", user_id: str = "", personalize: bool = True, key_points: bool = True, skip_cache: bool = False, ip: str = "", running_summary: str = "", dropped_question: str = "", dropped_answer: str = "", pdf_history: list = [], pdf_name: str = "", pdf_ref: str = None, image_history: list = []):
+async def stream_response(text: str, history: list = [], images: list = [], pdf: str = None, answer_style: str = "detailed", student_name: str = "", language: str = "en", user_id: str = "", personalize: bool = True, key_points: bool = True, skip_cache: bool = False, ip: str = "", running_summary: str = "", dropped_question: str = "", dropped_answer: str = "", pdf_history: list = [], pdf_name: str = "", pdf_ref: str = None, image_history: list = [], known_plan: "str | None" = None):
     # Captured as the very first statement, before any other local variable exists, so this is
     # exactly the set of arguments THIS call received, by name. Used below so the image-correction
     # redirect forwards every one of them -- including any parameter added to the signature later
@@ -10250,7 +10254,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # for the full soft-zone/breakeven logic. force_qwen only affects TEXT doubts: there's
             # no cheaper substitute for Gemini on image/PDF doubts, so those are never touched.
             async with _timing_step("check_max_usage_tier"):
-                max_tier = await check_max_usage_tier(user_id)
+                max_tier = await check_max_usage_tier(user_id, plan=known_plan)
             force_qwen = max_tier == "breakeven"
             print(f"MODEL SELECTED: {'qwen-flash (Max breakeven downgrade)' if force_qwen else ('qwen-flash (DeepSeek peak-hour fallback)' if is_peak else DEEPSEEK_MODEL)}", flush=True)
             sys.stdout.flush()
@@ -11337,12 +11341,16 @@ async def chat(message: Message, request: Request, _: None = Depends(rate_limit(
     # identity. "" correctly falls through to the existing guest path, unchanged.
     message.user_id = verified_user_id
     validate_doubt_length(message.text)
-    await enforce_daily_budget(message.user_id, ip)
+    # Fetched once here and threaded into both enforce_daily_budget and stream_response (which
+    # threads it into check_max_usage_tier) so a single /chat request makes one get_user_plan
+    # DB round trip instead of two.
+    plan = await get_user_plan(message.user_id)
+    await enforce_daily_budget(message.user_id, ip, plan=plan)
     await validate_pdf_limits(message.pdf, message.user_id)
     await validate_image_limits(message.images, message.user_id)
     chat_status_code = _leading_chat_status_code(message.text, message.history, message.images, message.pdf, message.pdf_history, message.image_history)
     return StreamingResponse(
-       _timed_chat_stream(_sanitize_stream_output(stream_response(message.text, message.history, message.images, message.pdf, message.answer_style, message.student_name, message.language, message.user_id, message.personalize, message.key_points, message.skip_cache, ip, message.running_summary, message.dropped_question, message.dropped_answer, message.pdf_history, message.pdf_name, message.pdf_ref, message.image_history))),
+       _timed_chat_stream(_sanitize_stream_output(stream_response(message.text, message.history, message.images, message.pdf, message.answer_style, message.student_name, message.language, message.user_id, message.personalize, message.key_points, message.skip_cache, ip, message.running_summary, message.dropped_question, message.dropped_answer, message.pdf_history, message.pdf_name, message.pdf_ref, message.image_history, plan))),
         media_type="text/plain",
         headers={_CHAT_STATUS_HEADER: chat_status_code} if chat_status_code else None
     )

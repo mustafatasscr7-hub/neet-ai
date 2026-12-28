@@ -210,7 +210,7 @@ def test_attached_file_guard_reaches_gemini_media_system_prompt():
             return FakeResp(200, [])
         async def get(self, *a, **k):
             return FakeResp(200, [])
-    async def fake_tier(user_id):
+    async def fake_tier(user_id, plan=None):
         return None
     def fake_spawn(coro):
         coro.close()

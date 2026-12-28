@@ -253,7 +253,7 @@ def test_system_prompt_hash_unchanged():
     )
 
 
-async def fake_tier(user_id):
+async def fake_tier(user_id, plan=None):
     return None
 
 
