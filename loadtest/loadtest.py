@@ -233,28 +233,48 @@ def _save_users(users):
         pass  # best-effort on platforms without POSIX permission bits (e.g. Windows)
 
 
-async def _refresh_user_tokens(users, supabase_url, service_key):
+async def _refresh_user_tokens(users, supabase_url, service_key, max_rounds=6, cooldown_seconds=12.0):
     """Re-signs in every account already in `users` with its own stored password -- never
     creates an account. Mutates each dict's `token`/`signed_in_at` in place (so callers holding
-    a `pool` built from the same list of dicts, e.g. via select_pool, see the new token too)."""
+    a `pool` built from the same list of dicts, e.g. via select_pool, see the new token too).
+
+    Supabase's own auth token endpoint rate-limits password grants per project (observed: a
+    burst of ~12-20 succeed, the rest come back 429 over_request_rate_limit, refilling over
+    roughly a minute) -- signing in 50+ accounts back-to-back trips it. Only a 429 is retried,
+    in rounds with a cooldown between them; any other failure (e.g. the account no longer
+    exists) is left alone rather than burning a round on something a wait won't fix."""
     headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}", "Content-Type": "application/json"}
     refreshed = 0
-    failed = []
+    other_failed = []
+    pending = list(users)
     async with httpx.AsyncClient(timeout=30) as client:
-        for u in users:
-            try:
-                login = await client.post(
-                    f"{supabase_url}/auth/v1/token?grant_type=password", headers=headers,
-                    json={"email": u["email"], "password": u["password"]},
-                )
-                if login.status_code != 200:
-                    failed.append(u["id"])
+        for round_num in range(max_rounds):
+            if not pending:
+                break
+            still_pending = []
+            for u in pending:
+                try:
+                    login = await client.post(
+                        f"{supabase_url}/auth/v1/token?grant_type=password", headers=headers,
+                        json={"email": u["email"], "password": u["password"]},
+                    )
+                except Exception:
+                    still_pending.append(u)
                     continue
-                u["token"] = login.json()["access_token"]
-                u["signed_in_at"] = datetime.now(timezone.utc).isoformat()
-                refreshed += 1
-            except Exception:
-                failed.append(u["id"])
+                if login.status_code == 200:
+                    u["token"] = login.json()["access_token"]
+                    u["signed_in_at"] = datetime.now(timezone.utc).isoformat()
+                    refreshed += 1
+                elif login.status_code == 429:
+                    still_pending.append(u)
+                else:
+                    other_failed.append(u["id"])
+            pending = still_pending
+            if pending and round_num < max_rounds - 1:
+                print(f"    {len(pending)} sign-in(s) rate-limited by Supabase -- waiting {cooldown_seconds:.0f}s "
+                      f"before retrying (round {round_num + 2}/{max_rounds})...")
+                await asyncio.sleep(cooldown_seconds)
+    failed = other_failed + [u["id"] for u in pending]
     return refreshed, failed
 
 
