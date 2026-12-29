@@ -1510,6 +1510,22 @@ class SetUserPlanRequest(BaseModel):
     user_id: str
     plan: str  # "free", "pro", or "max"
 
+class AdminPlanSetRequest(BaseModel):
+    identifier: str  # email or user_id
+    plan: str  # "free", "pro", or "max"
+    # For "free", both are ignored (any end date is cleared). For "pro"/"max", give exactly one:
+    # duration_days counts today as day 1 (30 -> active today + the next 29 days), custom_end_date
+    # ("YYYY-MM-DD", an IST calendar date) sets an exact last active day, past or future -- a past
+    # date is allowed on purpose, so an admin can correct history or deliberately end a plan early.
+    duration_days: Optional[int] = None
+    custom_end_date: Optional[str] = None
+    note: Optional[str] = None  # e.g. a payment reference
+
+class AdminPlanExtendRequest(BaseModel):
+    identifier: str  # email or user_id
+    days: int = 30
+    note: Optional[str] = None
+
 class RegisterReferralRequest(BaseModel):
     referral_code: str
     referred_id: Optional[str] = None  # ignored -- older clients still send it; see /referral/register
@@ -2810,16 +2826,75 @@ async def _get_verified_identity(authorization: str = Header(None)) -> dict:
 # string get_user_plan itself returns is ever cached -- never daily usage counts or limits used,
 # which must stay live (see check_daily_limit/_fetch_usage_rows, untouched by this).
 #
-# user_plan has no expiry/end-date column (plan is set by hand via admin_set_user_plan, or later
-# by a real payment webhook -- see that function's own comment); there is nothing to clamp the TTL
-# against, so PLAN_CACHE_TTL_SECONDS is used as-is. If an expiring plan field is ever added, clamp
-# the ttl passed to _plan_cache_set to the seconds remaining until it, and skip caching altogether
-# for a plan that's already expired.
+# user_plan.plan_expires_at (add_plan_expires_at_and_plan_events.sql) is the plan's end date --
+# NULL means no end date, same as every account before this column existed. _resolve_plan_expiry
+# below clamps the ttl passed to _plan_cache_set to the seconds remaining until it, and treats an
+# already-past expiry as "free" without ever writing that back to the stored `plan` column itself
+# (see _resolve_plan_expiry's own comment for why).
 PLAN_CACHE_TTL_SECONDS = int(os.getenv("PLAN_CACHE_TTL_SECONDS", "120"))
 _PLAN_CACHE_KEY_PREFIX = "neet:plan:"
 _plan_cache_hits = 0
 _plan_cache_misses = 0
 _plan_cache_invalidations = 0
+
+# Logged once, not per-request, the first time a user_plan query 400s because plan_expires_at
+# doesn't exist yet -- the normal state on production until add_plan_expires_at_and_plan_events.sql
+# is applied there. Every caller that reads plan_expires_at falls back to the pre-migration,
+# plan-only shape when this happens, so an unmigrated database behaves exactly as it did before
+# this feature shipped: never crashes, never blocks a chat, never loses a paid plan.
+_plan_expires_column_missing_logged = False
+
+def _note_plan_expires_column_missing():
+    global _plan_expires_column_missing_logged
+    if not _plan_expires_column_missing_logged:
+        _plan_expires_column_missing_logged = True
+        print("PLAN_EXPIRES_AT COLUMN MISSING -- run add_plan_expires_at_and_plan_events.sql; "
+              "falling back to plan-only reads until it does", flush=True)
+
+def _parse_plan_expires_at(expires_at_raw) -> "datetime | None":
+    """Parses a user_plan.plan_expires_at value as PostgREST returns it. None for no end date,
+    or for anything that fails to parse (treated as "no end date" rather than raising -- a
+    malformed value here must never crash a chat)."""
+    if not expires_at_raw:
+        return None
+    try:
+        expires_at = datetime.fromisoformat(str(expires_at_raw).replace("Z", "+00:00"))
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        return expires_at
+    except (ValueError, TypeError):
+        return None
+
+def _plan_end_of_day_ist(end_date: date) -> datetime:
+    """The exact UTC instant a plan whose last active day is `end_date` (an IST calendar date)
+    actually lapses: the following midnight IST -- so a student keeps the full last day, never
+    loses part of it to a UTC-midnight cutover."""
+    return datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=IST)
+
+def _plan_last_active_date_ist(expires_at: datetime) -> date:
+    """Inverse of _plan_end_of_day_ist: the IST calendar date a plan last stays active on."""
+    return (expires_at.astimezone(IST) - timedelta(seconds=1)).date()
+
+def _resolve_plan_expiry(plan: str, expires_at_raw) -> "tuple[str, int]":
+    """Returns (effective_plan, cache_ttl_seconds) for a plan row's plan + plan_expires_at.
+    No end date (None/unparseable) -> the plan is returned unchanged, cached for the normal TTL --
+    a paid plan with no expiry never lapses on its own, exactly as before this feature existed.
+    An end date in the past -> effective plan is "free" (the stored `plan` column itself is left
+    untouched -- there is still no payment webhook or expiry job to flip it back, see
+    admin_set_user_plan's own comment); cached for the normal TTL since nothing about an
+    already-expired plan is about to change on its own. An end date still in the future -> the
+    real plan, cached for however many seconds remain until it ends (capped at the normal TTL) so
+    the cache entry itself expires right when the plan does, instead of serving a stale
+    "still active" answer for up to PLAN_CACHE_TTL_SECONDS past the real cutoff."""
+    expires_at = _parse_plan_expires_at(expires_at_raw)
+    if expires_at is None:
+        return plan, PLAN_CACHE_TTL_SECONDS
+    now = datetime.now(timezone.utc)
+    if expires_at <= now:
+        return "free", PLAN_CACHE_TTL_SECONDS
+    seconds_left = (expires_at - now).total_seconds()
+    ttl = max(1, min(PLAN_CACHE_TTL_SECONDS, int(seconds_left)))
+    return plan, ttl
 
 async def _plan_cache_get(user_id: str) -> "str | None":
     """The cached plan string, or None on a cache miss, Redis being unset, or any Redis error --
@@ -2835,12 +2910,12 @@ async def _plan_cache_get(user_id: str) -> "str | None":
         _redis_on_failure(exc)
         return None
 
-async def _plan_cache_set(user_id: str, plan: str):
+async def _plan_cache_set(user_id: str, plan: str, ttl: int = PLAN_CACHE_TTL_SECONDS):
     now = time.monotonic()
     if not _redis_available(now):
         return
     try:
-        await redis_client.set(_PLAN_CACHE_KEY_PREFIX + user_id, plan, ex=PLAN_CACHE_TTL_SECONDS)
+        await redis_client.set(_PLAN_CACHE_KEY_PREFIX + user_id, plan, ex=ttl)
         _redis_on_success()
     except Exception as exc:
         _redis_on_failure(exc)
@@ -2848,12 +2923,13 @@ async def _plan_cache_set(user_id: str, plan: str):
 async def invalidate_plan_cache(user_id: str):
     """The one shared invalidation point -- call this after ANY write that changes what
     get_user_plan returns for this user, immediately after that write succeeds. Today that's
-    admin_set_user_plan (every plan change in this codebase goes through it -- see its own
+    _apply_plan_change (every plan/expiry change in this codebase goes through it -- see its own
     comment on why: no payment webhook, trial system or expiry job exists yet) and account
     deletion. The TTL above would eventually self-correct on its own, but a plan change (e.g. a
     student upgrading to Pro) must be visible to /chat's own budget/model routing immediately,
     not up to PLAN_CACHE_TTL_SECONDS later. Also clears the Planner's own older, separate 60s
-    in-memory plan cache (_todo_plan_cache) so the two never disagree."""
+    in-memory plan cache (_todo_plan_cache), and _fetch_plan_row_cached's own raw-row cache for
+    GET /plan/status, so none of the three ever disagree."""
     global _plan_cache_invalidations
     _todo_plan_cache_invalidate(user_id)
     now = time.monotonic()
@@ -2861,6 +2937,7 @@ async def invalidate_plan_cache(user_id: str):
         return
     try:
         await redis_client.delete(_PLAN_CACHE_KEY_PREFIX + user_id)
+        await redis_client.delete(_PLAN_ROW_CACHE_KEY_PREFIX + user_id)
         _redis_on_success()
         _plan_cache_invalidations += 1
     except Exception as exc:
@@ -2879,14 +2956,108 @@ async def get_user_plan(user_id: str) -> str:
         async with _timing_step("get_user_plan"):
             resp = await async_client.get(
                 f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
-                params={"user_id": f"eq.{user_id}", "select": "plan", "limit": 1}
+                params={"user_id": f"eq.{user_id}", "select": "plan,plan_expires_at", "limit": 1}
             )
+        if resp.status_code >= 400:
+            # plan_expires_at doesn't exist yet (production before the migration runs) -- fall
+            # back to the original plan-only query so an unmigrated database behaves exactly as
+            # it did before this feature shipped.
+            _note_plan_expires_column_missing()
+            async with _timing_step("get_user_plan"):
+                resp = await async_client.get(
+                    f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+                    params={"user_id": f"eq.{user_id}", "select": "plan", "limit": 1}
+                )
+            rows = resp.json()
+            plan = rows[0]["plan"] if rows else "free"
+            await _plan_cache_set(user_id, plan, PLAN_CACHE_TTL_SECONDS)
+            return plan
         rows = resp.json()
-        plan = rows[0]["plan"] if rows else "free"
+        plan = (rows[0]["plan"] if rows else "free") or "free"
+        expires_at_raw = rows[0].get("plan_expires_at") if rows else None
     except Exception:
         return "free"
-    await _plan_cache_set(user_id, plan)
-    return plan
+    effective_plan, ttl = _resolve_plan_expiry(plan, expires_at_raw)
+    await _plan_cache_set(user_id, effective_plan, ttl)
+    return effective_plan
+
+async def _fetch_plan_row(user_id: str, select_extra: str = "") -> dict:
+    """A direct (uncached) read of this user's user_plan row, for the admin plan endpoints and
+    GET /plan/status below -- unlike get_user_plan, callers here need the real stored plan and
+    raw plan_expires_at, not just the effective plan string. Tolerant of plan_expires_at not
+    existing yet (see _note_plan_expires_column_missing): falls back to the pre-migration column
+    set and always returns plan_expires_at=None in that case. Never raises; a missing row, a
+    missing table, or any request failure all come back as the same {"plan": "free",
+    "plan_expires_at": None} shape every caller already has to handle for "no plan row yet".
+    select_extra appends columns only one caller needs (first_paid_at today)."""
+    extra = f",{select_extra}" if select_extra else ""
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+            params={"user_id": f"eq.{user_id}", "select": f"plan,plan_expires_at{extra}", "limit": 1}
+        )
+        if resp.status_code >= 400:
+            _note_plan_expires_column_missing()
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+                params={"user_id": f"eq.{user_id}", "select": f"plan{extra}", "limit": 1}
+            )
+            if resp.status_code >= 400:
+                return {"plan": "free", "plan_expires_at": None}
+            rows = resp.json()
+            row = dict(rows[0]) if rows else {}
+            row["plan"] = row.get("plan") or "free"
+            row["plan_expires_at"] = None
+            return row
+        rows = resp.json()
+        row = dict(rows[0]) if rows else {}
+        row["plan"] = row.get("plan") or "free"
+        row.setdefault("plan_expires_at", None)
+        return row
+    except Exception:
+        return {"plan": "free", "plan_expires_at": None}
+
+# Read-through cache for GET /plan/status only -- a separate key from get_user_plan's own cache
+# (that one holds just the effective plan string; this holds the raw row, since /plan/status
+# needs plan_expires_at itself too, not just the effective plan). Before this, chat.html's own
+# plan read was a direct, uncached browser->Supabase call; replacing it with a /plan/status call
+# that always hit Supabase again on every read (refreshUsageBanner runs after every doubt and on
+# every load) would have undone exactly the kind of per-request DB cost this codebase has
+# actively been cutting (see get_user_plan's own Redis cache, and perf/plan-cache-bg-logs). Admin
+# endpoints must NEVER use this: they need the live row, not one up to PLAN_CACHE_TTL_SECONDS
+# stale, so they call _fetch_plan_row directly.
+_PLAN_ROW_CACHE_KEY_PREFIX = "neet:planrow:"
+
+async def _plan_row_cache_get(user_id: str) -> "dict | None":
+    now = time.monotonic()
+    if not _redis_available(now):
+        return None
+    try:
+        value = await redis_client.get(_PLAN_ROW_CACHE_KEY_PREFIX + user_id)
+        _redis_on_success()
+        return json.loads(value) if value else None
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return None
+
+async def _plan_row_cache_set(user_id: str, row: dict, ttl: int):
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.set(_PLAN_ROW_CACHE_KEY_PREFIX + user_id, json.dumps(row), ex=ttl)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def _fetch_plan_row_cached(user_id: str) -> dict:
+    cached = await _plan_row_cache_get(user_id)
+    if cached is not None:
+        return cached
+    row = await _fetch_plan_row(user_id)
+    _, ttl = _resolve_plan_expiry(row.get("plan") or "free", row.get("plan_expires_at"))
+    await _plan_row_cache_set(user_id, row, ttl)
+    return row
 
 # PDF-attachment size/page limits per tier.
 PDF_LIMITS = {
@@ -14242,52 +14413,314 @@ async def _try_credit_referral_reward(referred_id: str):
         print(f"REFERRAL REWARD CREDIT ERROR: {e}", flush=True)
         return None
 
+# Best-effort audit row for a plan/expiry change -- plan_events may not exist yet on an
+# unmigrated database (see add_plan_expires_at_and_plan_events.sql); logged once per failure and
+# never raises, since losing an audit row is never worth failing the plan change itself.
+async def _write_plan_event(user_id: str, changed_by: str, action: str, old_plan: "str | None",
+                             new_plan: str, old_expires_at, new_expires_at, note: "str | None" = None):
+    try:
+        resp = await async_client.post(
+            f"{SUPABASE_URL}/rest/v1/plan_events", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+            json={
+                "user_id": user_id, "changed_by": changed_by, "action": action,
+                "old_plan": old_plan, "new_plan": new_plan,
+                "old_expires_at": old_expires_at, "new_expires_at": new_expires_at,
+                "note": note,
+            }
+        )
+        if resp.status_code >= 400:
+            print(f"PLAN EVENT WRITE FAILED (user_id={user_id} action={action}): {resp.status_code} {resp.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"PLAN EVENT WRITE ERROR (user_id={user_id} action={action}): {e}", flush=True)
+
 # Manual stand-in for what a Razorpay success webhook will do automatically later: flip
 # `plan` to "pro"/"max" on payment, back to "free" on cancellation/expiry. For now, set by hand.
-# Also the one place a referral reward can fire -- see the first_paid_at handling below -- so
-# whatever eventually replaces this with a real webhook inherits referral crediting for free as
-# long as it flows through this same function.
+# Shared by admin_set_user_plan (legacy, plan-only) and the date-aware /admin/plan/* endpoints
+# below, so every plan change gets the same first_paid_at/referral handling, the same plan_events
+# audit row, and the same cache invalidation, instead of each endpoint reimplementing its own
+# slightly different copy. touch_expires_at=False leaves plan_expires_at out of the PATCH
+# entirely -- admin_set_user_plan's contract: it has never known about end dates and must not
+# start clearing one a newer /admin/plan/* action set.
+async def _apply_plan_change(user_id: str, new_plan: str, new_expires_at: "datetime | None",
+                              touch_expires_at: bool, changed_by: str, action: str,
+                              note: "str | None" = None) -> dict:
+    existing_row = await _fetch_plan_row(user_id, select_extra="first_paid_at")
+    existing_plan = existing_row.get("plan") or "free"
+    existing_expires_at_raw = existing_row.get("plan_expires_at")
+    was_paid_before = existing_plan in ("pro", "max")
+    already_had_first_paid_at = bool(existing_row.get("first_paid_at"))
+    # The ONLY condition that counts as a genuine first purchase: moving INTO a paid plan from a
+    # non-paid state, AND this account has never been marked paid before. A student set
+    # pro -> free -> pro again must not re-trigger a reward or re-set this timestamp --
+    # first_paid_at is written exactly once per account, ever.
+    is_first_paid_transition = new_plan in ("pro", "max") and not was_paid_before and not already_had_first_paid_at
+
+    patch_body = {"user_id": user_id, "plan": new_plan, "updated_at": datetime.now(timezone.utc).isoformat()}
+    if touch_expires_at:
+        patch_body["plan_expires_at"] = new_expires_at.isoformat() if new_expires_at else None
+    if is_first_paid_transition:
+        patch_body["first_paid_at"] = datetime.now(timezone.utc).isoformat()
+
+    resp = await async_client.post(
+        f"{SUPABASE_URL}/rest/v1/user_plan",
+        headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"},
+        json=patch_body
+    )
+    if resp.status_code >= 400:
+        return {"error": resp.text}
+
+    await invalidate_plan_cache(user_id)
+    final_expires_at = (new_expires_at.isoformat() if new_expires_at else None) if touch_expires_at else existing_expires_at_raw
+    await _write_plan_event(user_id, changed_by, action, existing_plan, new_plan,
+                             existing_expires_at_raw, final_expires_at, note)
+
+    result = {"success": True}
+    if is_first_paid_transition:
+        referral_reward = await _try_credit_referral_reward(user_id)
+        if referral_reward:
+            result["referral_reward"] = referral_reward
+    return result
+
 @app.post("/admin/set-user-plan")
 async def admin_set_user_plan(req: SetUserPlanRequest, _: None = Depends(verify_admin)):
     if req.plan not in ("free", "pro", "max"):
         return {"error": "plan must be 'free', 'pro', or 'max'"}
     try:
-        existing_resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
-            params={"user_id": f"eq.{req.user_id}", "select": "plan,first_paid_at", "limit": 1}
+        return await _apply_plan_change(
+            req.user_id, req.plan, new_expires_at=None, touch_expires_at=False,
+            changed_by="admin", action="legacy_set_plan"
         )
-        existing_rows = existing_resp.json() if existing_resp.status_code == 200 else []
-        existing = existing_rows[0] if existing_rows else None
-        was_paid_before = bool(existing and existing.get("plan") in ("pro", "max"))
-        already_had_first_paid_at = bool(existing and existing.get("first_paid_at"))
-        # The ONLY condition that counts as a genuine first purchase: moving INTO a paid plan
-        # from a non-paid state, AND this account has never been marked paid before. A student
-        # set pro -> free -> pro again must not re-trigger a reward or re-set this timestamp --
-        # first_paid_at is written exactly once per account, ever.
-        is_first_paid_transition = req.plan in ("pro", "max") and not was_paid_before and not already_had_first_paid_at
-
-        patch_body = {"user_id": req.user_id, "plan": req.plan, "updated_at": datetime.now(timezone.utc).isoformat()}
-        if is_first_paid_transition:
-            patch_body["first_paid_at"] = datetime.now(timezone.utc).isoformat()
-
-        resp = await async_client.post(
-            f"{SUPABASE_URL}/rest/v1/user_plan",
-            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"},
-            json=patch_body
-        )
-        if resp.status_code >= 400:
-            return {"error": resp.text}
-
-        await invalidate_plan_cache(req.user_id)
-        result = {"success": True}
-        if is_first_paid_transition:
-            referral_reward = await _try_credit_referral_reward(req.user_id)
-            if referral_reward:
-                result["referral_reward"] = referral_reward
-        return result
     except Exception as e:
         print(f"ADMIN SET USER PLAN ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
+
+# A UUID-shaped identifier is used directly as a user_id, no lookup needed. Otherwise treated as
+# an email and resolved via GoTrue's admin users endpoint -- `filter` does a substring match on
+# email/phone (the same param Supabase Studio's own user search box uses), verified here with an
+# exact, case-insensitive match against every returned row so a partial match is never trusted
+# on its own. Returns (user_id, error_message); exactly one is None.
+async def _find_user_id_by_identifier(identifier: str) -> "tuple[str | None, str | None]":
+    identifier = (identifier or "").strip()
+    if not identifier:
+        return None, "identifier is required"
+    try:
+        uuid.UUID(identifier)
+        return identifier, None
+    except ValueError:
+        pass
+    email = identifier.lower()
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/auth/v1/admin/users", headers=ADMIN_HEADERS,
+            params={"filter": email, "per_page": 200}, timeout=20
+        )
+        if resp.status_code >= 400:
+            return None, "Could not search students"
+        users = resp.json().get("users", [])
+        for u in users:
+            if (u.get("email") or "").strip().lower() == email:
+                return u.get("id"), None
+        return None, "No student found with that email"
+    except Exception as e:
+        print(f"PLAN IDENTIFIER LOOKUP ERROR ({identifier}): {e}", flush=True)
+        return None, "Could not search students"
+
+@app.post("/admin/plan/set")
+async def admin_plan_set(req: AdminPlanSetRequest, _: None = Depends(verify_admin)):
+    if req.plan not in ("free", "pro", "max"):
+        raise HTTPException(status_code=400, detail="plan must be 'free', 'pro', or 'max'")
+    user_id, err = await _find_user_id_by_identifier(req.identifier)
+    if err:
+        raise HTTPException(status_code=404, detail=err)
+
+    new_expires_at = None
+    if req.plan != "free":
+        if bool(req.duration_days) == bool(req.custom_end_date):
+            raise HTTPException(status_code=400, detail="give exactly one of duration_days or custom_end_date for a paid plan")
+        today_ist = datetime.now(timezone.utc).astimezone(IST).date()
+        if req.duration_days:
+            if req.duration_days <= 0:
+                raise HTTPException(status_code=400, detail="duration_days must be positive")
+            end_date = today_ist + timedelta(days=req.duration_days - 1)
+        else:
+            try:
+                end_date = date.fromisoformat(req.custom_end_date)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="custom_end_date must be YYYY-MM-DD")
+        new_expires_at = _plan_end_of_day_ist(end_date)
+
+    try:
+        return await _apply_plan_change(
+            user_id, req.plan, new_expires_at=new_expires_at, touch_expires_at=True,
+            changed_by="admin", action="set", note=req.note
+        )
+    except Exception as e:
+        print(f"ADMIN PLAN SET ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+@app.post("/admin/plan/extend")
+async def admin_plan_extend(req: AdminPlanExtendRequest, _: None = Depends(verify_admin)):
+    if req.days <= 0:
+        raise HTTPException(status_code=400, detail="days must be positive")
+    user_id, err = await _find_user_id_by_identifier(req.identifier)
+    if err:
+        raise HTTPException(status_code=404, detail=err)
+
+    existing_row = await _fetch_plan_row(user_id)
+    existing_plan = existing_row.get("plan") or "free"
+    existing_expires_at = _parse_plan_expires_at(existing_row.get("plan_expires_at"))
+    now = datetime.now(timezone.utc)
+    if existing_expires_at is not None and existing_expires_at > now:
+        new_expires_at = existing_expires_at + timedelta(days=req.days)
+    else:
+        today_ist = now.astimezone(IST).date()
+        new_expires_at = _plan_end_of_day_ist(today_ist + timedelta(days=req.days - 1))
+
+    try:
+        return await _apply_plan_change(
+            user_id, existing_plan, new_expires_at=new_expires_at, touch_expires_at=True,
+            changed_by="admin", action="extend", note=req.note
+        )
+    except Exception as e:
+        print(f"ADMIN PLAN EXTEND ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+# Same Content-Range-based count idiom as _pyq_count -- 0 (not an error) if plan_expires_at
+# doesn't exist yet on an unmigrated database.
+async def _plan_count(params: dict) -> int:
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/user_plan", headers={**ADMIN_HEADERS, "Prefer": "count=exact"},
+            params={**params, "select": "user_id", "limit": 1}
+        )
+        if resp.status_code >= 400:
+            return 0
+        tail = resp.headers.get("content-range", "").split("/")[-1]
+        return int(tail) if tail.isdigit() else 0
+    except Exception:
+        return 0
+
+@app.get("/admin/plan/ending-soon")
+async def admin_plan_ending_soon(_: None = Depends(verify_admin)):
+    now = datetime.now(timezone.utc)
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+            params=[
+                ("plan", "in.(pro,max)"),
+                ("plan_expires_at", f"gte.{now.isoformat()}"),
+                ("plan_expires_at", f"lte.{(now + timedelta(days=7)).isoformat()}"),
+                ("select", "user_id,plan,plan_expires_at"),
+                ("order", "plan_expires_at.asc"),
+                ("limit", "200"),
+            ]
+        )
+        if resp.status_code >= 400:
+            return {"rows": []}
+        return {"rows": resp.json()}
+    except Exception as e:
+        print(f"ADMIN PLAN ENDING SOON ERROR: {e}", flush=True)
+        return {"rows": []}
+
+@app.get("/admin/plan/ended-recently")
+async def admin_plan_ended_recently(_: None = Depends(verify_admin)):
+    now = datetime.now(timezone.utc)
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+            params=[
+                ("plan", "in.(pro,max)"),
+                ("plan_expires_at", f"gte.{(now - timedelta(days=7)).isoformat()}"),
+                ("plan_expires_at", f"lt.{now.isoformat()}"),
+                ("select", "user_id,plan,plan_expires_at"),
+                ("order", "plan_expires_at.desc"),
+                ("limit", "200"),
+            ]
+        )
+        if resp.status_code >= 400:
+            return {"rows": []}
+        return {"rows": resp.json()}
+    except Exception as e:
+        print(f"ADMIN PLAN ENDED RECENTLY ERROR: {e}", flush=True)
+        return {"rows": []}
+
+@app.get("/admin/plan/no-expiry-count")
+async def admin_plan_no_expiry_count(_: None = Depends(verify_admin)):
+    count = await _plan_count({"plan": "in.(pro,max)", "plan_expires_at": "is.null"})
+    return {"count": count}
+
+@app.get("/admin/plan/lookup")
+async def admin_plan_lookup(identifier: str, _: None = Depends(verify_admin)):
+    user_id, err = await _find_user_id_by_identifier(identifier)
+    if err:
+        raise HTTPException(status_code=404, detail=err)
+    row = await _fetch_plan_row(user_id, select_extra="first_paid_at")
+    events = []
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/plan_events", headers=ADMIN_HEADERS,
+            params={"user_id": f"eq.{user_id}", "order": "changed_at.desc", "limit": 20}
+        )
+        if resp.status_code < 400:
+            events = resp.json()
+    except Exception as e:
+        print(f"ADMIN PLAN LOOKUP EVENTS ERROR (user_id={user_id}): {e}", flush=True)
+    return {
+        "user_id": user_id,
+        "plan": row.get("plan") or "free",
+        "plan_expires_at": row.get("plan_expires_at"),
+        "first_paid_at": row.get("first_paid_at"),
+        "events": events,
+    }
+
+# Student-facing plan status -- verified Bearer token only, reading through the same kind of
+# Redis cache get_user_plan itself uses (via _fetch_plan_row_cached), so at most one DB read per
+# cache window, not one per call -- this replaces chat.html's old direct, uncached browser->
+# Supabase plan read, which ran this often (after every doubt, every load) with zero caching at
+# all; caching here keeps that same call frequency from turning into new DB load. Distinct from
+# get_user_plan: that returns just the effective plan string for internal budget/model routing;
+# this also computes the display fields chat.html's plan UI needs (days_left, the just-ended
+# banner) so the IST end-of-day math lives in exactly one place instead of being reimplemented
+# client-side. expires_on/ended_on are pre-converted IST calendar dates ("YYYY-MM-DD") so neither
+# the web app nor neet-ai-mobile needs its own timezone math just to show a date.
+@app.get("/plan/status")
+async def plan_status(verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    row = await _fetch_plan_row_cached(verified_user_id)
+    stored_plan = row.get("plan") or "free"
+    expires_at = _parse_plan_expires_at(row.get("plan_expires_at"))
+    now = datetime.now(timezone.utc)
+
+    if expires_at is not None and expires_at <= now:
+        ended_recently = (now - expires_at) <= timedelta(days=7)
+        return {
+            "plan": "free",
+            "expires_at": None,
+            "expires_on": None,
+            "days_left": None,
+            "ended_recently": ended_recently,
+            "ended_plan": stored_plan if ended_recently else None,
+            "ended_on": _plan_last_active_date_ist(expires_at).isoformat() if ended_recently else None,
+        }
+
+    days_left = None
+    expires_on = None
+    if expires_at is not None:
+        last_active_date = _plan_last_active_date_ist(expires_at)
+        today_ist = now.astimezone(IST).date()
+        days_left = (last_active_date - today_ist).days
+        expires_on = last_active_date.isoformat()
+
+    return {
+        "plan": stored_plan,
+        "expires_at": expires_at.isoformat() if expires_at else None,
+        "expires_on": expires_on,
+        "days_left": days_left,
+        "ended_recently": False,
+        "ended_plan": None,
+        "ended_on": None,
+    }
 
 # ---------------- Referral program: student-facing endpoints ----------------
 @app.get("/referral/my-code")

@@ -1098,6 +1098,10 @@
     .pro-usage-warning-btn:hover { background: #47474a !important; }
     body.light-mode #proUsageWarningBanner { background: #f5f5f7 !important; border-color: #e0e0e5 !important; }
     body.light-mode #proUsageWarningText { color: #16161d !important; }
+    /* Plan end-date notices (planEndingBanner/planEndedBanner) -- same light-mode swap as
+       #proUsageWarningBanner just above. */
+    body.light-mode #planEndingBanner, body.light-mode #planEndedBanner { background: #f5f5f7 !important; border-color: #e0e0e5 !important; }
+    body.light-mode #planEndingText, body.light-mode #planEndedText { color: #16161d !important; }
     body.light-mode .pro-usage-warning-btn { background: #e4e4ea !important; color: #16161d !important; }
     body.light-mode .pro-usage-warning-btn:hover { background: #d8d8de !important; }
 
@@ -2637,6 +2641,36 @@
       </div>
     </div>
 
+    <!-- Plan end-date notices -- calm, dismissible, top of chat (just below the header), never
+         both at once (see applyPlanExpiryUI). planEndingBanner: 5 days before an active paid
+         plan's end date, re-shown once the IST calendar date advances past a dismiss.
+         planEndedBanner: once, the first time a lapsed plan is seen within 7 days of lapsing;
+         dismiss is permanent for that one lapse (see dismissPlanEndedBanner). -->
+    <div id="planEndingBanner" style="display:none;align-items:center;justify-content:space-between;gap:12px;padding:10px 20px;border-bottom:1px solid #2e2e30;background:#1c1c1e;">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;color:#9a9a9e;"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+        <span id="planEndingText" style="font-size:13px;color:#ececec;min-width:0;"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;flex-shrink:0;">
+        <button type="button" onclick="window.location.href='/pricing.html'" style="background:#3a3a3d;border:none;color:#ececec;padding:7px 14px;border-radius:999px;cursor:pointer;font-size:12px;font-weight:600;font-family:Inter,sans-serif;white-space:nowrap;" data-i18n="chat.renewPlan">Renew</button>
+        <button type="button" onclick="dismissPlanEndingBanner()" title="Dismiss" data-i18n-title="chat.sfbClose" style="background:transparent;border:none;color:#8a8a8e;cursor:pointer;padding:4px;display:flex;align-items:center;flex-shrink:0;">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </div>
+    <div id="planEndedBanner" style="display:none;align-items:center;justify-content:space-between;gap:12px;padding:10px 20px;border-bottom:1px solid #2e2e30;background:#1c1c1e;">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;color:#9a9a9e;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        <span id="planEndedText" style="font-size:13px;color:#ececec;min-width:0;"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;flex-shrink:0;">
+        <button type="button" onclick="window.location.href='/pricing.html'" style="background:#4f8ef7;border:none;color:white;padding:7px 14px;border-radius:999px;cursor:pointer;font-size:12px;font-weight:600;font-family:Inter,sans-serif;white-space:nowrap;" data-i18n="chat.renewPlan">Renew</button>
+        <button type="button" onclick="dismissPlanEndedBanner()" title="Dismiss" data-i18n-title="chat.sfbClose" style="background:transparent;border:none;color:#8a8a8e;cursor:pointer;padding:4px;display:flex;align-items:center;flex-shrink:0;">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </div>
+
     <div class="chat-window" id="chatWindow">
       <div class="welcome" id="welcome">
         <div class="welcome-greeting-row">
@@ -3088,6 +3122,14 @@
     let pendingSidebarSave = null;
     let isLoggedIn = false;
     let userPlan = 'free'; // kept in sync by refreshUsageBanner() whenever it re-fetches user_plan
+    // Plan end-date fields, all from GET /plan/status -- kept in sync alongside userPlan by the
+    // same refreshUsageBanner() call. null/false until that first fetch resolves (guest, or
+    // before the first load completes), same "nothing shows yet" default as pdfLimits below.
+    let planExpiresOn = null;    // "YYYY-MM-DD", IST calendar date of the plan's last active day
+    let planDaysLeft = null;     // whole days left, 0 on the last active day itself
+    let planEndedRecently = false;
+    let planEndedPlanName = null; // the plan that just lapsed ("pro"/"max"), only when planEndedRecently
+    let planEndedOn = null;       // "YYYY-MM-DD" it lapsed on
     // The plan's real PDF attachment limits (max_mb/max_pages), from server.py's own PDF_LIMITS --
     // never hardcoded here. Kept in sync by refreshUsageBanner() alongside userPlan; null until its
     // first real fetch resolves, so addPdfFile's own check below simply skips the plan-limit check
@@ -11351,6 +11393,83 @@ function plainTextFromMarkdown(text) {
       if (upgradePlanItem) upgradePlanItem.style.display = isMax ? 'none' : 'flex';
     }
 
+    // IST calendar date as "YYYY-MM-DD" -- en-CA locale formats that way natively. Used only to
+    // compare against a dismiss timestamp (never sent anywhere), so this needs to agree with the
+    // server's own IST day boundary, not be exact to the second.
+    function istDateString(d) {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+    }
+
+    // dateStr is a "YYYY-MM-DD" IST calendar date from GET /plan/status (expires_on/ended_on) --
+    // parsed at noon UTC, same "won't roll to the adjacent day" guard formatTodoDueDate's own
+    // "T00:00:00" parse relies on for a local timezone close to UTC; noon gives this one slack in
+    // every real timezone, which a bare local-midnight parse would need for a timezone west of UTC.
+    function formatPlanDate(dateStr) {
+      const d = new Date(dateStr + 'T12:00:00Z');
+      if (isNaN(d.getTime())) return dateStr;
+      const locale = getLang() === 'hi' ? 'hi-IN' : 'en-IN';
+      return localizeNum(d.toLocaleDateString(locale, { day: 'numeric', month: 'short', year: 'numeric' }));
+    }
+
+    function planShortName(plan) {
+      return plan === 'max' ? t('chat', 'usageMaxName') : t('chat', 'usageProName');
+    }
+
+    // Daily-reset dismiss: cleared the moment the IST calendar date advances, so a student who
+    // dismisses "ends in 5 days" today sees it again tomorrow if the plan is still ending soon --
+    // same idea as proUsageWarningDismissed, but surviving a reload (it has to, to actually "come
+    // back the next day" rather than just the next doubt).
+    function dismissPlanEndingBanner() {
+      try { localStorage.setItem('planEndingNoticeDismissedOn', istDateString(new Date())); } catch (e) {}
+      const el = document.getElementById('planEndingBanner');
+      if (el) el.style.display = 'none';
+    }
+
+    // Permanent, but scoped to this one lapse (plan name + the date it ended) -- a later paid
+    // plan that also eventually lapses is a different event with its own dismiss key, never
+    // suppressed by today's.
+    function dismissPlanEndedBanner() {
+      try { localStorage.setItem('planEndedNoticeDismissedFor', `${planEndedPlanName}_${planEndedOn}`); } catch (e) {}
+      const el = document.getElementById('planEndedBanner');
+      if (el) el.style.display = 'none';
+    }
+
+    // Reflects planExpiresOn/planDaysLeft/planEndedRecently (all set by refreshUsageBanner from
+    // GET /plan/status) into the two calm top-of-chat notices -- called right alongside
+    // applyProUIState so the two banners and the rest of the plan UI never disagree about state.
+    function applyPlanExpiryUI() {
+      const endingEl = document.getElementById('planEndingBanner');
+      const endedEl = document.getElementById('planEndedBanner');
+      if (!endingEl || !endedEl) return;
+      endingEl.style.display = 'none';
+      endedEl.style.display = 'none';
+
+      if (planEndedRecently && planEndedPlanName) {
+        let dismissedFor = null;
+        try { dismissedFor = localStorage.getItem('planEndedNoticeDismissedFor'); } catch (e) {}
+        if (dismissedFor !== `${planEndedPlanName}_${planEndedOn}`) {
+          document.getElementById('planEndedText').textContent = t('chat', 'planEnded')
+            .replace('{plan}', planShortName(planEndedPlanName))
+            .replace('{date}', formatPlanDate(planEndedOn));
+          endedEl.style.display = 'flex';
+        }
+        return; // never show both at once -- a lapsed plan can't also be "ending soon"
+      }
+
+      if (isPro() && planExpiresOn && typeof planDaysLeft === 'number' && planDaysLeft >= 0 && planDaysLeft <= 5) {
+        let dismissedOn = null;
+        try { dismissedOn = localStorage.getItem('planEndingNoticeDismissedOn'); } catch (e) {}
+        if (dismissedOn !== istDateString(new Date())) {
+          const plan = planShortName(userPlan);
+          const text = planDaysLeft === 0 ? t('chat', 'planEndingToday').replace('{plan}', plan)
+            : planDaysLeft === 1 ? t('chat', 'planEndingTomorrow').replace('{plan}', plan)
+            : t('chat', 'planEndingSoon').replace('{plan}', plan).replace('{n}', localizeNum(planDaysLeft));
+          document.getElementById('planEndingText').textContent = text;
+          endingEl.style.display = 'flex';
+        }
+      }
+    }
+
     // In-memory only, deliberately not localStorage/sessionStorage -- "dismissible per session"
     // per spec means it stays hidden for the rest of THIS page load once closed, but must come
     // back on the next real page load (a fresh reload re-runs this whole script from scratch,
@@ -11380,7 +11499,10 @@ function plainTextFromMarkdown(text) {
         // No account, so no RLS-scoped row to read directly -- ask the server, which knows the
         // real connecting IP (the only identity a guest has here). A guest can never be pro.
         userPlan = 'free';
+        planExpiresOn = null; planDaysLeft = null; planEndedRecently = false;
+        planEndedPlanName = null; planEndedOn = null;
         applyProUIState();
+        applyPlanExpiryUI();
         try {
           const res = await fetch(`${API_BASE}/guest-usage-status`);
           const data = await res.json();
@@ -11392,9 +11514,28 @@ function plainTextFromMarkdown(text) {
         return;
       }
 
-      const { data: planRow } = await client.from('user_plan').select('plan').eq('user_id', session.user.id).single();
-      userPlan = (planRow && planRow.plan) || 'free';
+      // GET /plan/status replaces a direct `user_plan` read: it returns the EFFECTIVE plan (a
+      // paid plan past its plan_expires_at comes back "free" here, computed server-side so this
+      // client never reimplements the IST end-of-day boundary), plus the display fields the plan
+      // UI below needs -- one read of the same row either way.
+      try {
+        const planRes = await fetch(`${API_BASE}/plan/status`, {
+          headers: { 'Authorization': `Bearer ${session.access_token}` }
+        });
+        const planData = await planRes.json();
+        userPlan = planData.plan || 'free';
+        planExpiresOn = planData.expires_on || null;
+        planDaysLeft = (typeof planData.days_left === 'number') ? planData.days_left : null;
+        planEndedRecently = !!planData.ended_recently;
+        planEndedPlanName = planData.ended_plan || null;
+        planEndedOn = planData.ended_on || null;
+      } catch (e) {
+        userPlan = 'free';
+        planExpiresOn = null; planDaysLeft = null; planEndedRecently = false;
+        planEndedPlanName = null; planEndedOn = null;
+      }
       applyProUIState();
+      applyPlanExpiryUI();
       if (userPlan === 'pro' || userPlan === 'max') {
         // Real, enforced, midnight-IST-anchored cap for both -- reuses /usage/summary (already
         // backs the Usage tab) rather than duplicating the free-tier's client-side rolling-
@@ -16673,20 +16814,27 @@ function openSettings() {
       } else if (section === 'plan') {
         const pro = isPro();
         const isMax = userPlan === 'max';
+        // Plain text, not data-i18n -- this line needs the student's own end date substituted
+        // in, which data-i18n's plain key->textContent swap can't do. No end date (null
+        // planExpiresOn) shows nothing extra here, same as a plan that's never had one.
+        const activeUntilHtml = (pro && planExpiresOn)
+          ? `<div style="font-size:12px;color:#555;margin-bottom:20px;">${escapeHtml(t('chat', 'planActiveUntil').replace('{date}', formatPlanDate(planExpiresOn)))}</div>`
+          : '';
         content.innerHTML = `
           <h2 style="font-size:18px;font-weight:700;color:#fff;margin-bottom:24px;" data-i18n="chat.settingsPlan">Plan</h2>
           <div style="background:#111;border:1px solid #1e1e1e;border-radius:12px;padding:24px;margin-bottom:16px;">
             <div style="font-size:13px;color:#555;margin-bottom:4px;" data-i18n="chat.currentPlan">Current Plan</div>
             ${isMax ? `
             <div style="font-size:22px;font-weight:700;color:#fff;margin-bottom:8px;" data-i18n="chat.maxPlan">Max Plan</div>
-            <div style="font-size:13px;color:#666;margin-bottom:20px;" data-i18n="chat.maxPlanDesc">Truly unlimited · Every feature</div>
+            <div style="font-size:13px;color:#666;margin-bottom:${activeUntilHtml ? '4px' : '20px'};" data-i18n="chat.maxPlanDesc">Truly unlimited · Every feature</div>
             ` : pro ? `
             <div style="font-size:22px;font-weight:700;color:#fff;margin-bottom:8px;" data-i18n="chat.proPlan">Pro Plan</div>
-            <div style="font-size:13px;color:#666;margin-bottom:20px;" data-i18n="chat.proPlanDesc">Generous daily usage · All 3 subjects unlocked</div>
+            <div style="font-size:13px;color:#666;margin-bottom:${activeUntilHtml ? '4px' : '20px'};" data-i18n="chat.proPlanDesc">Generous daily usage · All 3 subjects unlocked</div>
             ` : `
             <div style="font-size:22px;font-weight:700;color:#fff;margin-bottom:8px;" data-i18n="chat.free">Free</div>
             <div style="font-size:13px;color:#666;margin-bottom:20px;" data-i18n="chat.freePlanDesc">Limited daily doubts · Basic access</div>
             `}
+            ${activeUntilHtml}
             <button onclick="window.open('/pricing.html','_blank')" style="background:${pro ? 'transparent' : '#4f8ef7'};border:${pro ? '1px solid #2a2a2a' : 'none'};color:${pro ? '#ececec' : 'white'};padding:10px 24px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;font-family:Inter,sans-serif;" data-i18n="${isMax ? 'chat.viewPlans' : pro ? 'chat.upgradeToMaxShort' : 'chat.upgradeToProShort'}">${isMax ? 'View Plans' : pro ? 'Upgrade to Max' : 'Upgrade to Pro'}</button>
           </div>
           ${isMax ? '' : '<div style="font-size:12px;color:#333;text-align:center;" data-i18n="chat.razorpayNote">Payments powered by Razorpay · Launching soon</div>'}
