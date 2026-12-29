@@ -207,10 +207,18 @@ def main():
             bulk_call = next(c for c in page.evaluate("window.__calls") if c["path"] == "/admin/pyq-chapter-audit/bulk-set")
             check("bulk-set was posted with exactly that id and the suggested chapter",
                   bulk_call["body"]["ids"] == ["ce-1"] and bulk_call["body"]["chapter"] == SUGGESTED, bulk_call)
-            page.wait_for_function("document.querySelector('#chapter-review-card-ce-1 .q-meta-primary').textContent.includes('Semiconductor')", timeout=5000)
+            # Optional-chained: the card is briefly removed from the DOM while loadChapterReviewPage()
+            # re-renders the list after the bulk-set resolves -- a plain querySelector(...).textContent
+            # throws on that in-between null, which wait_for_function does not retry past.
+            page.wait_for_function("document.querySelector('#chapter-review-card-ce-1 .q-meta-primary')?.textContent?.includes('Semiconductor')", timeout=5000)
             check("ce-1's own 'Belongs in' button is gone now that it matches", page.locator("#chapter-review-card-ce-1 button", has_text="Belongs in").count() == 0)
             page.wait_for_selector("#chapterAuditUndoBar", state="visible", timeout=5000)
             check("the outer Chapter audit Undo bar appears after a drawer-made chapter change", page.is_visible("#chapterAuditUndoBar"))
+            # chapterReviewSetChapter's own trailing refreshChapterAuditOuterView() fires one more
+            # fetch (multi-chapter-pdfs) after the bulk-set resolves -- wait for that tail to
+            # settle too, or it can land in the middle of the next step's own "no network call"
+            # check below and look like a false positive.
+            page.wait_for_function("window.__calls.filter(c => c.path === '/admin/pyq-chapter-audit/multi-chapter-pdfs').length === 2", timeout=5000)
 
             print("\n# 'Move to other chapter...' on another row")
             page.select_option("#chapter-review-move-ce-2", "Atoms")
@@ -218,6 +226,7 @@ def main():
             page.wait_for_function("window.__calls.filter(c => c.path === '/admin/pyq-chapter-audit/bulk-set').length === 2", timeout=5000)
             move_call = [c for c in page.evaluate("window.__calls") if c["path"] == "/admin/pyq-chapter-audit/bulk-set"][-1]
             check("the move posted with the explicitly chosen chapter", move_call["body"]["ids"] == ["ce-2"] and move_call["body"]["chapter"] == "Atoms", move_call)
+            page.wait_for_function("window.__calls.filter(c => c.path === '/admin/pyq-chapter-audit/multi-chapter-pdfs').length === 3", timeout=5000)
 
             print("\n# 'Keep as is' -- no network call, just drops out of view")
             calls_before_keep = len(page.evaluate("window.__calls"))
