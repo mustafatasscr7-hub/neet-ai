@@ -2415,7 +2415,95 @@ _timing_breakdown_var: "contextvars.ContextVar[dict | None]" = contextvars.Conte
 _SLOW_CHAT_THRESHOLD_SECONDS = 8.0
 _SLOW_CHAT_LOCAL: "deque" = deque(maxlen=200)  # fallback/mirror when Redis isn't configured
 
-async def _record_slow_chat_request(until_stream_start: float, breakdown: dict):
+# ---------- Per-attempt logging for the first-streamed-word step (2026-12-30 investigation) ----------
+# "llm_first_token" alone (the 2026-12-29 pass) can't tell a single slow attempt apart from a
+# timeout-then-retry, or say which provider/fake-path and whether an asyncio.sleep overshot what it
+# was asked for -- this fills that in. Same contract as every other staging-only piece in this
+# file: _attempt_log_var defaults to None (a true no-op) everywhere except inside a /chat request
+# whose breakdown is being kept (see _staging_timing_middleware), and every entry is built and
+# appended inside its own try/except so a logging bug can never surface as a chat failure.
+_attempt_log_var: "contextvars.ContextVar[list | None]" = contextvars.ContextVar("_attempt_log", default=None)
+
+def _record_attempt(build_entry):
+    try:
+        log = _attempt_log_var.get()
+        if log is not None:
+            log.append(build_entry())
+    except Exception:
+        pass
+
+def _build_attempt_entry(label: str, start: float, outcome: str, timeout: "float | None" = None) -> dict:
+    """One entry for _first_token_timeout_guard's own wait -- just the FIRST chunk, not whatever a
+    caller does with the rest of the stream afterward (see _drain_and_record below for that part).
+    thread_executor_queue_depth/anyio_limiter_tasks_waiting are instantaneous snapshots taken at
+    the moment this attempt resolves -- see _default_executor_queue_depth/_anyio_limiter_tasks_waiting
+    above for why these two, specifically, are the only waitable pools this codebase actually has
+    on the /chat path (no asyncio.Semaphore guards any provider call -- confirmed by reading every
+    call site between the chat handler and the first streamed word)."""
+    now = time.monotonic()
+    entry = {
+        "label": label, "outcome": outcome, "start_utc": _mono_to_iso(start),
+        "elapsed_to_first_chunk_s": round(now - start, 4),
+        "thread_executor_queue_depth": _default_executor_queue_depth(),
+        "anyio_limiter_tasks_waiting": _anyio_limiter_tasks_waiting(),
+    }
+    if timeout is not None:
+        entry["timeout_s"] = timeout
+    if _fake_ai_mode():
+        first_token_ms, _, _ = _fake_ai_tunables()
+        expected = max(0.0, first_token_ms) / 1000
+        entry["fake_expected_first_token_s"] = round(expected, 4)
+        # Positive: _fake_stream_answer's own asyncio.sleep(expected) (or the equivalent in
+        # _fake_gemini_media_answer) woke up later than it was asked to -- real event-loop/timer
+        # delay, not anything this codebase requested. Near zero: the sleep behaved exactly as
+        # configured, and whatever this attempt's elapsed_to_first_chunk_s shows is deterministic
+        # (the configured delay), not a scheduling anomaly.
+        entry["fake_sleep_overshoot_s"] = round((now - start) - expected, 4)
+    return entry
+
+async def _drain_and_record(agen, label: str):
+    """Fully drains `agen`, the only way to know what a fully-buffer-before-deciding path (see
+    _stream_verified_numeric/_stream_mcq_hedge_verified) actually spent its time on: those always
+    call _first_token_timeout_guard (or _stream_with_peak_fallback, which itself calls that) for
+    just the FIRST chunk, then keep pulling chunks in their OWN loop with no further timeout at
+    all -- time spent there never shows up in any _first_token_timeout_guard attempt entry.
+    Re-raises whatever `agen` raised, unchanged, after recording what happened up to that point --
+    this must never change the real error behavior of the path it wraps, only observe it."""
+    if not _timing_enabled():
+        chunks = []
+        async for c in agen:
+            chunks.append(c)
+        return "".join(chunks)
+    chunks = []
+    start = time.monotonic()
+    error = None
+    try:
+        async for c in agen:
+            chunks.append(c)
+    except Exception as e:
+        error = e
+    elapsed = time.monotonic() - start
+    n = len(chunks)
+    def _entry():
+        e = {
+            "label": f"{label}_full_drain", "outcome": "ok" if error is None else f"error:{type(error).__name__}",
+            "start_utc": _mono_to_iso(start), "elapsed_s": round(elapsed, 4), "chunks": n,
+        }
+        if _fake_ai_mode():
+            _, tokens_per_sec, _ = _fake_ai_tunables()
+            # Same chunk_chars=12/delay formula _fake_stream_answer itself uses -- duplicated here
+            # (not imported from there) specifically so this file never needs touching just to read
+            # back a number it already computes; n-1 because the FIRST chunk's own wait is already
+            # covered by whichever _first_token_timeout_guard attempt entry preceded this drain.
+            delay = (12 / 4) / tokens_per_sec if tokens_per_sec > 0 else 0.0
+            e["fake_expected_rest_s"] = round(max(0, n - 1) * delay, 4)
+        return e
+    _record_attempt(_entry)
+    if error is not None:
+        raise error
+    return "".join(chunks)
+
+async def _record_slow_chat_request(until_stream_start: float, breakdown: dict, attempts: list):
     """Fire-and-forget (see _spawn_background at the call site) -- never on the critical path of
     the request it describes. Pushed to Redis (when configured) so GET /admin/loadtest-timing can
     report slow requests from EVERY worker process, not just whichever one answers that call."""
@@ -2424,6 +2512,7 @@ async def _record_slow_chat_request(until_stream_start: float, breakdown: dict):
         "ts_utc": datetime.now(timezone.utc).isoformat(),
         "until_stream_start": round(until_stream_start, 4),
         "steps": {k: round(v, 4) for k, v in breakdown.items()},
+        "attempts": attempts,
     }
     _SLOW_CHAT_LOCAL.append(record)
     if redis_client is None:
@@ -2735,6 +2824,7 @@ async def _staging_timing_middleware(request: Request, call_next):
         # the time the chat() route body starts, those dependencies' own _timing_step() blocks
         # have already run and exited, too late for a dict set any later to catch them.
         _timing_breakdown_var.set({})
+        _attempt_log_var.set([])
     response = await call_next(request)
     if endpoint != "chat":
         _record_timing(f"{endpoint}.total", time.monotonic() - start)
@@ -8959,11 +9049,17 @@ async def _update_running_summary(prev_summary: str, dropped_question: str, drop
 # identically to any other pre-first-token exception (i.e. it triggers the same single fallback).
 _FIRST_TOKEN_TIMEOUT_SECS = 15.0
 
-async def _first_token_timeout_guard(agen, timeout: float = _FIRST_TOKEN_TIMEOUT_SECS):
+async def _first_token_timeout_guard(agen, timeout: float = _FIRST_TOKEN_TIMEOUT_SECS, label: str = "unknown"):
+    """label identifies which provider/fake-path this particular attempt is for (e.g.
+    "qwen-flash", "deepseek_fallback", "verify_numeric_primary", "gemini_media") -- purely for the
+    staging-only attempt log below (see _build_attempt_entry); it changes no behavior."""
     it = agen.__aiter__()
+    start = time.monotonic() if _timing_enabled() else 0.0
     try:
         first_chunk = await asyncio.wait_for(it.__anext__(), timeout)
     except StopAsyncIteration:
+        if _timing_enabled():
+            _record_attempt(lambda: _build_attempt_entry(label, start, "empty"))
         return
     except asyncio.TimeoutError:
         # Cancelling the pending __anext__() above already drives a CancelledError through the
@@ -8975,7 +9071,15 @@ async def _first_token_timeout_guard(agen, timeout: float = _FIRST_TOKEN_TIMEOUT
             await it.aclose()
         except Exception:
             pass
+        if _timing_enabled():
+            _record_attempt(lambda: _build_attempt_entry(label, start, "timeout", timeout=timeout))
         raise TimeoutError(f"no first token within {timeout}s")
+    except Exception as e:
+        if _timing_enabled():
+            _record_attempt(lambda: _build_attempt_entry(label, start, f"error:{type(e).__name__}"))
+        raise
+    if _timing_enabled():
+        _record_attempt(lambda: _build_attempt_entry(label, start, "ok"))
     yield first_chunk
     async for chunk in it:
         yield chunk
@@ -9018,7 +9122,7 @@ async def _stream_with_stream_timeout_guard(agen, timeout: float = _GEMINI_MEDIA
     """Composes the two guards above for _stream_gemini_media: a 15s first-token wait (same as
     the text providers) plus a 120s cap on the whole response, so a stalled image/PDF stream
     always ends in a clean, student-visible error instead of hanging the request forever."""
-    async for chunk in _first_token_timeout_guard(_stall_timeout_guard(agen, timeout)):
+    async for chunk in _first_token_timeout_guard(_stall_timeout_guard(agen, timeout), label="gemini_media"):
         yield chunk
 
 async def _stream_with_peak_fallback(system: str, messages: list, user_id: str, ip: str, endpoint: str, billing_context: dict = None, force_qwen: bool = False, max_tokens: int = ANSWER_MAX_TOKENS):
@@ -9072,7 +9176,7 @@ async def _stream_with_peak_fallback(system: str, messages: list, user_id: str, 
             fallback_label = "QWEN"
         sent_any = False
         try:
-            async for chunk in _first_token_timeout_guard(primary):
+            async for chunk in _first_token_timeout_guard(primary, label=primary_provider):
                 sent_any = True
                 yield chunk
             return
@@ -9084,7 +9188,7 @@ async def _stream_with_peak_fallback(system: str, messages: list, user_id: str, 
                 asyncio.create_task(log_provider_usage(primary_provider, primary_peak_window, 0, 0, 0, endpoint, user_id, status=f"failed:{type(e).__name__}"))
             except Exception:
                 pass
-        async for chunk in _first_token_timeout_guard(fallback_factory()):
+        async for chunk in _first_token_timeout_guard(fallback_factory(), label=f"{fallback_label.lower()}_fallback"):
             yield chunk
     except Exception as e:
         await _alert_all_providers_down(endpoint, e, user_id)
@@ -9255,10 +9359,14 @@ async def _stream_verified_numeric(system: str, messages: list, problem_text: st
         fallback_factory = lambda: _stream_qwen(system, messages, user_id, ip, endpoint, billing_context, max_tokens=max_tokens)
         fallback_label = "QWEN"
     try:
-        chunks = []
-        async for c in _first_token_timeout_guard(primary_stream):
-            chunks.append(c)
-        first_answer = "".join(chunks)
+        # _drain_and_record (staging-only diagnostic, see its own docstring): nothing can be
+        # shown until the ENTIRE primary answer is in hand, so every chunk after the first -- not
+        # just the first, which _first_token_timeout_guard's own attempt entry already covers --
+        # is on the "first word" critical path here, unlike the plain streaming path where only
+        # the first chunk is.
+        first_answer = await _drain_and_record(
+            _first_token_timeout_guard(primary_stream, label="verify_numeric_primary"), "verify_numeric_primary"
+        )
     except Exception as e:
         print(f"PRIMARY PROVIDER UNAVAILABLE BEFORE VERIFICATION, FALLING BACK TO {fallback_label}: {e}", flush=True)
         async for chunk in fallback_factory():
@@ -9266,12 +9374,18 @@ async def _stream_verified_numeric(system: str, messages: list, problem_text: st
         return
 
     yield SIMULATED_STREAM_MARKER
+    _verify_start = time.monotonic() if _timing_enabled() else 0.0
     try:
         is_valid, verify_raw = await asyncio.wait_for(
             _verify_given_values(problem_text, first_answer, user_id, ip, billing_context),
             timeout=_FIRST_TOKEN_TIMEOUT_SECS,
         )
+        if _timing_enabled():
+            _record_attempt(lambda: _build_attempt_entry("verify_numeric_check", _verify_start, "ok"))
     except Exception as e:
+        if _timing_enabled():
+            outcome = "timeout" if isinstance(e, asyncio.TimeoutError) else f"error:{type(e).__name__}"
+            _record_attempt(lambda: _build_attempt_entry("verify_numeric_check", _verify_start, outcome, timeout=_FIRST_TOKEN_TIMEOUT_SECS))
         print(f"NUMERIC VERIFIER FAILED (non-fatal, returning original answer): {e}", flush=True)
         yield first_answer
         return
@@ -9970,10 +10084,13 @@ async def _stream_mcq_hedge_verified(system: str, messages: list, question_text:
     _stream_with_peak_fallback would have picked anyway -- this isn't Qwen-specific the way the
     insufficient-data verifier is, since the audit's own confirmed failure case was a DeepSeek
     answer), then only spends a second call if _has_hedging_language finds something in it."""
-    chunks = []
-    async for c in _stream_with_peak_fallback(system, messages, user_id, ip, endpoint, billing_context, force_qwen, max_tokens=max_tokens):
-        chunks.append(c)
-    first_answer = "".join(chunks)
+    # _drain_and_record (staging-only diagnostic) -- same reasoning as _stream_verified_numeric's
+    # own call site: nothing can be shown until the whole primary answer is buffered, so every
+    # chunk here is on the "first word" critical path, not just the first one.
+    first_answer = await _drain_and_record(
+        _stream_with_peak_fallback(system, messages, user_id, ip, endpoint, billing_context, force_qwen, max_tokens=max_tokens),
+        "mcq_hedge_primary",
+    )
 
     if not _has_hedging_language(first_answer):
         yield SIMULATED_STREAM_MARKER
@@ -9983,7 +10100,10 @@ async def _stream_mcq_hedge_verified(system: str, messages: list, question_text:
     if billing_context is not None:
         billing_context["corrected"] = True  # second-guessed itself -- never shared-cached
     yield SIMULATED_STREAM_MARKER
+    _verify_start = time.monotonic() if _timing_enabled() else 0.0
     option, reason, tie_break = await _verify_mcq_hedge(question_text, first_answer, user_id, ip, billing_context)
+    if _timing_enabled():
+        _record_attempt(lambda: _build_attempt_entry("mcq_hedge_check", _verify_start, "ok"))
     if option:
         yield _append_hedge_verification_note(first_answer, option, reason, tie_break)
     else:
@@ -12320,16 +12440,20 @@ async def _timed_chat_stream(gen):
     try:
         start = _timing_request_start_var.get()
         breakdown = _timing_breakdown_var.get()
+        attempt_log = _attempt_log_var.get()
         first = True
         async for chunk in gen:
             if first:
                 until_stream_start = time.monotonic() - start
                 _record_timing("chat.until_stream_start", until_stream_start)
                 if until_stream_start > _SLOW_CHAT_THRESHOLD_SECONDS:
-                    # dict(breakdown) snapshots it now -- a step that hasn't finished yet (a
-                    # fire-and-forget log write started near the very end, say) just won't be in
-                    # this particular record, same as it wouldn't have explained THIS delay anyway.
-                    _spawn_background(_record_slow_chat_request(until_stream_start, dict(breakdown) if breakdown else {}))
+                    # dict(breakdown)/list(attempt_log) snapshot both now -- a step or attempt that
+                    # hasn't finished yet (a fire-and-forget log write started near the very end,
+                    # say) just won't be in this particular record, same as it wouldn't have
+                    # explained THIS delay anyway.
+                    _spawn_background(_record_slow_chat_request(
+                        until_stream_start, dict(breakdown) if breakdown else {}, list(attempt_log) if attempt_log else []
+                    ))
                 first = False
             yield chunk
         _record_timing("chat.total", time.monotonic() - start)
