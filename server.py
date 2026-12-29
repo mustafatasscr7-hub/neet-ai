@@ -21832,6 +21832,83 @@ async def admin_pyq_chapter_audit_undo(_: None = Depends(verify_admin)):
     _PYQ_CHAPTER_AUDIT_LAST_BULK = None
     return {"count": len(reverted)}
 
+# Full question rows (options/diagram/review status, not just a count) behind one Chapter audit
+# selection -- admin-pyq-preview.html's Review button opens these in a drawer so a human can
+# actually read a question (with its rendered maths/diagram) before deciding to fix, move, keep
+# or delete it, instead of only ever seeing the audit's own aggregate numbers.
+PYQ_CHAPTER_AUDIT_REVIEW_SELECT = (
+    "id,subject,language,chapter,class,year,question,option_a,option_b,option_c,option_d,"
+    "correct_answer,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,"
+    "option_d_diagram_url,review_status,source_pdf_filename,uploader_name,is_active"
+)
+
+@app.get("/admin/pyq-chapter-audit/questions")
+async def admin_pyq_chapter_audit_questions(source_pdf_filename: str = None, chapter: str = None,
+                                             no_chapter: bool = False, exclude_chapter: str = None,
+                                             subject: str = None, review_status: str = None,
+                                             offset: int = 0, limit: int = 20,
+                                             _: None = Depends(verify_admin)):
+    """Three Review entry points, one endpoint: a whole multi-chapter PDF (source_pdf_filename
+    alone), one chapter line within it (+ chapter, or + no_chapter for that PDF's own "(no
+    chapter)" bucket), or the current No-chapter list (no_chapter alone, optionally narrowed by
+    subject/review_status/source_pdf_filename same as /admin/pyq-chapter-audit/no-chapter).
+    exclude_chapter backs the "only show questions NOT in the suggested chapter" toggle.
+
+    source_pdf_filename-scoped requests are fetched whole and filtered/paged here in Python
+    rather than with a PostgREST `or=` filter -- a real chapter name can contain a comma (e.g.
+    "Semiconductor Electronics: Materials, Devices and Simple Circuits"), which that filter
+    syntax's own top-level separator can't safely carry as a dynamic value. The no_chapter-only
+    path (no filename) has no such dynamic value in its `or=` clause, so it stays a normal
+    DB-paginated query, same as /admin/pyq-chapter-audit/no-chapter above."""
+    filename = (source_pdf_filename or "").strip()
+    chapter = (chapter or "").strip()
+    exclude_chapter = (exclude_chapter or "").strip()
+    if sum([bool(chapter), bool(no_chapter), bool(exclude_chapter)]) > 1:
+        return {"error": "Provide at most one of chapter, no_chapter, exclude_chapter"}
+    if not filename and not no_chapter:
+        return {"error": "source_pdf_filename or no_chapter is required"}
+    if subject is not None and subject not in ("Biology", "Physics", "Chemistry"):
+        return {"error": "Invalid subject"}
+    if review_status is not None and review_status not in PYQ_REVIEW_STATUSES:
+        return {"error": "Invalid review_status"}
+    offset = max(0, offset)
+    limit = max(1, min(limit, 100))
+    try:
+        if filename:
+            params = {**_CHAPTER_AUDIT_BASE_FILTER, "source_pdf_filename": f"eq.{filename}"}
+            if subject:
+                params["subject"] = f"eq.{subject}"
+            if review_status:
+                params["review_status"] = f"eq.{review_status}"
+            rows = await _pyq_fetch_all_light(params, PYQ_CHAPTER_AUDIT_REVIEW_SELECT)
+            if chapter:
+                rows = [r for r in rows if (r.get("chapter") or "").strip() == chapter]
+            elif no_chapter:
+                rows = [r for r in rows if not (r.get("chapter") or "").strip()]
+            elif exclude_chapter:
+                rows = [r for r in rows if (r.get("chapter") or "").strip() != exclude_chapter]
+            rows.sort(key=lambda r: r["id"])
+            total = len(rows)
+            page = rows[offset:offset + limit]
+        else:
+            params = {**_CHAPTER_AUDIT_BASE_FILTER, "or": "(chapter.is.null,chapter.eq.)",
+                      "select": PYQ_CHAPTER_AUDIT_REVIEW_SELECT, "order": "id.asc",
+                      "limit": limit, "offset": offset}
+            if subject:
+                params["subject"] = f"eq.{subject}"
+            if review_status:
+                params["review_status"] = f"eq.{review_status}"
+            resp = await async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers={**ADMIN_HEADERS, "Prefer": "count=exact"}, params=params)
+            if resp.status_code >= 400:
+                return {"error": resp.text}
+            page = resp.json()
+            content_range = resp.headers.get("content-range", "")
+            total = int(content_range.split("/")[-1]) if "/" in content_range else len(page)
+    except Exception as e:
+        print(f"ADMIN PYQ CHAPTER AUDIT QUESTIONS ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    return {"rows": page, "total": total, "offset": offset, "limit": limit}
+
 # ---------- Contractor Queue "Duplicates" button ----------
 # Checks the contractor's still-pending uploads against the whole bank AND the rest of the
 # queue, reusing /admin/pyq-duplicates' own 50% token-overlap rule and the per-subject corpus
