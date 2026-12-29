@@ -2165,6 +2165,14 @@
        case), a single flex child centers identically with or without these, so this is a no-op
        change for every retry that isn't reading a PDF/image. */
     .inline-regen-spinner { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 16px 0; }
+    /* buildUnansweredAiRow's own calm line + Retry for a reopened chat whose last question never
+       got an answer -- no spinner, no avatar, same minimal text-button look as the PDF upload
+       chip's own Retry (.chat-pdf-chip-retry) rather than a new visual language. */
+    .unanswered-notice { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 2px 0 4px; }
+    .unanswered-notice-text { font-size: 13px; color: rgba(255,255,255,0.45); }
+    .unanswered-retry-btn { background: transparent; border: none; color: #4f8ef7; font-size: 13px; font-weight: 600; padding: 0; cursor: pointer; }
+    .unanswered-retry-btn:hover { text-decoration: underline; }
+    body.light-mode .unanswered-notice-text { color: rgba(0,0,0,0.45) !important; }
     .version-nav { display: flex; align-items: center; gap: 2px; color: #777; user-select: none; }
     .version-nav-btn { background: transparent; border: none; color: #777; cursor: pointer; width: 18px; height: 18px; display: flex; align-items: center; justify-content: center; border-radius: 4px; font-size: 13px; line-height: 1; padding: 0; transition: background 0.15s ease, color 0.15s ease; }
     .version-nav-btn:hover:not(:disabled) { background: #1a1a1a; color: #ccc; }
@@ -8204,10 +8212,11 @@ let selectedImages = [];
       return actions;
     }
 
-    // Actions row for a transient failed-request bubble (see showErrorBubble) and for the
-    // "last message has no answer yet" reload case (see renderMessageRange) -- Retry only, never
-    // Copy/thumbs/Share/version-nav, since there is no real answer underneath either to act on.
-    // Matches Claude.ai's own failed-message treatment: one error state, one way out.
+    // Actions row for a transient failed-request bubble (see showErrorBubble) -- Retry only,
+    // never Copy/thumbs/Share/version-nav, since there is no real answer underneath to act on.
+    // Matches Claude.ai's own failed-message treatment: one error state, one way out. (A reopened
+    // chat whose last question never got an answer gets its own, friendlier treatment instead --
+    // see buildUnansweredAiRow below -- this stays scoped to a genuine request failure.)
     function buildRetryOnlyActionsDiv(timeStr) {
       const actions = document.createElement('div');
       actions.className = 'message-actions';
@@ -8218,6 +8227,39 @@ let selectedImages = [];
         </button>
       `;
       return actions;
+    }
+
+    // "This answer didn't finish." -- built for a reopened chat (renderMessageRange) or a
+    // freshly-clicked Retry on the student's own last message (retryUserMessage) when the
+    // question that follows was never answered: a dropped stream, a closed tab mid-request. No
+    // avatar, no spinner, no Copy/thumbs/Share/time -- there's no real answer here for any of
+    // those to act on, just a calm line and one clear way out, closer to Claude.ai's own
+    // unfinished-response treatment than the old bare empty-bubble-plus-icon row this replaces.
+    // Still builds a real (empty, never shown) .message-bubble.ai inside the row: Retry's own
+    // performAnswerRetry/ensureAiRow write into row.querySelector('.message-bubble') once clicked,
+    // exactly like retrying a real answer -- see performAnswerRetry's own removal of
+    // .unanswered-notice right where it starts dimming that same bubble.
+    function buildUnansweredAiRow(aiIndex) {
+      const row = document.createElement('div');
+      row.className = 'message-row ai';
+      row.dataset.msgIndex = aiIndex;
+      const contentWrapper = document.createElement('div');
+      contentWrapper.className = 'message-content ai';
+      contentWrapper.style.flexDirection = 'column';
+      const bubble = document.createElement('div');
+      bubble.className = 'message-bubble ai';
+      bubble.innerHTML = '<div class="bubble-text"></div>';
+      const notice = document.createElement('div');
+      notice.className = 'unanswered-notice';
+      notice.innerHTML = `
+        <span class="unanswered-notice-text">${t('chat', 'answerDidntFinish')}</span>
+        <button type="button" class="unanswered-retry-btn" onclick="retryMessage(this)">${t('chat', 'retry')}</button>
+      `;
+      contentWrapper.appendChild(bubble);
+      contentWrapper.appendChild(notice);
+      row.appendChild(contentWrapper);
+      chatWindow.appendChild(row);
+      return row;
     }
 
     // Single entry point for every "this /chat attempt failed" UI state (a non-2xx response, a
@@ -8938,9 +8980,9 @@ function plainTextFromMarkdown(text) {
     // keyed off the user row instead of the answer row. If this user message is the newest one and
     // has no answer yet (nothing was ever attempted, or the only attempt failed and left no
     // currentConversation entry -- see showErrorBubble's "never writes to currentConversation" for
-    // why), there is no existing ai row to find: synthesize the same empty Retry-only row
-    // renderMessageRange already builds for a reload that ended on an unanswered user message, then
-    // regenerate into that, which is equivalent to a fresh generate.
+    // why), there is no existing ai row to find: synthesize the same "didn't finish" row
+    // (buildUnansweredAiRow) renderMessageRange already builds for a reload that ended on an
+    // unanswered user message, then regenerate into that, which is equivalent to a fresh generate.
     async function retryUserMessage(btn) {
       if (isStreaming || retryInProgress) return;
       const row = btn.closest('.message-row');
@@ -8951,10 +8993,7 @@ function plainTextFromMarkdown(text) {
       try {
         let aiRow = chatWindow.querySelector(`.message-row.ai[data-msg-index="${aiIndex}"]`);
         if (!aiRow) {
-          const bubble = addMessageRow('ai', '', undefined, aiIndex);
-          aiRow = bubble.closest('.message-row');
-          const oldActions = aiRow.querySelector('.message-actions');
-          if (oldActions) oldActions.replaceWith(buildRetryOnlyActionsDiv(''));
+          aiRow = buildUnansweredAiRow(aiIndex);
         }
         await performAnswerRetry(aiRow, aiIndex);
       } finally {
@@ -8982,6 +9021,15 @@ function plainTextFromMarkdown(text) {
       // real network re-fetch after a reload) so there's immediate feedback either way.
       const bubble = row.querySelector('.message-bubble');
       bubble.classList.add('regenerating');
+      // buildUnansweredAiRow's "This answer didn't finish." notice only applies to a question
+      // that's never been answered -- the moment this retry starts, that stops being true, so it
+      // comes off right here, before streamAIResponse adds its own inline spinner to this same
+      // bubble. Left in place, the notice + its own Retry button would sit on screen next to that
+      // spinner -- two conflicting "what's happening" signals at once, which is the exact look
+      // this whole feature exists to avoid. A no-op for a real answer's retry, which never has
+      // this element.
+      const unansweredNotice = row.querySelector('.unanswered-notice');
+      if (unansweredNotice) unansweredNotice.remove();
 
       // Previously dropped .images/.pdf entirely -- userMsg only ever carries a Storage URL,
       // never the bytes a real vision call needs, so a naive resend here would silently fall
@@ -10987,18 +11035,18 @@ function plainTextFromMarkdown(text) {
       // A /chat failure is never saved to currentConversation (see showErrorBubble) -- if the
       // page gets reloaded (or a different chat opened and back) right after one, or after a tab
       // closed mid-request, the student's own question is the last thing actually persisted, with
-      // no answer ever written. Previously this just rendered as a bare, dead-looking user bubble
-      // with no indication anything needs to happen; Claude's own chat offers Retry here instead.
-      // Guarded to the tail-render call only (beforeNode null, ending at the real array end) --
-      // loadOlderMessages prepends older history with a real anchor and never reaches this message.
-      // Never in SHARE_MODE: a shared snapshot has no live chat behind it for its (possibly
-      // anonymous) viewer to retry, same reasoning as every other action this view already hides.
+      // no answer ever written. Shows the calm "This answer didn't finish." notice + Retry
+      // (buildUnansweredAiRow) instead of leaving a bare, dead-looking user bubble with no
+      // indication anything needs to happen, or (the previous version of this fix) an empty AI
+      // bubble with just a lone Retry icon and no explanation -- no spinner either way, since
+      // nothing is actually generating right now. Guarded to the tail-render call only
+      // (beforeNode null, ending at the real array end) -- loadOlderMessages prepends older
+      // history with a real anchor and never reaches this message. Never in SHARE_MODE: a shared
+      // snapshot has no live chat behind it for its (possibly anonymous) viewer to retry, same
+      // reasoning as every other action this view already hides.
       if (!SHARE_MODE && !beforeNode && endIndexExclusive === messages.length && messages.length > 0 &&
           messages[messages.length - 1].role === 'user') {
-        const bubble = addMessageRow('ai', '', undefined, messages.length);
-        const row = bubble.closest('.message-row');
-        const oldActions = row.querySelector('.message-actions');
-        if (oldActions) oldActions.replaceWith(buildRetryOnlyActionsDiv(''));
+        buildUnansweredAiRow(messages.length);
       }
     }
 
