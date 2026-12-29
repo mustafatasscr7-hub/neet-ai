@@ -268,8 +268,40 @@
     .chapter-audit-result.ok { color: #4ade80; }
     .chapter-audit-result.err { color: #ef4444; }
     .chapter-audit-breakdown { margin: 6px 0 10px 0; padding: 10px; border: 1px solid #1e1e1e; border-radius: 8px; font-size: 12px; color: #ccc; }
-    .chapter-audit-breakdown-row { display: flex; justify-content: space-between; padding: 3px 0; }
+    .chapter-audit-breakdown-row { display: flex; align-items: center; gap: 10px; padding: 3px 0; }
+    .chapter-audit-breakdown-row > span:first-child { flex: 1; word-break: break-word; }
     .chapter-audit-undo-bar { display: flex; align-items: center; gap: 10px; background: #f9731612; border: 1px solid #f9731650; border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 12px; color: #f97316; }
+
+    /* Chapter audit Review drawer -- opens the actual questions (full card: text/options/maths/
+       diagram) behind a Multi-chapter PDFs row, one of its chapter breakdown lines, or the
+       current No-chapter list, so an admin can read each one instead of only seeing a count.
+       A full-width overlay panel, same visual language as #pdfHistoryOverlay, just wider since
+       it holds full question cards rather than a compact list. */
+    #chapterReviewOverlay { position: fixed; inset: 0; background: #000000b0; z-index: 2000; justify-content: center; padding: 20px 14px; overflow-y: auto; }
+    .chapter-review-panel { background: #111; border: 1px solid #2a2a2a; border-radius: 14px; padding: 20px; width: 100%; max-width: 980px; margin: 0 auto; font-family: 'Inter', sans-serif; }
+    .chapter-review-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+    .chapter-review-head h2 { margin: 0; font-size: 16px; color: #ececec; }
+    .chapter-review-subtitle { font-size: 12px; color: #888; margin-top: 4px; word-break: break-word; }
+    .chapter-review-check-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #888; white-space: nowrap; cursor: pointer; }
+    .chapter-review-suggested-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; background: #4f8ef714; border: 1px solid #4f8ef73a; border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 12px; color: #cfe0fb; }
+    .chapter-review-bulk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; background: #0d0d0d; border: 1px solid #1e1e1e; border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; }
+    .chapter-review-suggested-bar select, .chapter-review-bulk-bar select, .chapter-review-card-move select {
+      background: #0d0d0d; border: 1px solid #2a2a2a; border-radius: 6px; color: #ececec; font-size: 12px; padding: 4px 6px; font-family: 'Inter', sans-serif;
+    }
+    /* Same look as .q-edit-btn, minus its margin-left:auto -- that rule is meant for a single
+       "push this one button to the end" Edit button and misaligns a row that (like this
+       drawer's own card/bulk-bar toolbars) has more than one neutral button in it. */
+    .chapter-review-neutral-btn { background: transparent; border: 1px solid #2a2a2a; color: #888; padding: 5px 12px; border-radius: 6px; font-size: 12px; cursor: pointer; font-family: 'Inter', sans-serif; }
+    .chapter-review-neutral-btn:hover { border-color: #3a3a3a; color: #ccc; }
+    .chapter-review-result { font-size: 12px; margin-bottom: 8px; min-height: 14px; }
+    .chapter-review-result.ok { color: #4ade80; }
+    .chapter-review-result.err { color: #ef4444; }
+    .chapter-review-list { max-height: 65vh; overflow-y: auto; overflow-x: hidden; }
+    @media (max-width: 600px) {
+      #chapterReviewOverlay { padding: 8px; }
+      .chapter-review-panel { padding: 12px; }
+      .chapter-review-suggested-bar, .chapter-review-bulk-bar { font-size: 11px; }
+    }
     /* Contractor payout tally table -- compact to match the other admin tables/cards. At desktop
        width (>=1100px, see #dashboard's max-width) all 11 columns fit with no horizontal scroll
        (headers wrap onto a second line rather than forcing the table wider); below that the wrap
@@ -612,6 +644,35 @@
     </div>
   </div>
 
+  <div id="chapterReviewOverlay" style="display:none;">
+    <div class="chapter-review-panel">
+      <div class="chapter-review-head">
+        <div>
+          <h2 id="chapterReviewTitle">Review questions</h2>
+          <div class="chapter-review-subtitle" id="chapterReviewSubtitle"></div>
+        </div>
+        <button type="button" class="q-edit-btn" onclick="closeChapterReviewDrawer()">Close</button>
+      </div>
+      <div id="chapterReviewSuggestedBar" class="chapter-review-suggested-bar" style="display:none;">
+        <span>Suggested chapter:</span>
+        <select id="chapterReviewSuggestedSelect" onchange="changeChapterReviewSuggested(this.value)"></select>
+        <label class="chapter-review-check-label"><input type="checkbox" id="chapterReviewExcludeToggle" onchange="toggleChapterReviewExcludeSuggested(this.checked)"/> Only show questions NOT in the suggested chapter</label>
+      </div>
+      <div id="chapterReviewBulkBar" class="chapter-review-bulk-bar" style="display:none;">
+        <label class="chapter-review-check-label"><input type="checkbox" id="chapterReviewSelectAll" onchange="toggleChapterReviewSelectAll(this.checked)"/> Select all on this page</label>
+        <span class="chapter-audit-note" id="chapterReviewSelectedCount">0 selected</span>
+        <button type="button" class="q-approve-btn" id="chapterReviewBulkBelongsBtn" style="display:none" onclick="chapterReviewBulkBelongs()">Belongs in <span id="chapterReviewBulkBelongsLabel"></span></button>
+        <select id="chapterReviewBulkMoveSelect"><option value="">Move selected to...</option></select>
+        <button type="button" class="chapter-review-neutral-btn" onclick="chapterReviewBulkMove()">Move selected</button>
+        <button type="button" class="chapter-review-neutral-btn" onclick="chapterReviewBulkKeep()">Keep selected as is</button>
+        <button type="button" class="q-delete-btn" onclick="chapterReviewBulkDelete()">Delete selected</button>
+      </div>
+      <div class="chapter-review-result" id="chapterReviewResult"></div>
+      <div id="chapterReviewList" class="chapter-review-list">Loading...</div>
+      <div class="pagination" id="chapterReviewPagination"></div>
+    </div>
+  </div>
+
   <div id="dashboard">
     <div class="db-header">
       <div>
@@ -887,6 +948,7 @@
     let chapterAuditSelectedIds = new Set();
     let chapterAuditOpenBreakdownFor = null; // source_pdf_filename currently expanded, or null
     let chapterAuditBusy = false; // true while a bulk-set/undo request is in flight
+    let chapterAuditMultiPdfsList = []; // last-loaded multi-chapter-pdfs rows, looked up by the Review drawer's entry points
 
     // Same full PYQ chapter-tagging syllabus as admin-pdf-review.html's own NEET_SYLLABUS (kept
     // in sync manually, same as that page's own comment on its copy) -- NOT the NCERT-content
@@ -1003,6 +1065,7 @@
         const data = await res.json();
         if (data.error) { list.textContent = 'Could not load: ' + data.error; return; }
         const pdfs = data.pdfs || [];
+        chapterAuditMultiPdfsList = pdfs; // looked up by Review buttons -- see openChapterReviewForPdf
         const headerSummary = document.getElementById('chapterAuditHeaderSummary');
         if (headerSummary) headerSummary.textContent = `${pdfs.length} multi-chapter PDF${pdfs.length === 1 ? '' : 's'}`;
         if (pdfs.length === 0) { list.innerHTML = '<div class="chapter-audit-note">No source PDF is currently spread across more than one chapter.</div>'; return; }
@@ -1028,6 +1091,7 @@
         <td>${Math.round(p.top_chapter_share * 100)}%</td>
         <td>
           <button type="button" class="dup-toggle-btn" onclick="toggleChapterAuditBreakdown('${key}')">${isOpen ? 'Hide' : 'Details'}</button>
+          <button type="button" class="dup-toggle-btn" onclick="openChapterReviewForPdf('${key}')">Review</button>
         </td>
       </tr>
       ${isOpen ? `<tr><td colspan="7"><div class="chapter-audit-breakdown" id="chapterAuditBreakdown-${key}">Loading...</div>
@@ -1052,7 +1116,8 @@
         const data = await res.json();
         if (data.error) { el.textContent = 'Could not load: ' + data.error; return; }
         el.innerHTML = (data.breakdown || []).map(b =>
-          `<div class="chapter-audit-breakdown-row"><span>${escapeHtml(b.chapter || '(no chapter)')}</span><span>${b.count}</span></div>`).join('');
+          `<div class="chapter-audit-breakdown-row"><span>${escapeHtml(b.chapter || '(no chapter)')}</span><span>${b.count}</span>` +
+          `<button type="button" class="dup-toggle-btn" onclick="openChapterReviewForBreakdownLine('${key}', '${encodeURIComponent(b.chapter || '')}')">Review</button></div>`).join('');
       } catch (e) {
         el.textContent = 'Could not reach server.';
       }
@@ -1113,7 +1178,10 @@
       const body = document.getElementById('chapterAuditBody');
       chapterAuditSelectedIds.clear();
       body.innerHTML = `
-        <div class="chapter-audit-filters">${chapterAuditFilterRowHtml(chapterAuditNoChapterFilters, true)}</div>
+        <div class="chapter-audit-filters">
+          ${chapterAuditFilterRowHtml(chapterAuditNoChapterFilters, true)}
+          <button type="button" class="dup-toggle-btn" onclick="openChapterReviewForNoChapterList()">Review these questions</button>
+        </div>
         <div id="chapterAuditNoChapterList">Loading...</div>
       `;
       const list = document.getElementById('chapterAuditNoChapterList');
@@ -1266,6 +1334,420 @@
       } catch (e) {
         list.textContent = 'Could not reach server.';
       }
+    }
+
+    // ---- Review drawer: the actual questions behind one Chapter audit selection ----
+    // Opened from a Multi-chapter PDFs row, one of its chapter breakdown lines, or the current
+    // No-chapter list's own "Review these questions" button. Deliberately its own small bit of
+    // state (never currentRows/selectedIds) so it can't desync the main list's bulk bar, and a
+    // fresh GET each page turn (never currentRows's client-side cache) so a chapter change made
+    // from here is immediately reflected if the same question is paged back into view.
+    const CHAPTER_REVIEW_PAGE_SIZE = 20;
+    const CHAPTER_REVIEW_BULK_CAP = 50;
+    let chapterReviewCtx = null;         // {mode, source_pdf_filename, chapter, no_chapter, subject, review_status, suggestedChapter}
+    let chapterReviewOffset = 0;
+    let chapterReviewTotal = 0;
+    let chapterReviewRows = [];          // current page, already drawer-filtered (see chapterReviewKeptIds)
+    let chapterReviewSelectedIds = new Set();
+    let chapterReviewKeptIds = new Set(); // "Keep as is" -- this drawer session only, cleared on open, never saved
+    let chapterReviewExcludeSuggested = false;
+    let chapterReviewBusy = false;
+
+    function openChapterReviewForPdf(key) {
+      const filename = decodeURIComponent(key);
+      const pdf = chapterAuditMultiPdfsList.find(p => p.source_pdf_filename === filename);
+      if (!pdf) return;
+      openChapterReviewDrawer({ mode: 'pdf', source_pdf_filename: pdf.source_pdf_filename, subject: pdf.subject, suggestedChapter: pdf.top_chapter });
+    }
+
+    function openChapterReviewForBreakdownLine(key, chapterKey) {
+      const filename = decodeURIComponent(key);
+      const chapter = decodeURIComponent(chapterKey);
+      const pdf = chapterAuditMultiPdfsList.find(p => p.source_pdf_filename === filename);
+      if (!pdf) return;
+      const ctx = { mode: 'pdf-chapter', source_pdf_filename: filename, subject: pdf.subject, suggestedChapter: pdf.top_chapter };
+      if (chapter) ctx.chapter = chapter; else ctx.no_chapter = true;
+      openChapterReviewDrawer(ctx);
+    }
+
+    function openChapterReviewForNoChapterList() {
+      openChapterReviewDrawer({
+        mode: 'nochapter', no_chapter: true,
+        subject: chapterAuditNoChapterFilters.subject || '',
+        review_status: chapterAuditNoChapterFilters.review_status || '',
+        source_pdf_filename: chapterAuditNoChapterFilters.source_pdf_filename || '',
+      });
+    }
+
+    function openChapterReviewDrawer(ctx) {
+      chapterReviewCtx = ctx;
+      chapterReviewOffset = 0;
+      chapterReviewSelectedIds = new Set();
+      chapterReviewKeptIds = new Set();
+      chapterReviewExcludeSuggested = false;
+      document.getElementById('chapterReviewOverlay').style.display = 'flex';
+      renderChapterReviewHead();
+      loadChapterReviewPage();
+    }
+
+    function closeChapterReviewDrawer() {
+      document.getElementById('chapterReviewOverlay').style.display = 'none';
+      chapterReviewCtx = null;
+    }
+
+    function chapterReviewSubtitleText(ctx) {
+      if (ctx.mode === 'nochapter') {
+        const parts = [ctx.subject, ctx.review_status, ctx.source_pdf_filename].filter(Boolean);
+        return 'No chapter' + (parts.length ? ' - ' + parts.join(' - ') : '');
+      }
+      const parts = [ctx.source_pdf_filename, ctx.chapter || (ctx.no_chapter ? '(no chapter)' : '')].filter(Boolean);
+      return parts.join(' - ');
+    }
+
+    function renderChapterReviewHead() {
+      const ctx = chapterReviewCtx;
+      document.getElementById('chapterReviewTitle').textContent = ctx.mode === 'nochapter' ? 'Review: No chapter' : 'Review questions';
+      document.getElementById('chapterReviewSubtitle').textContent = chapterReviewSubtitleText(ctx);
+      const bar = document.getElementById('chapterReviewSuggestedBar');
+      if (ctx.suggestedChapter) {
+        bar.style.display = 'flex';
+        const sel = document.getElementById('chapterReviewSuggestedSelect');
+        sel.innerHTML = chapterAuditChaptersFor(ctx.subject).map(c =>
+          `<option value="${escapeHtml(c)}"${c === ctx.suggestedChapter ? ' selected' : ''}>${escapeHtml(c)}</option>`).join('');
+        document.getElementById('chapterReviewExcludeToggle').checked = chapterReviewExcludeSuggested;
+      } else {
+        bar.style.display = 'none';
+      }
+    }
+
+    async function changeChapterReviewSuggested(value) {
+      if (!value) return;
+      chapterReviewCtx.suggestedChapter = value;
+      chapterReviewOffset = 0;
+      chapterReviewSelectedIds = new Set();
+      renderChapterReviewHead();
+      await loadChapterReviewPage();
+    }
+
+    async function toggleChapterReviewExcludeSuggested(checked) {
+      chapterReviewExcludeSuggested = checked;
+      chapterReviewOffset = 0;
+      chapterReviewSelectedIds = new Set();
+      await loadChapterReviewPage();
+    }
+
+    function chapterReviewQueryParams() {
+      const ctx = chapterReviewCtx;
+      const params = new URLSearchParams({ offset: String(chapterReviewOffset), limit: String(CHAPTER_REVIEW_PAGE_SIZE) });
+      if (ctx.source_pdf_filename) params.set('source_pdf_filename', ctx.source_pdf_filename);
+      if (ctx.subject) params.set('subject', ctx.subject);
+      if (ctx.review_status) params.set('review_status', ctx.review_status);
+      if (ctx.chapter) params.set('chapter', ctx.chapter);
+      else if (ctx.no_chapter) params.set('no_chapter', 'true');
+      else if (ctx.suggestedChapter && chapterReviewExcludeSuggested) params.set('exclude_chapter', ctx.suggestedChapter);
+      return params;
+    }
+
+    async function loadChapterReviewPage() {
+      const list = document.getElementById('chapterReviewList');
+      list.innerHTML = 'Loading...';
+      chapterReviewShowResult('', false, true);
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-chapter-audit/questions?${chapterReviewQueryParams().toString()}`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { list.innerHTML = `<div class="chapter-audit-note">Could not load: ${escapeHtml(data.error)}</div>`; return; }
+        chapterReviewRows = (data.rows || []).filter(r => !chapterReviewKeptIds.has(r.id));
+        chapterReviewTotal = data.total || 0;
+        renderChapterReviewList();
+        renderChapterReviewPagination();
+      } catch (e) {
+        list.innerHTML = '<div class="chapter-audit-note">Could not reach server.</div>';
+      }
+    }
+
+    function chapterReviewRowHtml(q) {
+      const ctx = chapterReviewCtx;
+      const correctLetter = (q.correct_answer || '').toLowerCase().trim();
+      const opts = ['a', 'b', 'c', 'd'].map(opt => {
+        if (!q['option_' + opt] && !q['option_' + opt + '_diagram_url']) return '';
+        const isCorrect = opt === correctLetter;
+        const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-diagram-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}">` : '';
+        return `<div class="q-option${isCorrect ? ' correct' : ''}"><strong>${opt.toUpperCase()})</strong> <span>${parseWithMath(q['option_' + opt])}${optImg}</span></div>`;
+      }).join('');
+      const chapterLabel = q.chapter ? escapeHtml(q.chapter) : '<span class="q-warn">No chapter</span>';
+      const showBelongs = !!(ctx.suggestedChapter && q.chapter !== ctx.suggestedChapter);
+      const waiting = !!q.review_status && q.review_status !== 'approved';
+      const chapters = chapterAuditChaptersFor(q.subject);
+      return `
+        <div class="question-card" id="chapter-review-card-${q.id}">
+          <label class="q-select-corner"><input type="checkbox" class="chapter-review-row-check" value="${q.id}" ${chapterReviewSelectedIds.has(q.id) ? 'checked' : ''} onchange="onChapterReviewRowCheck('${q.id}', this.checked)"/></label>
+          <div class="q-meta">
+            <div class="q-meta-primary">
+              <span class="q-year">${q.year || ''}</span>
+              ${subjectLabelHtml(q)}
+              <span>${chapterLabel}</span>
+              ${reviewStatusHtml(q)}
+              ${!q.is_active ? '<span class="q-inactive-flag">Inactive</span>' : ''}
+            </div>
+            <div class="q-meta-secondary">${escapeHtml(q.source_pdf_filename || '')}</div>
+          </div>
+          <div class="q-text">${parseWithMath(q.question)}</div>
+          ${q.diagram_url ? `<img class="q-diagram-img" src="${escapeHtml(q.diagram_url)}">` : ''}
+          <div class="q-options">${opts}</div>
+          <div class="q-admin-bar">
+            <span class="q-admin-id">${q.id}</span>
+            ${showBelongs ? `<button type="button" class="q-approve-btn" onclick="chapterReviewBelongs('${q.id}')">Belongs in ${escapeHtml(ctx.suggestedChapter)}</button>` : ''}
+            <select id="chapter-review-move-${q.id}">
+              <option value="">Move to other chapter...</option>
+              ${chapters.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')}
+            </select>
+            <button type="button" class="chapter-review-neutral-btn" onclick="chapterReviewMove('${q.id}')">Move</button>
+            <button type="button" class="chapter-review-neutral-btn" onclick="chapterReviewKeep('${q.id}')">Keep as is</button>
+            ${waiting ? `<button type="button" class="q-approve-btn" onclick="chapterReviewApprove('${q.id}', this)">Approve</button>` : ''}
+            <button type="button" class="q-delete-btn" onclick="chapterReviewDelete('${q.id}')">Delete</button>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderChapterReviewList() {
+      const list = document.getElementById('chapterReviewList');
+      list.innerHTML = chapterReviewRows.length === 0
+        ? '<div class="chapter-audit-note">No matching questions on this page.</div>'
+        : chapterReviewRows.map(chapterReviewRowHtml).join('');
+      renderChapterReviewBulkBar();
+    }
+
+    function renderChapterReviewPagination() {
+      const el = document.getElementById('chapterReviewPagination');
+      const totalPages = Math.max(1, Math.ceil(chapterReviewTotal / CHAPTER_REVIEW_PAGE_SIZE));
+      const curPage = Math.floor(chapterReviewOffset / CHAPTER_REVIEW_PAGE_SIZE) + 1;
+      el.innerHTML = `
+        <button onclick="chapterReviewChangePage(-1)" ${chapterReviewOffset === 0 ? 'disabled' : ''}>← Prev</button>
+        <span class="page-info">Page ${curPage} of ${totalPages} (${chapterReviewTotal} total)</span>
+        <button onclick="chapterReviewChangePage(1)" ${chapterReviewOffset + CHAPTER_REVIEW_PAGE_SIZE >= chapterReviewTotal ? 'disabled' : ''}>Next →</button>
+      `;
+    }
+
+    function chapterReviewChangePage(delta) {
+      const next = chapterReviewOffset + delta * CHAPTER_REVIEW_PAGE_SIZE;
+      if (next < 0) return;
+      chapterReviewOffset = next;
+      chapterReviewSelectedIds = new Set();
+      loadChapterReviewPage();
+    }
+
+    function onChapterReviewRowCheck(id, checked) {
+      if (checked) {
+        if (chapterReviewSelectedIds.size >= CHAPTER_REVIEW_BULK_CAP) {
+          alert(`You can select at most ${CHAPTER_REVIEW_BULK_CAP} questions at a time.`);
+          const cb = document.querySelector(`.chapter-review-row-check[value="${id}"]`);
+          if (cb) cb.checked = false;
+          return;
+        }
+        chapterReviewSelectedIds.add(id);
+      } else {
+        chapterReviewSelectedIds.delete(id);
+      }
+      renderChapterReviewBulkBar();
+    }
+
+    function toggleChapterReviewSelectAll(checked) {
+      if (checked) {
+        for (const q of chapterReviewRows) {
+          if (chapterReviewSelectedIds.size >= CHAPTER_REVIEW_BULK_CAP) break;
+          chapterReviewSelectedIds.add(q.id);
+        }
+      } else {
+        chapterReviewRows.forEach(q => chapterReviewSelectedIds.delete(q.id));
+      }
+      renderChapterReviewList();
+    }
+
+    function renderChapterReviewBulkBar() {
+      const bar = document.getElementById('chapterReviewBulkBar');
+      const count = chapterReviewSelectedIds.size;
+      document.getElementById('chapterReviewSelectedCount').textContent = `${count} selected`;
+      bar.style.display = count > 0 ? 'flex' : 'none';
+      const belongsBtn = document.getElementById('chapterReviewBulkBelongsBtn');
+      if (chapterReviewCtx && chapterReviewCtx.suggestedChapter) {
+        belongsBtn.style.display = '';
+        document.getElementById('chapterReviewBulkBelongsLabel').textContent = chapterReviewCtx.suggestedChapter;
+      } else {
+        belongsBtn.style.display = 'none';
+      }
+      const selectAllCb = document.getElementById('chapterReviewSelectAll');
+      if (selectAllCb) selectAllCb.checked = chapterReviewRows.length > 0 && chapterReviewRows.every(q => chapterReviewSelectedIds.has(q.id));
+      const moveSelect = document.getElementById('chapterReviewBulkMoveSelect');
+      if (moveSelect && chapterReviewCtx) {
+        const selectedSubjects = new Set(chapterReviewRows.filter(q => chapterReviewSelectedIds.has(q.id)).map(q => q.subject));
+        const subj = chapterReviewCtx.subject || (selectedSubjects.size === 1 ? [...selectedSubjects][0] : '');
+        moveSelect.innerHTML = '<option value="">Move selected to...</option>' +
+          chapterAuditChaptersFor(subj).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+      }
+    }
+
+    function chapterReviewShowResult(text, isErr, neutral) {
+      const el = document.getElementById('chapterReviewResult');
+      el.textContent = text;
+      el.className = 'chapter-review-result' + (neutral ? '' : (isErr ? ' err' : ' ok'));
+    }
+
+    function refreshChapterAuditOuterView() {
+      if (chapterAuditView === 'multi') chapterAuditOpenBreakdownFor = null; // its counts are now stale -- same as setAllChapterAuditPdf's own collapse-after-change
+      renderChapterAuditView();
+    }
+
+    // Shared by the single "Belongs in X"/"Move to other chapter" buttons and their bulk
+    // versions -- same /admin/pyq-chapter-audit/bulk-set endpoint the rest of Chapter audit
+    // already uses (refreshes embeddings, resolves class when unambiguous, never touches
+    // review_status or attribution), just scoped to these ids instead of a whole PDF.
+    async function chapterReviewSetChapter(ids, chapter) {
+      if (chapterReviewBusy || !ids.length) return;
+      const selectedSubjects = new Set(chapterReviewRows.filter(q => ids.includes(q.id)).map(q => q.subject));
+      const subject = chapterReviewCtx.subject || (selectedSubjects.size === 1 ? [...selectedSubjects][0] : null);
+      if (!subject) { chapterReviewShowResult('Selected questions span more than one subject - narrow the filter first.', true); return; }
+      chapterReviewBusy = true;
+      chapterReviewShowResult('Updating... this can take a moment (embeddings are being refreshed too).', false, true);
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-chapter-audit/bulk-set`, {
+          method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ subject, chapter, ids })
+        });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { chapterReviewShowResult('Failed: ' + data.error, true); return; }
+        chapterReviewShowResult(`Set ${data.count} question(s) to "${chapter}".`, false);
+        ids.forEach(id => chapterReviewSelectedIds.delete(id));
+        checkChapterAuditUndoAvailable();
+        await loadChapterReviewPage();
+        refreshChapterAuditOuterView();
+      } catch (e) {
+        chapterReviewShowResult('Failed - check connection.', true);
+      } finally {
+        chapterReviewBusy = false;
+      }
+    }
+
+    function chapterReviewBelongs(id) {
+      chapterReviewSetChapter([id], chapterReviewCtx.suggestedChapter);
+    }
+
+    function chapterReviewMove(id) {
+      const sel = document.getElementById('chapter-review-move-' + id);
+      const chapter = sel ? sel.value : '';
+      if (!chapter) { alert('Pick a chapter first.'); return; }
+      chapterReviewSetChapter([id], chapter);
+    }
+
+    function chapterReviewBulkBelongs() {
+      chapterReviewSetChapter([...chapterReviewSelectedIds], chapterReviewCtx.suggestedChapter);
+    }
+
+    function chapterReviewBulkMove() {
+      const sel = document.getElementById('chapterReviewBulkMoveSelect');
+      const chapter = sel ? sel.value : '';
+      if (!chapter) { alert('Pick a chapter first.'); return; }
+      chapterReviewSetChapter([...chapterReviewSelectedIds], chapter);
+    }
+
+    // "Keep as is" -- no database write at all (requirement: no chapter/review_status change),
+    // just drops the row out of this drawer session's own filtered view so it stops nagging the
+    // admin on this pass. Nothing here survives closing the drawer.
+    function chapterReviewKeep(id) {
+      chapterReviewKeptIds.add(id);
+      chapterReviewSelectedIds.delete(id);
+      chapterReviewRows = chapterReviewRows.filter(q => q.id !== id);
+      renderChapterReviewList();
+    }
+
+    function chapterReviewBulkKeep() {
+      const ids = [...chapterReviewSelectedIds];
+      ids.forEach(id => { chapterReviewKeptIds.add(id); chapterReviewSelectedIds.delete(id); });
+      chapterReviewRows = chapterReviewRows.filter(q => !ids.includes(q.id));
+      renderChapterReviewList();
+    }
+
+    // Approve -- only ever rendered for a row still awaiting review (review_status set and not
+    // already "approved"), so this is always the postReview branch of the main list's own
+    // approveOneQuietly, never its reviewed-flag fallback for a null review_status row.
+    async function chapterReviewApprove(id, btnEl) {
+      const originalLabel = btnEl.textContent;
+      btnEl.disabled = true;
+      btnEl.textContent = 'Approving...';
+      const result = await postReview([id], 'approved');
+      if (result.error === 'unauthorized') return logout();
+      if (result.error) { alert('Approve failed: ' + result.error); btnEl.disabled = false; btnEl.textContent = originalLabel; return; }
+      chapterReviewRows = chapterReviewRows.filter(q => q.id !== id);
+      chapterReviewSelectedIds.delete(id);
+      renderChapterReviewList();
+      loadReviewSummary();
+    }
+
+    function chapterReviewPreviewText(q) {
+      const text = (q.question || '').replace(/\s+/g, ' ').trim();
+      return text.slice(0, 100) + (text.length > 100 ? '...' : '');
+    }
+
+    // Reuses the same admin delete path (/admin/pyq-delete) as the rest of this page -- a real,
+    // permanent DELETE that still writes pyq_delete_log, same as every other Delete button here.
+    // No undo here: Chapter audit's own one-shot Undo only ever reverts a chapter/class bulk-set.
+    async function chapterReviewDeleteOneQuietly(id) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 20000);
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-delete/${id}`, { method: 'DELETE', headers: authHeaders(), signal: controller.signal });
+        if (res.status === 401) return { error: 'unauthorized' };
+        if (!res.ok) return { error: await describeHttpError(res) };
+        const data = await res.json();
+        return data.error ? { error: data.error } : { success: true };
+      } catch (e) {
+        if (e.name === 'AbortError') return { error: 'Timed out waiting for the server -- check your connection and try again.' };
+        return { error: 'Could not reach server.' };
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    async function chapterReviewDelete(id) {
+      const row = chapterReviewRows.find(q => q.id === id);
+      const preview = row ? chapterReviewPreviewText(row) : id;
+      const ok = await showConfirmModal(
+        `Permanently delete this question from Supabase?\n\n"${preview}"\n\nThis cannot be undone here (Chapter audit's Undo only covers chapter changes).`,
+        { confirmLabel: 'Delete', danger: true }
+      );
+      if (!ok) return;
+      const result = await chapterReviewDeleteOneQuietly(id);
+      if (result.error === 'unauthorized') return logout();
+      if (result.error) { alert('Delete failed: ' + result.error); return; }
+      chapterReviewRows = chapterReviewRows.filter(q => q.id !== id);
+      chapterReviewSelectedIds.delete(id);
+      renderChapterReviewList();
+      refreshChapterAuditOuterView();
+    }
+
+    async function chapterReviewBulkDelete() {
+      const ids = [...chapterReviewSelectedIds];
+      if (!ids.length) return;
+      const matched = chapterReviewRows.filter(q => ids.includes(q.id));
+      const previews = matched.slice(0, 5).map(q => '- ' + chapterReviewPreviewText(q));
+      const more = ids.length > previews.length ? `\n...and ${ids.length - previews.length} more` : '';
+      const ok = await showConfirmModal(
+        `Permanently delete ${ids.length} question(s) from Supabase?\n\n${previews.join('\n')}${more}\n\nThis cannot be undone here (Chapter audit's Undo only covers chapter changes).`,
+        { confirmLabel: 'Delete', danger: true }
+      );
+      if (!ok) return;
+      const results = await Promise.all(ids.map(id => chapterReviewDeleteOneQuietly(id)));
+      if (results.some(r => r.error === 'unauthorized')) return logout();
+      const succeeded = new Set();
+      const failures = [];
+      ids.forEach((id, i) => { if (results[i].error) failures.push(results[i].error); else succeeded.add(id); });
+      chapterReviewRows = chapterReviewRows.filter(q => !succeeded.has(q.id));
+      succeeded.forEach(id => chapterReviewSelectedIds.delete(id));
+      renderChapterReviewList();
+      refreshChapterAuditOuterView();
+      if (failures.length) alert(`${failures.length} question(s) failed to delete: ${failures.slice(0, 3).join(' / ')}${failures.length > 3 ? '...' : ''}.`);
     }
 
     // Auto-approve (pyq_auto_approve.sql) -- codes auto_check can put in a row's auto_reasons.
