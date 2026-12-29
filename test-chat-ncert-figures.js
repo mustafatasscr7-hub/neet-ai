@@ -37,7 +37,7 @@ const escapeHtmlBlock = extractBlock(
 
 const exportNames = [
   'renderNcertFigureHtml', 'renderNcertFiguresHtml', 'hydrateNcertFigureImages',
-  'resolveNcertFigureUrl', 'renderNcertSectionsCardHtml',
+  'resolveNcertFigureUrl', 'renderNcertSectionsCardHtml', 'getActiveNcertQuotes',
 ];
 
 function fakeImg(figurePath, alt) {
@@ -256,6 +256,52 @@ async function test(name, fn) {
     const { mod } = makeModule();
     assert.doesNotThrow(() => mod.hydrateNcertFigureImages(fakeContainer([])));
     assert.doesNotThrow(() => mod.hydrateNcertFigureImages(null));
+  });
+
+  console.log('\ngetActiveNcertQuotes -- reload and shared-chat views read the SAVED figures, not a live stream');
+  await test('a saved message with versions[]: active version\'s ncertQuotes (figures included) comes back', () => {
+    const { mod } = makeModule();
+    const savedQuotes = [{ quote: 'A gas expands to fill its container.', citation: 'Ch 1, States of Matter', figures_below: [{ path: 'ncert-figures/a.webp', caption: 'Expansion diagram' }] }];
+    const msgObj = { role: 'ai', text: 'answer text', versions: [{ text: 'answer text', ncertQuotes: savedQuotes }], activeVersionIndex: 0 };
+    assert.deepStrictEqual(mod.getActiveNcertQuotes(msgObj), savedQuotes);
+  });
+
+  await test('a retried message: switching activeVersionIndex switches which saved figures come back', () => {
+    const { mod } = makeModule();
+    const v0Quotes = [{ quote: 'First try quote.', citation: 'Ch 1, A', figures_below: [{ path: 'ncert-figures/v0.webp', caption: 'v0 fig' }] }];
+    const msgObj = { role: 'ai', versions: [{ text: 'first', ncertQuotes: v0Quotes }, { text: 'retry', ncertQuotes: null }], activeVersionIndex: 0 };
+    assert.deepStrictEqual(mod.getActiveNcertQuotes(msgObj), v0Quotes);
+    msgObj.activeVersionIndex = 1;
+    assert.strictEqual(mod.getActiveNcertQuotes(msgObj), null, 'a retry with no "From NCERT" block of its own carries no quotes/figures, independent of version 0');
+  });
+
+  await test('a message saved before version history shipped (no versions[] at all) falls back to its own ncertQuotes', () => {
+    const { mod } = makeModule();
+    const legacyQuotes = [{ quote: 'Legacy saved quote.', citation: 'Ch 2, B' }];
+    assert.deepStrictEqual(mod.getActiveNcertQuotes({ role: 'ai', text: 'x', ncertQuotes: legacyQuotes }), legacyQuotes);
+    assert.strictEqual(mod.getActiveNcertQuotes({ role: 'ai', text: 'x' }), null);
+    assert.strictEqual(mod.getActiveNcertQuotes(null), null);
+  });
+
+  console.log('\nFull reload/shared-view chain: saved msgObj -> getActiveNcertQuotes -> card HTML -> hydrated <img> src');
+  await test('a reloaded/shared message with a saved figure renders and hydrates exactly like a live one', async () => {
+    const { mod } = makeModule({
+      fetchImpl: async () => ({ ok: true, json: async () => ({ urls: { 'ncert-figures/reload.webp': 'https://signed/reload' }, expires_in: 604800 }) }),
+    });
+    // This is exactly the three-step chain addMessageRow/renderMessageRange and renderSharedChat
+    // (chat.html) run per message on reload/share: look up this version's saved quotes, render
+    // the card HTML (figures included), then hydrate whatever <img data-ncert-figure-path>
+    // landed in the DOM -- nothing here is specific to the live-stream path.
+    const msgObj = { role: 'ai', text: 'answer', versions: [{ text: 'answer', ncertQuotes: [
+      { quote: 'A reloaded quote.', citation: 'Ch 3, C', figures_below: [{ path: 'ncert-figures/reload.webp', caption: 'Reloaded figure' }] },
+    ] }], activeVersionIndex: 0 };
+    const quotes = mod.getActiveNcertQuotes(msgObj);
+    const cardHtml = mod.renderNcertSectionsCardHtml(quotes);
+    assert(cardHtml.includes('data-ncert-figure-path="ncert-figures/reload.webp"'), cardHtml);
+    const img = fakeImg('ncert-figures/reload.webp', 'Reloaded figure');
+    mod.hydrateNcertFigureImages(fakeContainer([img]));
+    await new Promise(r => setTimeout(r, 10));
+    assert.strictEqual(img.src, 'https://signed/reload', 'the figure reference survived reload and resolved to a real image, not just a caption fallback');
   });
 
   console.log(`\nTOTAL: ${passed} passed, ${failed} failed`);
