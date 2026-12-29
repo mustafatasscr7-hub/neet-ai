@@ -2068,6 +2068,7 @@
             source: 'Personalised Test'
           });
         }
+        invalidateContextCache(session.access_token);
       } catch (e) {
         console.log('Saved-question flush error:', e);
       }
@@ -2185,6 +2186,7 @@
             source: 'Mistake Journal'
           }, { onConflict: 'user_id,question_id' });
         }
+        if (wrongQuestions.length) invalidateContextCache(session.access_token);
       } catch (e) {
         console.log('Mistake save error:', e);
       }
@@ -2314,6 +2316,7 @@
         source: 'Personalised Test Results'
       });
       if (error) { alert('Failed to save.'); return; }
+      invalidateContextCache(session.access_token);
       const btn = document.getElementById('review-save-' + i);
       if (btn) { btn.textContent = 'Saved'; btn.style.borderColor = '#4ade80'; btn.style.color = '#4ade80'; btn.disabled = true; }
     }

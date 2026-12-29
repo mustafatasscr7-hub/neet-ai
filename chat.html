@@ -6679,6 +6679,7 @@ let selectedImages = [];
               saveBtn.disabled = false;
               return;
             }
+            invalidateContextCache(session.access_token);
             saveBtn.textContent = 'Saved';
             saveBtn.style.borderColor = '#4ade80';
             saveBtn.style.color = '#4ade80';
