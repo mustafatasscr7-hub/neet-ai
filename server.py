@@ -10125,7 +10125,7 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
     # _looks_like_bare_continuation for how conservative this is.
     has_prior_context = bool(history) or bool(running_summary)
     skip_ncert_search = is_file_only_turn or _looks_like_bare_continuation(text, images, pdf, has_prior_context)
-    diagram_exists_coro = _diagram_exists_for(text) if not images and not pdf else _empty_bool()
+    diagram_exists_coro = _time_coro(_diagram_exists_for(text), "diagram_exists") if not images and not pdf else _empty_bool()
     # `and not skip_ncert_search` added alongside the continuation-skip case above: without it, a
     # bare continuation (not images, not pdf, non-empty text) would leave sections_candidate True
     # even though skip_ncert_search's own branch below never awaits plan_for_sections_coro/
@@ -10147,8 +10147,8 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         mistake_rows = mock_wrong_rows = []
         diagram_exists = False
     else:
-        mistake_rows_coro = fetch_student_mistake_rows(user_id) if (personalize and user_id) else _empty_list()
-        mock_wrong_rows_coro = fetch_mock_wrong_rows(user_id) if (personalize and user_id) else _empty_list()
+        mistake_rows_coro = _time_coro(fetch_student_mistake_rows(user_id), "student_history") if (personalize and user_id) else _empty_list()
+        mock_wrong_rows_coro = _time_coro(fetch_mock_wrong_rows(user_id), "student_history") if (personalize and user_id) else _empty_list()
         search_stats = {}
         # Language decided once up front (not re-derived from search_stats below) so the v2
         # dispatch and the spelling-retry re-search agree on it even before the first search
@@ -14080,6 +14080,17 @@ async def admin_loadtest_timing(request: Request):
         # regardless of environment, surfaced here (staging-only, like the rest of this endpoint).
         "plan_cache": {
             "hits": _plan_cache_hits, "misses": _plan_cache_misses, "invalidations": _plan_cache_invalidations,
+        },
+        # Redis student-history cache (see fetch_student_mistake_rows/fetch_mock_wrong_rows/
+        # invalidate_context_cache) -- same counting convention as plan_cache above.
+        "context_cache": {
+            "hits": _context_cache_hits, "misses": _context_cache_misses, "invalidations": _context_cache_invalidations,
+        },
+        # Redis diagram-exists cache (see _diagram_exists_for/bump_diagrams_version) -- same
+        # counting convention as plan_cache above; "invalidations" here counts version bumps, not
+        # individual key deletes.
+        "diagram_cache": {
+            "hits": _diagram_cache_hits, "misses": _diagram_cache_misses, "invalidations": _diagram_cache_invalidations,
         },
     }
 
