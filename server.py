@@ -234,11 +234,16 @@ async def lifespan(app: FastAPI):
     # answer_cache_log/ncert_retrieval_log rows to Supabase; cancelled on shutdown below, then a
     # final full drain so nothing still queued at that point is silently lost on a clean deploy.
     analytics_flush_task = asyncio.create_task(_analytics_flush_loop())
+    # Staging-only diagnostic (see _push_worker_snapshot's own comment); self-gates on
+    # _timing_enabled() every tick, same as lag_monitor_task above, so starting it unconditionally
+    # costs production nothing beyond one idle asyncio task waking up every few seconds.
+    worker_snapshot_task = asyncio.create_task(_worker_snapshot_loop())
     yield
     lag_monitor_task.cancel()
     geoip_task.cancel()
     keepalive_task.cancel()
     analytics_flush_task.cancel()
+    worker_snapshot_task.cancel()
     try:
         await analytics_flush_task
     except asyncio.CancelledError:
@@ -2285,7 +2290,16 @@ class _Timer:
         return self
     async def __aexit__(self, *exc):
         _outbound_label_var.reset(self._token)
-        _record_timing(self.step, time.monotonic() - self._start)
+        elapsed = time.monotonic() - self._start
+        _record_timing(self.step, elapsed)
+        # Per-request slow-chat breakdown (see _timing_breakdown_var above) -- None outside a
+        # /chat request whose first byte ends up over _SLOW_CHAT_THRESHOLD_SECONDS, so this is a
+        # single contextvar read (cheap) for every other timed step everywhere in this file.
+        # Summed, not overwritten: a step name can legitimately fire more than once per request
+        # (e.g. "student_history" for both mistake_rows and mock_wrong_rows).
+        breakdown = _timing_breakdown_var.get()
+        if breakdown is not None:
+            breakdown[self.label] = breakdown.get(self.label, 0.0) + elapsed
         return False
 
 def _timing_step(step: str):
@@ -2343,6 +2357,24 @@ async def _event_loop_lag_monitor():
             cutoff = now - _TIMING_WINDOW_SECONDS
             while _event_loop_lag_samples and _event_loop_lag_samples[0][0] < cutoff:
                 _event_loop_lag_samples.popleft()
+            # Piggybacked on this same 100ms tick -- see _thread_executor_queue_samples/
+            # _anyio_limiter_wait_samples' own comment (above _default_executor_queue_depth) for
+            # why these two live here instead of their own loop. Each introspection helper already
+            # swallows its own exceptions and returns None on failure; this try/except is only an
+            # extra belt-and-suspenders guard against this monitor loop ever dying mid-run.
+            try:
+                qdepth = _default_executor_queue_depth()
+                if qdepth is not None:
+                    _thread_executor_queue_samples.append((now, qdepth))
+                    while _thread_executor_queue_samples and _thread_executor_queue_samples[0][0] < cutoff:
+                        _thread_executor_queue_samples.popleft()
+                waiting = _anyio_limiter_tasks_waiting()
+                if waiting is not None:
+                    _anyio_limiter_wait_samples.append((now, waiting))
+                    while _anyio_limiter_wait_samples and _anyio_limiter_wait_samples[0][0] < cutoff:
+                        _anyio_limiter_wait_samples.popleft()
+            except Exception:
+                pass
 
 def _event_loop_lag_percentiles() -> "dict | None":
     if not _event_loop_lag_samples:
@@ -2355,6 +2387,181 @@ def _event_loop_lag_percentiles() -> "dict | None":
     def pct(p):
         return round(values[min(len(values) - 1, int(len(values) * p))], 4)
     return {"p50": pct(0.50), "p95": pct(0.95), "max": round(values[-1], 4), "n": len(values)}
+
+# ---------- Staging-only slow-/chat/ diagnosis (2026-12-29 100-student loadtest investigation) ----------
+# Everything in this block exists to find out why a handful of /chat requests take ~20s to their
+# first byte while Supabase itself stays fast throughout a loadtest run -- see loadtest/README.md
+# and GET /admin/loadtest-timing. Same contract as every other staging-only block above:
+# _timing_enabled()/redis_client-None gates every write, nothing here runs (or costs anything)
+# outside APP_ENV=="staging", and nothing here can ever raise into a real chat request.
+_WORKER_PID = os.getpid()
+# Monotonic clock has no fixed epoch -- this offset lets a monotonic timestamp be converted back
+# to an approximate wall-clock (UTC) one for display, purely for correlating a bucket/sample
+# against the loadtest's own real-world run window. Computed once, at import time, before any
+# request -- close enough (sub-millisecond) for the 10-second bucket granularity used below.
+_MONOTONIC_TO_EPOCH = time.time() - time.monotonic()
+
+def _mono_to_iso(mono: float) -> str:
+    return datetime.fromtimestamp(_MONOTONIC_TO_EPOCH + mono, tz=timezone.utc).isoformat()
+
+# Per-request step breakdown, kept ONLY for a /chat request whose own first-streamed-byte
+# ("chat.until_stream_start") exceeds _SLOW_CHAT_THRESHOLD_SECONDS -- see _record_slow_chat_request
+# and _timed_chat_stream below. Set to a fresh {} in _staging_timing_middleware (staging only, chat
+# endpoint only), read by _Timer.__aexit__ (which every _timing_step() block already goes
+# through), so every named step already instrumented elsewhere in this file (auth_check,
+# get_user_plan, ncert_search, student_history, diagram_exists, llm_first_token, log_write,
+# embedding, ...) is captured here for free, with zero new call sites for most of them.
+_timing_breakdown_var: "contextvars.ContextVar[dict | None]" = contextvars.ContextVar("_timing_breakdown", default=None)
+_SLOW_CHAT_THRESHOLD_SECONDS = 8.0
+_SLOW_CHAT_LOCAL: "deque" = deque(maxlen=200)  # fallback/mirror when Redis isn't configured
+
+async def _record_slow_chat_request(until_stream_start: float, breakdown: dict):
+    """Fire-and-forget (see _spawn_background at the call site) -- never on the critical path of
+    the request it describes. Pushed to Redis (when configured) so GET /admin/loadtest-timing can
+    report slow requests from EVERY worker process, not just whichever one answers that call."""
+    record = {
+        "pid": _WORKER_PID,
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "until_stream_start": round(until_stream_start, 4),
+        "steps": {k: round(v, 4) for k, v in breakdown.items()},
+    }
+    _SLOW_CHAT_LOCAL.append(record)
+    if redis_client is None:
+        return
+    try:
+        key = "loadtest:slow_chat"
+        await redis_client.rpush(key, json.dumps(record))
+        await redis_client.ltrim(key, -500, -1)
+        await redis_client.expire(key, _TIMING_WINDOW_SECONDS)
+    except Exception:
+        pass
+
+async def _slow_chat_requests() -> list:
+    if redis_client is None:
+        return list(_SLOW_CHAT_LOCAL)
+    try:
+        raw = await redis_client.lrange("loadtest:slow_chat", 0, -1)
+    except Exception:
+        return list(_SLOW_CHAT_LOCAL)
+    out = []
+    for item in raw:
+        try:
+            out.append(json.loads(item))
+        except Exception:
+            continue
+    return out
+
+# asyncio.to_thread (used for PDF decode, image re-encode and the OpenAI/Gemini embedding calls --
+# see get_embedding/_get_gemini_query_embedding/_decode_pdf_and_count_pages) all run on the event
+# loop's own lazily-created default ThreadPoolExecutor, NOT the anyio worker-thread limiter that
+# Starlette's sync-dependency machinery uses -- two separate, independently-sized pools. Both are
+# sampled every 100ms, piggybacked on the existing _event_loop_lag_monitor tick below, so a request
+# queuing for either shows up here instead of being invisible next to Supabase's own fast logs.
+_thread_executor_queue_samples: "deque" = deque()
+_anyio_limiter_wait_samples: "deque" = deque()
+
+def _default_executor_queue_depth() -> "int | None":
+    """Best-effort introspection of the event loop's lazily-created default ThreadPoolExecutor's
+    own pending-work queue -- undocumented CPython internals (_work_queue/_threads), so wrapped in
+    a blanket try/except: any failure (a future Python version renaming these) must silently
+    report None, never raise into the 100ms monitor loop this is called from."""
+    try:
+        loop = asyncio.get_running_loop()
+        executor = getattr(loop, "_default_executor", None)
+        if executor is None:
+            return 0  # not created yet -- nothing has ever called asyncio.to_thread on this loop
+        return executor._work_queue.qsize()
+    except Exception:
+        return None
+
+def _anyio_limiter_tasks_waiting() -> "int | None":
+    """Starlette's run_in_threadpool (sync dependencies, sync route bodies) borrows from this
+    limiter -- separate from the asyncio default executor above. Same best-effort contract."""
+    try:
+        import anyio
+        return anyio.to_thread.current_default_thread_limiter().statistics().tasks_waiting
+    except Exception:
+        return None
+
+def _bucketed_percentiles(samples: "deque", bucket_seconds: float = 10.0, window_seconds: float = _TIMING_WINDOW_SECONDS) -> list:
+    """Buckets (monotonic_ts, value) samples into fixed-width windows and reports max/p95 per
+    bucket -- used for event-loop lag, thread-executor queue depth and anyio limiter waits below,
+    so a short-lived spike that a single whole-window percentile would average away still shows
+    up, and so a report can see whether slow requests cluster in the same bucket as a lag/queue
+    spike."""
+    if not samples:
+        return []
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    buckets: "dict[int, list]" = defaultdict(list)
+    for t, v in samples:
+        if t < cutoff:
+            continue
+        buckets[int(t // bucket_seconds)].append(v)
+    out = []
+    for idx in sorted(buckets):
+        values = sorted(buckets[idx])
+        p95 = values[min(len(values) - 1, int(len(values) * 0.95))]
+        out.append({
+            "bucket_start_utc": _mono_to_iso(idx * bucket_seconds),
+            "max": round(values[-1], 4), "p95": round(p95, 4), "n": len(values),
+        })
+    return out
+
+# Lets GET /admin/loadtest-timing, which only ever lands on ONE of UVICORN_WORKERS' worker
+# processes per call, report EVERY worker's own metrics in one response instead of just whichever
+# worker happened to answer. A no-op entirely without REDIS_URL (see redis_client) -- that worker
+# simply never appears under "workers" in the response, same as today's single-process behavior.
+_WORKER_SNAPSHOT_TTL_SECONDS = 20
+_WORKER_SNAPSHOT_INTERVAL_SECONDS = 3
+
+async def _push_worker_snapshot():
+    if redis_client is None:
+        return
+    chat_total = _timing_percentiles("chat.total")
+    snapshot = {
+        "pid": _WORKER_PID,
+        "pushed_at_utc": datetime.now(timezone.utc).isoformat(),
+        "chat_requests_served_in_window": chat_total["n"] if chat_total else 0,
+        "chat_inflight_current": _chat_inflight.current,
+        "chat_inflight_peak": _chat_inflight.peak,
+        "event_loop_lag_buckets": _bucketed_percentiles(_event_loop_lag_samples),
+        "thread_executor_queue_buckets": _bucketed_percentiles(_thread_executor_queue_samples),
+        "anyio_limiter_wait_buckets": _bucketed_percentiles(_anyio_limiter_wait_samples),
+        "outbound_calls": _outbound_snapshot(),
+        "queue_wait": _timing_percentiles("chat.queue_wait"),
+    }
+    try:
+        await redis_client.set(f"loadtest:worker:{_WORKER_PID}", json.dumps(snapshot), ex=_WORKER_SNAPSHOT_TTL_SECONDS)
+    except Exception:
+        pass
+
+async def _worker_snapshot_loop():
+    while True:
+        await asyncio.sleep(_WORKER_SNAPSHOT_INTERVAL_SECONDS)
+        if _timing_enabled():
+            try:
+                await _push_worker_snapshot()
+            except Exception:
+                pass
+
+async def _worker_snapshots() -> dict:
+    if redis_client is None:
+        return {}
+    out = {}
+    try:
+        async for key in redis_client.scan_iter(match="loadtest:worker:*", count=50):
+            raw = await redis_client.get(key)
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            out[str(data.get("pid", key))] = data
+    except Exception:
+        pass
+    return out
 
 # ---------- Staging-only outbound-call breakdown + in-flight counters (loadtest diagnosis) ----------
 # Every call made through the shared Supabase async_client is broken into pool-wait / connect /
@@ -2522,6 +2729,12 @@ async def _staging_timing_middleware(request: Request, call_next):
     start = time.monotonic()
     _timing_endpoint_var.set(endpoint)
     _timing_request_start_var.set(start)
+    if endpoint == "chat":
+        # Set here, before call_next() resolves this request's dependencies (rate_limit,
+        # _get_verified_user_id/"auth_check") -- same reasoning as _timing_endpoint_var above: by
+        # the time the chat() route body starts, those dependencies' own _timing_step() blocks
+        # have already run and exited, too late for a dict set any later to catch them.
+        _timing_breakdown_var.set({})
     response = await call_next(request)
     if endpoint != "chat":
         _record_timing(f"{endpoint}.total", time.monotonic() - start)
@@ -4216,24 +4429,27 @@ async def get_embedding(text: str):
         if cached:
             return cached[0]["embedding"]
 
-    if _fake_embeddings_mode():
-        embedding = await _fake_deterministic_vector(text, 1536, "embedding", "en")
-    else:
-        # AsyncOpenAI (openai_async_client) -- migrated from a sync client specifically so a burst of
-        # concurrent embedding calls (see _match_with_merge_fallback's retry variants) can achieve real
-        # parallelism instead of each blocking the event loop in turn. Bounded to 10s: this call had
-        # no timeout at all before, so a slow/hung OpenAI could hang a request (and, before the /chat
-        # NCERT-retrieval gather got its own try/except, the whole answer) indefinitely. Any exception
-        # here -- including this new TimeoutError -- still propagates exactly as before; every
-        # existing caller's own error handling is unchanged.
-        response = await asyncio.wait_for(
-            openai_async_client.embeddings.create(
-                model=EMBEDDING_MODEL_NAME,
-                input=text
-            ),
-            timeout=10,
-        )
-        embedding = response.data[0].embedding
+    # Labeled "embedding" (not "ncert_search", which wraps this one layer up) so a loadtest
+    # diagnosis can see the OpenAI/Redis-cache round trip on its own -- see _timing_step above.
+    async with _timing_step("embedding"):
+        if _fake_embeddings_mode():
+            embedding = await _fake_deterministic_vector(text, 1536, "embedding", "en")
+        else:
+            # AsyncOpenAI (openai_async_client) -- migrated from a sync client specifically so a burst of
+            # concurrent embedding calls (see _match_with_merge_fallback's retry variants) can achieve real
+            # parallelism instead of each blocking the event loop in turn. Bounded to 10s: this call had
+            # no timeout at all before, so a slow/hung OpenAI could hang a request (and, before the /chat
+            # NCERT-retrieval gather got its own try/except, the whole answer) indefinitely. Any exception
+            # here -- including this new TimeoutError -- still propagates exactly as before; every
+            # existing caller's own error handling is unchanged.
+            response = await asyncio.wait_for(
+                openai_async_client.embeddings.create(
+                    model=EMBEDDING_MODEL_NAME,
+                    input=text
+                ),
+                timeout=10,
+            )
+            embedding = response.data[0].embedding
 
     # Fire-and-forget: nothing downstream needs this write to finish before the embedding
     # can be used, so awaiting it here only added latency to the critical path for no reason.
@@ -4481,16 +4697,19 @@ async def _get_gemini_query_embedding(text: str):
     or any other failure, returns None -- _match_with_merge_fallback treats that exactly like a
     failed search lookup (see its own retry-then-empty fallback) instead of raising out of the
     student's /chat response."""
-    if _fake_embeddings_mode():
-        return await _fake_deterministic_vector(text, 3072, "embedding_gemini", "hi")
-    try:
-        resp = await asyncio.wait_for(
-            asyncio.to_thread(gemini_client.models.embed_content, model="gemini-embedding-001", contents=text),
-            timeout=15,
-        )
-    except Exception:
-        return None
-    return resp.embeddings[0].values
+    # Same "embedding" label get_embedding (the English path) uses above -- Hindi and English
+    # queries land in the same chat.embedding step so a loadtest diagnosis sees one combined number.
+    async with _timing_step("embedding"):
+        if _fake_embeddings_mode():
+            return await _fake_deterministic_vector(text, 3072, "embedding_gemini", "hi")
+        try:
+            resp = await asyncio.wait_for(
+                asyncio.to_thread(gemini_client.models.embed_content, model="gemini-embedding-001", contents=text),
+                timeout=15,
+            )
+        except Exception:
+            return None
+        return resp.embeddings[0].values
 
 # General input-normalization fallback for embedding-based matching (diagram/PYQ/NCERT search) --
 # fixes a real, measured failure mode where a compound scientific term typed with an extra space
@@ -8151,9 +8370,17 @@ async def _fake_stream_answer(is_peak: bool, endpoint: str, user_id: str, ip: st
     input_tokens = _estimate_tokens(str(system) + "".join(str(m.get("content", "")) for m in messages))
     if capped:
         _note_output_cap("fake", endpoint, max_tokens, output_tokens, billing_context)
-    asyncio.create_task(log_provider_usage("fake", is_peak, input_tokens, output_tokens, 0.0, endpoint, user_id, cache_hit_tokens=0, output_capped=capped))
-    if billing_context is None or billing_context.get("bill", True):
-        asyncio.create_task(log_token_usage_with_bonus(user_id, input_tokens + output_tokens, ip))
+    # Labeled "log_write" via _outbound_label_var (not by wrapping either coroutine) -- same
+    # reasoning as _cache_log's own comment above; these two background writes are what a
+    # loadtest run's fake-AI answers actually trigger. No `await` between set() and either
+    # asyncio.create_task() call, so both tasks' own copied contexts capture the label correctly.
+    _label_token = _outbound_label_var.set("log_write")
+    try:
+        asyncio.create_task(log_provider_usage("fake", is_peak, input_tokens, output_tokens, 0.0, endpoint, user_id, cache_hit_tokens=0, output_capped=capped))
+        if billing_context is None or billing_context.get("bill", True):
+            asyncio.create_task(log_token_usage_with_bonus(user_id, input_tokens + output_tokens, ip))
+    finally:
+        _outbound_label_var.reset(_label_token)
 
 # Short canned reply for a fake image/PDF doubt -- deliberately NOT the long multi-paragraph
 # shape _fake_answer_text produces for text /chat doubts, matching the real behavior this stands
@@ -10487,7 +10714,19 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         # _spawn_background (not a bare asyncio.create_task) keeps a strong reference to this
         # fire-and-forget telemetry write, so it can't be garbage-collected mid-request under
         # load -- asyncio only holds a weak reference to a Task nobody else references.
-        _spawn_background(_log_answer_cache_event(event, reason, cache_key, language, answer_style, not user_id))
+        # Labeled "log_write" (see _log_ncert_retrieval's call site below for the same pattern) by
+        # setting _outbound_label_var synchronously, right around _spawn_background -- NOT by
+        # wrapping the coroutine itself (e.g. via _time_coro): several existing tests (see
+        # test_ncert_relevance.py/test_ncert_v2_chat_wiring.py's own fake _spawn_background) key
+        # off this exact coroutine's cr_code.co_name to decide whether to actually run it, which a
+        # wrapper coroutine would break. No `await` between set() and _spawn_background()'s own
+        # asyncio.create_task call, so the task's copied context captures "log_write" correctly
+        # before the reset below ever runs.
+        _label_token = _outbound_label_var.set("log_write")
+        try:
+            _spawn_background(_log_answer_cache_event(event, reason, cache_key, language, answer_style, not user_id))
+        finally:
+            _outbound_label_var.reset(_label_token)
 
     if cache_skip_reason is None:
         async with _timing_step("answer_cache_lookup"):
@@ -10592,7 +10831,14 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         # retrieved" check (citation stripping included) treats an all-unrelated set as no retrieval.
         results = _relevant_ncert_chunks(text, retrieved)
         # _spawn_background, not a bare asyncio.create_task -- see _cache_log's own comment above.
-        _spawn_background(_log_ncert_retrieval(search_stats.get("language") or retrieval_language, _question_subject(text), search_stats.get("top_raw_score"), retrieved, results, version=search_stats.get("version")))
+        # Labeled "log_write" via _outbound_label_var, not by wrapping the coroutine -- see
+        # _cache_log's own comment above for why (test harnesses key off this exact coroutine's
+        # cr_code.co_name).
+        _label_token = _outbound_label_var.set("log_write")
+        try:
+            _spawn_background(_log_ncert_retrieval(search_stats.get("language") or retrieval_language, _question_subject(text), search_stats.get("top_raw_score"), retrieved, results, version=search_stats.get("version")))
+        finally:
+            _outbound_label_var.reset(_label_token)
     # Whether the model's own "Chapter:" line should be trusted and shown on its own -- not just
     # "was anything retrieved" (results already guarantees that much), but "retrieved confidently
     # enough" per NCERT_OLD_CHAPTER_MIN_SCORE. Passed to _force_citation_when_no_retrieval below in
@@ -12073,10 +12319,17 @@ async def _timed_chat_stream(gen):
     _chat_inflight.inc()
     try:
         start = _timing_request_start_var.get()
+        breakdown = _timing_breakdown_var.get()
         first = True
         async for chunk in gen:
             if first:
-                _record_timing("chat.until_stream_start", time.monotonic() - start)
+                until_stream_start = time.monotonic() - start
+                _record_timing("chat.until_stream_start", until_stream_start)
+                if until_stream_start > _SLOW_CHAT_THRESHOLD_SECONDS:
+                    # dict(breakdown) snapshots it now -- a step that hasn't finished yet (a
+                    # fire-and-forget log write started near the very end, say) just won't be in
+                    # this particular record, same as it wouldn't have explained THIS delay anyway.
+                    _spawn_background(_record_slow_chat_request(until_stream_start, dict(breakdown) if breakdown else {}))
                 first = False
             yield chunk
         _record_timing("chat.total", time.monotonic() - start)
@@ -12085,6 +12338,16 @@ async def _timed_chat_stream(gen):
 
 @app.post("/chat")
 async def chat(message: Message, request: Request, _: None = Depends(rate_limit(15, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
+    if _timing_enabled():
+        # "Queue wait": everything between the request's arrival at _staging_timing_middleware
+        # (before FastAPI even resolves rate_limit/auth_check) and this, the first line of the
+        # route body actually running -- scheduling delay plus both of those dependencies' own
+        # time, which are separately broken out under chat.rate_limit/chat.auth_check already.
+        queue_wait = time.monotonic() - _timing_request_start_var.get()
+        _record_timing("chat.queue_wait", queue_wait)
+        breakdown = _timing_breakdown_var.get()
+        if breakdown is not None:
+            breakdown["queue_wait"] = queue_wait
     if await _is_duplicate_chat_request(request.headers.get("X-Request-Id", "")):
         raise HTTPException(status_code=409, detail="duplicate_request")
     ip = _client_ip(request)
@@ -14460,6 +14723,20 @@ async def admin_loadtest_timing(request: Request):
     return {
         "env": APP_ENV,
         "region": os.getenv("RAILWAY_REGION") or os.getenv("RAILWAY_REPLICA_REGION") or None,
+        # This worker's own pid (the one that happened to answer THIS call) -- see "workers" below
+        # for every worker's own metrics, pushed to Redis by _push_worker_snapshot regardless of
+        # which one answers any given call.
+        "this_worker_pid": _WORKER_PID,
+        "workers": await _worker_snapshots(),
+        # Per-request step breakdown for every /chat request whose own first byte took over
+        # _SLOW_CHAT_THRESHOLD_SECONDS -- see _record_slow_chat_request. Pulled from Redis (when
+        # configured) so this covers every worker, not just whichever one answers this call.
+        "slow_chat_requests": await _slow_chat_requests(),
+        "thread_pool": {
+            "executor_queue_buckets": _bucketed_percentiles(_thread_executor_queue_samples),
+            "anyio_limiter_wait_buckets": _bucketed_percentiles(_anyio_limiter_wait_samples),
+        },
+        "event_loop_lag_buckets": _bucketed_percentiles(_event_loop_lag_samples),
         "steps": _timing_snapshot(),
         "ncert_search_calls_per_chat": _ncert_search_calls_per_chat(),
         "get_user_plan_calls_per_endpoint": _get_user_plan_calls_per_endpoint(),
