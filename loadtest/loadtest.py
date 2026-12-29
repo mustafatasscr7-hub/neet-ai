@@ -458,7 +458,9 @@ def _save_users(users):
         pass  # best-effort on platforms without POSIX permission bits (e.g. Windows)
 
 
-async def _refresh_user_tokens(users, supabase_url, service_key, max_rounds=6, cooldown_seconds=12.0):
+async def _refresh_user_tokens(users, supabase_url, service_key, max_rounds=10,
+                                initial_cooldown_seconds=15.0, cooldown_backoff=2.0,
+                                max_cooldown_seconds=90.0, pace_seconds=0.5):
     """Re-signs in every account already in `users` with its own stored password -- never
     creates an account. Mutates each dict's `token`/`signed_in_at` in place (so callers holding
     a `pool` built from the same list of dicts, e.g. via select_pool, see the new token too).
@@ -467,17 +469,32 @@ async def _refresh_user_tokens(users, supabase_url, service_key, max_rounds=6, c
     burst of ~12-20 succeed, the rest come back 429 over_request_rate_limit, refilling over
     roughly a minute) -- signing in 50+ accounts back-to-back trips it. Only a 429 is retried,
     in rounds with a cooldown between them; any other failure (e.g. the account no longer
-    exists) is left alone rather than burning a round on something a wait won't fix."""
+    exists) is left alone rather than burning a round on something a wait won't fix.
+
+    Two changes from an earlier, more impatient version of this function, after a live run
+    against the full 100-account pool showed it giving up too early -- most of the pool was
+    still pending after its fixed 6 rounds of a flat 12s cooldown each:
+    - Paced one sign-in at a time WITHIN a round too (`pace_seconds` between each), not just
+      between rounds -- firing all 100 sign-ins back-to-back is itself most of what trips the
+      limit in the first place; spreading them out gives the bucket a real chance to refill
+      mid-round instead of guaranteeing a wall of 429s.
+    - The cooldown between rounds now grows (`cooldown_backoff` per round, capped at
+      `max_cooldown_seconds`) instead of staying fixed -- closer to the ~60s the bucket actually
+      needs to meaningfully refill (see the comment above); a short fixed wait kept retrying into
+      a bucket that hadn't refilled yet. Combined with more rounds, a run starting with the full
+      pool rate-limited now has real patience to work through several refill cycles instead of
+      giving up after one or two."""
     headers = {"apikey": service_key, "Authorization": f"Bearer {service_key}", "Content-Type": "application/json"}
     refreshed = 0
     other_failed = []
     pending = list(users)
+    cooldown = initial_cooldown_seconds
     async with httpx.AsyncClient(timeout=30) as client:
         for round_num in range(max_rounds):
             if not pending:
                 break
             still_pending = []
-            for u in pending:
+            for i, u in enumerate(pending):
                 try:
                     login = await client.post(
                         f"{supabase_url}/auth/v1/token?grant_type=password", headers=headers,
@@ -494,11 +511,14 @@ async def _refresh_user_tokens(users, supabase_url, service_key, max_rounds=6, c
                     still_pending.append(u)
                 else:
                     other_failed.append(u["id"])
+                if i < len(pending) - 1:
+                    await asyncio.sleep(pace_seconds)
             pending = still_pending
             if pending and round_num < max_rounds - 1:
-                print(f"    {len(pending)} sign-in(s) rate-limited by Supabase -- waiting {cooldown_seconds:.0f}s "
+                print(f"    {len(pending)} sign-in(s) rate-limited by Supabase -- waiting {cooldown:.0f}s "
                       f"before retrying (round {round_num + 2}/{max_rounds})...")
-                await asyncio.sleep(cooldown_seconds)
+                await asyncio.sleep(cooldown)
+                cooldown = min(cooldown * cooldown_backoff, max_cooldown_seconds)
     failed = other_failed + [u["id"] for u in pending]
     return refreshed, failed
 
@@ -662,8 +682,28 @@ def pick_question(off_topic_ratio: float) -> str:
     return random.choice(pool)
 
 
+def build_question_text(question: str, unique: bool) -> str:
+    """Appends a short random, content-free suffix so every request's own question text is
+    unique -- see --unique-questions (default on). Without this, this tool's fixed 28-question
+    pool (QUESTIONS + OFFTOPIC_QUESTIONS) reused across every student/stage would make both of
+    server.py's own per-question-text Redis caches (get_embedding's embedding_cache, and
+    _diagram_exists_for's own diagram-exists cache -- both keyed on the SHA-256 of the normalized
+    question text) hit far more often than real student traffic ever would: real students rarely
+    type the exact identical question text twice, let alone dozens of different students sharing
+    one of only 28 strings. With this on, every request's text is new, so neither cache can ever
+    hit in this mode -- see the README's own note on reading a report run this way.
+
+    The suffix is a short hex token only -- no real words -- appended AFTER the question's own
+    text and punctuation, so it can never match (or accidentally defeat) server.py's off-topic
+    keyword classifier (_is_off_topic_pyq_query), which only looks for whole-word matches from
+    OFF_TOPIC_PYQ_TERMS; every one of those words in the original question stays intact."""
+    if not unique:
+        return question
+    return f"{question} ({uuid.uuid4().hex[:10]})"
+
+
 async def student_loop(client, user, target, stage_deadline, state, metrics, think_min, think_max,
-                        loadtest_key, burst_event, off_topic_ratio=0.15):
+                        loadtest_key, burst_event, off_topic_ratio=0.15, unique_questions=True):
     headers = {
         "Authorization": f"Bearer {user['token']}",
         "X-Device-Id": user["device_id"],
@@ -689,7 +729,7 @@ async def student_loop(client, user, target, stage_deadline, state, metrics, thi
 
         if not state.allow_request():
             break
-        question = pick_question(off_topic_ratio)
+        question = build_question_text(pick_question(off_topic_ratio), unique_questions)
         start = time.monotonic()
         first_byte_at = None
         status = None
@@ -787,7 +827,7 @@ async def _stage_watchdog(client: httpx.AsyncClient, target: str, state: "RunSta
 
 async def run_stage(client, pool, target, duration, state, think_min, think_max,
                      burst_pct, stagger_seconds, loadtest_key, off_topic_ratio=0.15,
-                     watchdog: bool = True, error_rate_threshold: float = 0.05):
+                     watchdog: bool = True, error_rate_threshold: float = 0.05, unique_questions: bool = True):
     metrics = StageMetrics()
     stage_deadline = time.monotonic() + duration
     concurrency = len(pool)
@@ -806,7 +846,7 @@ async def run_stage(client, pool, target, duration, state, think_min, think_max,
             jitter = random.uniform(0, stagger_seconds)
             await asyncio.sleep(max(0.0, min(jitter, stage_deadline - time.monotonic())))
         await student_loop(client, user, target, stage_deadline, state, metrics, think_min, think_max,
-                            loadtest_key, burst_event if i in burst_indices else None, off_topic_ratio)
+                            loadtest_key, burst_event if i in burst_indices else None, off_topic_ratio, unique_questions)
 
     tasks = [asyncio.create_task(one_student(i, user)) for i, user in enumerate(pool)]
     release_task = asyncio.create_task(release_burst()) if burst_count else None
@@ -845,6 +885,8 @@ def write_report(path: Path, target: str, results, args):
         f"- Burst: {args.burst_pct}% of each stage, think time: {args.think_min}-{args.think_max}s",
         f"- Global request cap: {args.max_requests or 'none'}",
         f"- Off-topic question ratio: {args.off_topic_ratio:.0%}",
+        f"- Unique question suffix: {'on' if args.unique_questions else 'off'} "
+        f"(on -> embedding_cache and the diagram-exists cache cannot hit in this run)",
         "",
     ]
     for concurrency, m, stage_start_utc, stage_end_utc in results:
@@ -930,7 +972,8 @@ async def cmd_run(args):
             metrics = await run_stage(client, pool, target, args.stage_seconds, state,
                                        args.think_min, args.think_max, args.burst_pct, args.stagger_seconds,
                                        loadtest_key, args.off_topic_ratio,
-                                       error_rate_threshold=args.max_error_rate / 100)
+                                       error_rate_threshold=args.max_error_rate / 100,
+                                       unique_questions=args.unique_questions)
             stage_end_utc = datetime.now(timezone.utc)
             results.append((concurrency, metrics, stage_start_utc, stage_end_utc))
             print(f"  end {stage_end_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}")
@@ -983,6 +1026,12 @@ def build_parser():
                              "responses and dropped/failed streams, over all /chat attempts so far -- goes over this "
                              "%% once at least 20 requests have completed. Also stops early if /health/ready fails "
                              "for more than 30s straight; both checks run every 5s via _stage_watchdog.")
+    p_run.add_argument("--unique-questions", action=argparse.BooleanOptionalAction, default=True,
+                        help="append a short random suffix to every request's question text (default on; pass "
+                             "--no-unique-questions to turn it off) so this tool's fixed 28-question pool never "
+                             "makes server.py's own per-question-text Redis caches (embedding_cache, the "
+                             "diagram-exists cache) hit more often than real student traffic ever would -- see "
+                             "build_question_text's own docstring")
 
     return parser
 

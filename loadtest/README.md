@@ -94,6 +94,13 @@ python loadtest.py cleanup
   vector modes a question gets, so this ratio is what actually determines how often NCERT
   retrieval takes its cheap single-match path (on-topic, matches a real row; off-topic, the gate
   fires immediately) versus its expensive multi-variant fallback.
+- `--unique-questions` (default on; pass `--no-unique-questions` to turn it off) appends a short
+  random suffix to every request's question text. Without it, this tool's fixed 28-question pool
+  reused across every student/stage would make server.py's own per-question-text Redis caches
+  (`embedding_cache`, the diagram-exists cache) hit far more often than real student traffic ever
+  would -- real students essentially never type the exact same question text. The suffix never
+  changes which pool a question came from or its on-topic/off-topic classification -- see
+  `build_question_text`'s own docstring.
 - `seed-ncert` inserts 8 dummy rows into `ncert_content` (2 subjects, 4 chapters each), so
   FAKE_EMBEDDINGS' on-topic path (`_fake_reference_embedding` on server.py) has a real row to
   anchor to instead of falling back to noise -- without it, nearly every on-topic question takes

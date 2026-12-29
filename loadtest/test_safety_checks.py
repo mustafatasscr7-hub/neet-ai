@@ -423,5 +423,133 @@ def test_purge_loadtest_embedding_cache_targets_exactly_the_loadtest_hashes():
     assert client.deleted_params == {"question_hash": expected}
 
 
+# ---------------------------------------------------------------- --unique-questions
+
+def test_build_question_text_unchanged_when_off():
+    assert lt.build_question_text("Explain how osmosis differs from diffusion.", unique=False) == \
+        "Explain how osmosis differs from diffusion."
+
+
+def test_build_question_text_unique_per_call_when_on():
+    texts = {lt.build_question_text("Explain how osmosis differs from diffusion.", unique=True) for _ in range(50)}
+    assert len(texts) == 50  # every call produced different text -> a different cache key each time
+
+
+def test_build_question_text_keeps_the_original_words_intact():
+    # The off-topic classifier (_is_off_topic_pyq_query on server.py) matches whole words from
+    # OFF_TOPIC_PYQ_TERMS -- the suffix must never obscure or alter any of the question's own
+    # words, on-topic or off-topic alike.
+    original = "Who's the current prime minister of India?"
+    suffixed = lt.build_question_text(original, unique=True)
+    assert suffixed.startswith(original)
+    assert suffixed != original
+
+
+def test_build_question_text_suffix_has_no_real_words():
+    suffix = lt.build_question_text("x", unique=True)[len("x"):].strip()
+    assert suffix.strip("()").isalnum()  # a bare hex token in parens, nothing else
+
+
+# ---------------------------------------------------------------- _refresh_user_tokens retry patience
+#
+# Added after a live run against the full 100-account pool showed the original version (flat 12s
+# cooldown between rounds, no pacing within a round) giving up too early -- see
+# _refresh_user_tokens' own docstring. Supabase's auth endpoint is never actually reached here:
+# httpx.AsyncClient is monkeypatched to use httpx.MockTransport, and asyncio.sleep is monkeypatched
+# to record its calls instead of actually sleeping, so these run instantly.
+
+import httpx
+
+_RealAsyncClient = httpx.AsyncClient  # captured before any test below patches httpx.AsyncClient --
+# a lambda that called httpx.AsyncClient(...) directly would call right back into itself once
+# patched (lt.httpx IS the real httpx module, not a copy) and recurse forever.
+
+
+def _mock_transport_client_factory(handler):
+    return lambda **kw: _RealAsyncClient(transport=httpx.MockTransport(handler))
+
+
+def test_refresh_user_tokens_paces_within_a_round(monkeypatch):
+    users = [{"id": f"u{i}", "email": f"loadtest+{i}@example.invalid", "password": "x"} for i in range(5)]
+    call_count = {"n": 0}
+
+    def handler(request):
+        call_count["n"] += 1
+        # Every account 429s on its first attempt, then succeeds on its second.
+        if call_count["n"] <= len(users):
+            return httpx.Response(429, json={"error": "over_request_rate_limit"})
+        return httpx.Response(200, json={"access_token": "new-token"})
+
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(lt.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(lt.httpx, "AsyncClient", _mock_transport_client_factory(handler))
+
+    refreshed, failed = asyncio.run(lt._refresh_user_tokens(
+        users, "https://x.supabase.co", "service-key",
+        max_rounds=3, initial_cooldown_seconds=15.0, cooldown_backoff=2.0, pace_seconds=0.5,
+    ))
+
+    assert refreshed == len(users)
+    assert failed == []
+    # pace_seconds was awaited between each sign-in within BOTH rounds (round 1: all 429, still
+    # paced; round 2: all succeed, still paced) -- (len(users) - 1) gaps per round, two rounds.
+    pace_sleeps = [s for s in sleeps if s == 0.5]
+    assert len(pace_sleeps) == 2 * (len(users) - 1)
+    # Exactly one between-round cooldown, at the configured initial value.
+    cooldown_sleeps = [s for s in sleeps if s != 0.5]
+    assert cooldown_sleeps == [15.0]
+
+
+def test_refresh_user_tokens_cooldown_grows_across_rounds(monkeypatch):
+    users = [{"id": "u0", "email": "loadtest+0@example.invalid", "password": "x"}]
+    call_count = {"n": 0}
+
+    def handler(request):
+        call_count["n"] += 1
+        if call_count["n"] <= 3:
+            return httpx.Response(429, json={"error": "over_request_rate_limit"})
+        return httpx.Response(200, json={"access_token": "tok"})
+
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(lt.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(lt.httpx, "AsyncClient", _mock_transport_client_factory(handler))
+
+    refreshed, failed = asyncio.run(lt._refresh_user_tokens(
+        users, "https://x.supabase.co", "service-key",
+        max_rounds=5, initial_cooldown_seconds=15.0, cooldown_backoff=2.0, max_cooldown_seconds=50.0, pace_seconds=0.0,
+    ))
+
+    assert refreshed == 1 and failed == []
+    # 3 failed rounds -> 3 cooldown waits, each growing (15, 30), then capped at 50 (would be 60 uncapped).
+    assert sleeps == [15.0, 30.0, 50.0]
+
+
+def test_refresh_user_tokens_other_failures_are_not_retried(monkeypatch):
+    """A non-429 failure (e.g. the account no longer exists) is left alone immediately -- never
+    burns a round waiting on something a cooldown can't fix."""
+    users = [{"id": "gone", "email": "loadtest+0@example.invalid", "password": "x"}]
+
+    def handler(request):
+        return httpx.Response(400, json={"error": "invalid_grant"})
+
+    async def fake_sleep(seconds):
+        raise AssertionError("must not sleep/retry on a non-429 failure")
+
+    monkeypatch.setattr(lt.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(lt.httpx, "AsyncClient", _mock_transport_client_factory(handler))
+
+    refreshed, failed = asyncio.run(lt._refresh_user_tokens(users, "https://x.supabase.co", "service-key"))
+    assert refreshed == 0
+    assert failed == ["gone"]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
