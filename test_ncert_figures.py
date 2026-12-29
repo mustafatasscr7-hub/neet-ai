@@ -410,6 +410,38 @@ def test_admin_sign_endpoint(client, fake):
     reset()
 
 
+def test_figure_image_host_allowed_by_csp():
+    """vercel.json's Content-Security-Policy img-src must list every Supabase PROJECT host this
+    app signs figure URLs against, not just production's -- _sign_chat_upload_paths (server.py)
+    builds a figure's signed URL from SUPABASE_URL, which is a different project/host on staging
+    (hyejyrvxkbvjecfapryj.supabase.co) than on production (hvhnfttrfouajlyhvunq.supabase.co). A
+    browser enforces img-src from the CSP header actually served for the page, regardless of
+    which Supabase project that page's own backend happens to point at -- if a host is missing,
+    the <img> load is blocked (CSP, not a network error) and hydrateNcertFigureImages's own
+    retry-once-then-give-up (chat.html) always lands on the caption-only fallback box, which is
+    exactly the staging bug this test guards against: /ncert-figures/sign itself returns 200 with
+    a good URL, so only the image fetch silently fails. Checked for BOTH header blocks (the
+    generic one and chat.html's own), since figures render only in chat.html today but the admin
+    editor's live preview (admin-ncert-content.html, matched by the generic block) could show the
+    same figures too."""
+    base = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(base, "vercel.json"), encoding="utf-8") as f:
+        import json as _json
+        vercel_cfg = _json.load(f)
+    required_hosts = ["https://hvhnfttrfouajlyhvunq.supabase.co", "https://hyejyrvxkbvjecfapryj.supabase.co"]
+    csp_blocks = [
+        (block["source"], h["value"])
+        for block in vercel_cfg["headers"]
+        for h in block["headers"]
+        if h["key"] == "Content-Security-Policy"
+    ]
+    check("vercel.json has a Content-Security-Policy header for both the generic and chat.html blocks", len(csp_blocks) == 2, csp_blocks)
+    for source, csp in csp_blocks:
+        img_src = next((d for d in csp.split(";") if d.strip().startswith("img-src")), "")
+        for host in required_hosts:
+            check(f"{source}: img-src allows {host}", host in img_src, img_src)
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     test_sanitize_figures_for_ai()
@@ -420,6 +452,7 @@ if __name__ == "__main__":
     test_dedupe_card_figures_shown_once()
     test_quote_verification_ignores_raw_markers_and_keeps_figure_attached()
     test_sections_feature_is_a_no_op_when_flag_is_off()
+    test_figure_image_host_allowed_by_csp()
     server.ADMIN_PASSWORD = ADMIN_KEY
     server.CONTRACTOR_PDF_KEY = CONTRACTOR_KEY
     fake = FakeSupabase()
