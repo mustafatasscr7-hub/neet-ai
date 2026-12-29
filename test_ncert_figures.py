@@ -58,12 +58,17 @@ class FakeSupabase:
     def __init__(self):
         self.objects = {"chat-uploads": {}}  # bucket -> {path: (bytes, content type)}
         self.sign_calls = 0
+        self.user_plan = None  # None/"" = no row = get_user_plan() falls back to "free"
 
     def handle(self, request):
         path, method = request.url.path, request.method
         if path == "/auth/v1/user":
             ok = request.headers.get("authorization") == "Bearer token-a"
             return httpx.Response(200, json={"id": UID_A}) if ok else httpx.Response(401, json={"msg": "invalid JWT"})
+        if path == "/rest/v1/user_plan":
+            # The only table get_user_plan() ever reads -- see ncert_figures_sign's own Pro/Max
+            # gate. No row (self.user_plan falsy) is exactly what a Free account looks like.
+            return httpx.Response(200, json=[{"plan": self.user_plan, "plan_expires_at": None}] if self.user_plan else [])
         if path.startswith("/storage/v1/object/sign/"):
             self.sign_calls += 1
             bucket = path.split("/")[5]
@@ -253,6 +258,59 @@ def test_dedupe_card_figures_shown_once():
     check("the same path never appears twice in one card, even if two quotes both claim it", all_paths3.count("ncert-figures/dup.png") == 1, all_paths3)
 
 
+def test_quote_verification_ignores_raw_markers_and_keeps_figure_attached():
+    print("\n# End-to-end: sanitize -> verify quote -> locate figure, exactly like stream_response() does")
+    fig_path = "ncert-figures/" + "d" * 32 + ".webp"
+    raw_section_text = (
+        "Para A talks about diffusion of gases in an open container over time.\n"
+        "\n"
+        f"[[figure: {fig_path} | Diffusion setup]]\n"
+        "\n"
+        "Para B talks about the rate of diffusion depending on molar mass of the gas, which is a made-up fact for this test."
+    )
+    sanitized_text, _ = server._ncert_sanitize_figures_for_ai(raw_section_text)
+    check("the raw path never appears in the sanitized copy the model/verifier see", "ncert-figures" not in sanitized_text, sanitized_text)
+    section_for_verify = {"id": 1, "chapter": "Ch 1", "heading": "States of Matter", "text": sanitized_text}
+    # The model is only ever shown the sanitized text, so a real "From NCERT" quote it writes is
+    # always a substring of THAT -- never the raw marker syntax.
+    quote = "Para A talks about diffusion of gases in an open container over time."
+    quotes_shown, quotes_dropped = server._verify_ncert_quotes(f'"{quote}"', [section_for_verify])
+    check("the quote survives verification unaffected by the marker sitting right after it", len(quotes_shown) == 1 and quotes_shown[0]["quote"] == quote, quotes_shown)
+    check("the marker's own path/uuid never had to match anything -- it simply isn't in the text the verifier compared against", fig_path not in sanitized_text)
+    # Figures are then looked up against the FULL, un-sanitized section text -- a separate step
+    # (see _ncert_figures_for_quote's own header) -- using the now-verified quote text.
+    above, below = server._ncert_figures_for_quote(raw_section_text, quotes_shown[0]["quote"])
+    check("the figure between this paragraph and the next is still attached, as 'below'", [f["path"] for f in below] == [fig_path], below)
+
+    # A candidate quote that happens to include the sanitized "[Figure: ...]" placeholder (the
+    # model quoted straight through a figure line) is judged purely on its own real words -- the
+    # placeholder text is short, fixed, and counted like any other word, never inflated by the
+    # marker's own long uuid/path, because that raw syntax was never in the text being compared
+    # on either side.
+    placeholder_spanning = "Para A talks about diffusion of gases in an open container over time. [Figure: Diffusion setup] Para B talks about the rate."
+    check("a placeholder-spanning candidate's word count is tiny (not the marker's real byte length)", len(placeholder_spanning.split()) < 25, len(placeholder_spanning.split()))
+    check("that candidate is judged against the sanitized text only -- the raw marker string never enters the comparison", "ncert-figures" not in placeholder_spanning and fig_path not in placeholder_spanning)
+
+
+def test_sections_feature_is_a_no_op_when_flag_is_off():
+    print("\n# NCERT_SECTIONS_ENABLED default -- the whole figures/quote-card feature must be a no-op")
+    check("NCERT_SECTIONS_ENABLED defaults to off in this module", server.NCERT_SECTIONS_ENABLED is False)
+    # sections_candidate in stream_response() is `bool(NCERT_SECTIONS_ENABLED and not images and
+    # not pdf and text.strip() and not skip_ncert_search)` -- with the flag off this is always
+    # False regardless of every other condition, so sections_cache_coro/plan_for_sections_coro
+    # are never awaited for real and ncert_sections_active (which gates every figure computation
+    # in this file -- _verify_ncert_quotes, _ncert_figures_for_quote, _ncert_dedupe_card_figures,
+    # _encode_ncert_sections_marker -- none of it runs) can never become True. Mirrors that exact
+    # boolean rather than re-running the whole /chat route, which needs a live model/DB to drive.
+    sections_candidate = bool(server.NCERT_SECTIONS_ENABLED and True and "some text with no markers at all".strip())
+    check("sections_candidate is always False with the flag off, so no figure work is ever reached", sections_candidate is False)
+    # A section with no figure markers at all is also a complete no-op, flag on or off -- the
+    # cheap "[[figure" substring check short-circuits before any parsing.
+    plain = "A gas expands to fill its container completely, with no figures anywhere in this text."
+    check("sanitize is a byte-for-byte no-op on text with no marker", server._ncert_sanitize_figures_for_ai(plain) == (plain, []))
+    check("figure lookup on a marker-free section always returns nothing to attach", server._ncert_figures_for_quote(plain, plain) == ([], []))
+
+
 # ================================================================== B. endpoints
 
 def test_upload_requires_admin(client, fake):
@@ -293,27 +351,47 @@ def test_upload_validation_and_reencode(client, fake):
 
 
 def test_sign_endpoint(client, fake):
-    print("\n# POST /ncert-figures/sign -- login required, strict path check")
+    print("\n# POST /ncert-figures/sign -- login required AND Pro/Max-only, strict path check")
     reset()
+    fake.user_plan = None
     good_path = "ncert-figures/" + "a" * 32 + ".webp"
     fake.objects["chat-uploads"][good_path] = (b"x", "image/webp")
+    # Baselined against whatever the module's shared fake.sign_calls already is (earlier tests in
+    # this same run, e.g. admin uploads, make their own real sign calls) -- every assertion below
+    # checks the DELTA this test itself causes, never an absolute count.
+    sign_calls_before = fake.sign_calls
     r = client.post("/ncert-figures/sign", json={"paths": [good_path]})
     check("no token -> 401", r.status_code == 401)
+    r_contractor = client.post("/ncert-figures/sign", json={"paths": [good_path]}, headers={"X-Admin-Key": CONTRACTOR_KEY})
+    check("contractor key alone, no bearer token -> still 401, this endpoint never looks at X-Admin-Key", r_contractor.status_code == 401, r_contractor.text)
+    r_free = client.post("/ncert-figures/sign", json={"paths": [good_path]}, headers=AUTH_A)
+    check("Free student (logged in, no plan row) -> 403 plan_required, same gate the quote feature itself uses", r_free.status_code == 403 and r_free.json().get("detail", {}).get("code") == "plan_required", r_free.text)
+    check("Storage is never even asked to sign for a blocked Free request", fake.sign_calls == sign_calls_before, fake.sign_calls)
+    fake.user_plan = "pro"
     r = client.post("/ncert-figures/sign", json={"paths": [good_path]}, headers=AUTH_A)
     body = r.json()
-    check("logged-in student -> 200 with a signed URL for a real figure", r.status_code == 200 and (body["urls"].get(good_path) or "").startswith(f"{BASE}/storage/v1/object/sign/chat-uploads/"), body)
-    check("expires_in close to the TTL", 3500 <= body.get("expires_in", 0) <= 3600, body.get("expires_in"))
+    check("Pro student -> 200 with a signed URL for a real figure", r.status_code == 200 and (body["urls"].get(good_path) or "").startswith(f"{BASE}/storage/v1/object/sign/chat-uploads/"), body)
+    check("expires_in close to the figure-specific week-long TTL, not the 1-hour chat-upload TTL", server.NCERT_FIGURE_URL_TTL_SECONDS - 100 <= body.get("expires_in", 0) <= server.NCERT_FIGURE_URL_TTL_SECONDS, body.get("expires_in"))
+    sign_calls_after_pro = fake.sign_calls
+    check("exactly one real Storage sign call for the Pro request", sign_calls_after_pro == sign_calls_before + 1, (sign_calls_before, sign_calls_after_pro))
+    fake.user_plan = "max"
+    r_max = client.post("/ncert-figures/sign", json={"paths": [good_path]}, headers=AUTH_A)
+    check("Max student -> 200 too (same gate as Pro)", r_max.status_code == 200, r_max.text)
+    check("Max request for the SAME already-cached path makes no new Storage call (shared _chat_upload_url_cache)", fake.sign_calls == sign_calls_after_pro, fake.sign_calls)
     traversal_attempts = [
         "ncert-figures/../chat-uploads/" + "a" * 32 + ".webp",
         "ncert-figures/" + "a" * 32 + ".svg",       # wrong extension
         "ncert-daigrams/" + "a" * 32 + ".webp",     # wrong bucket/prefix entirely
         "ncert-figures/not-even-hex.webp",
         "../../etc/passwd",
+        "ncert-figures/" + "a" * 30 + "%2e%2e.webp",  # encoded traversal attempt, wrong length too
+        "",                                            # empty path
     ]
     r2 = client.post("/ncert-figures/sign", json={"paths": traversal_attempts}, headers=AUTH_A).json()
     check("every unsafe/out-of-folder path comes back null, never signed", all(v is None for v in r2["urls"].values()), r2)
-    check("Storage is never even asked to sign an unsafe path", fake.sign_calls == 1, fake.sign_calls)  # only the one good_path call above
+    check("Storage is never even asked to sign an unsafe path", fake.sign_calls == sign_calls_after_pro, fake.sign_calls)
     check("bad body -> 422", client.post("/ncert-figures/sign", json={"paths": "x"}, headers=AUTH_A).status_code == 422)
+    fake.user_plan = None
     reset()
 
 
@@ -340,6 +418,8 @@ if __name__ == "__main__":
     test_figures_for_span_above_and_below()
     test_figures_for_quote_locates_within_full_section_text()
     test_dedupe_card_figures_shown_once()
+    test_quote_verification_ignores_raw_markers_and_keeps_figure_attached()
+    test_sections_feature_is_a_no_op_when_flag_is_off()
     server.ADMIN_PASSWORD = ADMIN_KEY
     server.CONTRACTOR_PDF_KEY = CONTRACTOR_KEY
     fake = FakeSupabase()

@@ -18179,9 +18179,14 @@ def _chat_upload_path(ref, user_id: str) -> Optional[str]:
         return None
     return f"{owner}/{m['pdfs'] or ''}{m['hex']}{m['thumb'] or ''}.{m['ext']}"
 
-async def _sign_chat_upload_paths(paths) -> Dict[str, tuple]:
+async def _sign_chat_upload_paths(paths, ttl_seconds: int = CHAT_UPLOAD_URL_TTL_SECONDS) -> Dict[str, tuple]:
     """{path: (signed url, expires at)} for every path that exists; missing objects are left out.
-    One Storage call per CHAT_UPLOAD_SIGN_MAX_REFS uncached paths. Raises if Storage itself fails."""
+    One Storage call per CHAT_UPLOAD_SIGN_MAX_REFS uncached paths. Raises if Storage itself fails.
+    ttl_seconds is the signed URL's own lifetime -- defaults to the private-chat-attachment TTL;
+    NCERT figures (admin-curated, reused by every student) pass NCERT_FIGURE_URL_TTL_SECONDS
+    instead. _chat_upload_url_cache is shared across both callers, keyed only by path -- safe
+    since the two path shapes (a user id prefix vs. "ncert-figures/...") never collide, so an
+    entry's own stored expiry always reflects whichever TTL actually signed it."""
     now = time.time()
     out, missing = {}, []
     for path in dict.fromkeys(paths):
@@ -18194,14 +18199,14 @@ async def _sign_chat_upload_paths(paths) -> Dict[str, tuple]:
     for i in range(0, len(missing), CHAT_UPLOAD_SIGN_MAX_REFS):
         resp = await async_client.post(
             f"{SUPABASE_URL}/storage/v1/object/sign/{CHAT_UPLOADS_BUCKET}", headers=STORAGE_HEADERS, timeout=15,
-            json={"expiresIn": CHAT_UPLOAD_URL_TTL_SECONDS, "paths": missing[i:i + CHAT_UPLOAD_SIGN_MAX_REFS]}
+            json={"expiresIn": ttl_seconds, "paths": missing[i:i + CHAT_UPLOAD_SIGN_MAX_REFS]}
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"storage sign: {resp.status_code} {resp.text[:200]}")
         for item in resp.json():
             # A missing object comes back per path as {"error": "...", "signedURL": null}.
             if item.get("signedURL") and not item.get("error"):
-                entry = (f"{SUPABASE_URL}/storage/v1{item['signedURL']}", now + CHAT_UPLOAD_URL_TTL_SECONDS)
+                entry = (f"{SUPABASE_URL}/storage/v1{item['signedURL']}", now + ttl_seconds)
                 _chat_upload_url_cache[item["path"]] = entry
                 _chat_upload_url_cache.move_to_end(item["path"])
                 out[item["path"]] = entry
@@ -18271,19 +18276,22 @@ async def _cleanup_deleted_chat_uploads(user_id: str, deleted_messages: list) ->
     except Exception as e:
         print(f"CHAT UPLOAD CLEANUP WARNING: {type(e).__name__}", flush=True)
 
-async def _store_chat_upload(path: str, file_bytes: bytes, media_type: str) -> dict:
+async def _store_chat_upload(path: str, file_bytes: bytes, media_type: str, cache_control_seconds: int = CHAT_UPLOAD_URL_TTL_SECONDS) -> dict:
     """Writes one attachment to the private bucket and returns what both upload endpoints answer:
     the reference to save on the message, plus a signed URL for app builds from before the move,
-    which only read `url` (they save it, so it works for CHAT_UPLOAD_URL_TTL_SECONDS)."""
+    which only read `url` (they save it, so it works for cache_control_seconds). cache_control_seconds
+    defaults to the private-chat-attachment TTL; admin_ncert_figure_upload passes
+    NCERT_FIGURE_URL_TTL_SECONDS instead, since that content is admin-curated and reused by every
+    student, not a short-lived private upload."""
     response = await async_client.post(
         f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", timeout=60,
-        headers={**STORAGE_HEADERS, "Content-Type": media_type, "cache-control": f"max-age={CHAT_UPLOAD_URL_TTL_SECONDS}"},
+        headers={**STORAGE_HEADERS, "Content-Type": media_type, "cache-control": f"max-age={cache_control_seconds}"},
         content=file_bytes
     )
     if response.status_code >= 400:
         return {"error": response.text}
     try:
-        signed = await _sign_chat_upload_paths([path])
+        signed = await _sign_chat_upload_paths([path], ttl_seconds=cache_control_seconds)
     except Exception:
         signed = {}
     return {"ref": CHAT_UPLOAD_REF_PREFIX + path, "url": signed[path][0] if path in signed else None}
@@ -18325,6 +18333,15 @@ async def chat_uploads_sign(body: ChatUploadSignRequest, verified_user_id: str =
 # access at all, which can't satisfy the login-required read side below.
 NCERT_FIGURES_PREFIX = "ncert-figures/"
 MAX_NCERT_FIGURE_BYTES = 4 * 1024 * 1024
+# A figure is admin-curated reference content, reused by every student who reads this section for
+# as long as the chapter stays loaded -- unlike a student's own private chat attachment
+# (CHAT_UPLOAD_URL_TTL_SECONDS, 1 hour, tied to that short-lived use), there's no reason to re-sign
+# or re-fetch the same picture every hour. A week-long cache/signed-URL lifetime cuts repeat
+# Storage calls (the shared _chat_upload_url_cache already de-dupes across students/requests
+# within whatever TTL is used to sign) and repeat browser downloads of the exact same bytes, with
+# no real staleness risk: a re-uploaded figure always gets a brand-new uuid4 path (see
+# admin_ncert_figure_upload), so this path's own bytes never change underneath an old cache entry.
+NCERT_FIGURE_URL_TTL_SECONDS = 7 * 24 * 3600
 # A figure is read inline with running text, not in a dedicated zoom view (unlike
 # Q-Daigrams-BIO's own diagrams) -- unlike that bucket's lossless-only, never-resize choice, a
 # reasonable resolution cap here is the right tradeoff: it keeps a raw phone-camera or PDF-page
@@ -18426,7 +18443,7 @@ async def admin_ncert_figure_upload(body: NcertFigureUploadRequest, _: None = De
     if error:
         return {"error": error}
     path = NCERT_FIGURES_PREFIX + uuid.uuid4().hex + "." + ext
-    result = await _store_chat_upload(path, file_bytes, media_type)
+    result = await _store_chat_upload(path, file_bytes, media_type, cache_control_seconds=NCERT_FIGURE_URL_TTL_SECONDS)
     if result.get("error"):
         print(f"NCERT FIGURE UPLOAD ERROR: storage write failed", flush=True)
         return {"error": "Something went wrong saving this image. Try again."}
@@ -18448,7 +18465,7 @@ async def _ncert_figures_sign_core(paths: list) -> dict:
     requested = list(dict.fromkeys(paths))[:CHAT_UPLOAD_SIGN_MAX_REFS]
     safe_paths = {p: _ncert_figure_path_safe(p) for p in requested}
     try:
-        signed = await _sign_chat_upload_paths([p for p in safe_paths.values() if p])
+        signed = await _sign_chat_upload_paths([p for p in safe_paths.values() if p], ttl_seconds=NCERT_FIGURE_URL_TTL_SECONDS)
     except Exception as e:
         print(f"NCERT FIGURE SIGN ERROR: {e}", flush=True)
         raise HTTPException(status_code=502, detail="Could not load figures")
@@ -18456,22 +18473,34 @@ async def _ncert_figures_sign_core(paths: list) -> dict:
     lifetimes = [signed[safe][1] - now for safe in safe_paths.values() if safe and safe in signed]
     return {
         "urls": {orig: signed[safe][0] if safe and safe in signed else None for orig, safe in safe_paths.items()},
-        "expires_in": int(min(lifetimes)) if lifetimes else CHAT_UPLOAD_URL_TTL_SECONDS,
+        "expires_in": int(min(lifetimes)) if lifetimes else NCERT_FIGURE_URL_TTL_SECONDS,
     }
+
+
+NCERT_FIGURE_PLAN_REQUIRED_DETAIL = {"code": "plan_required", "message": "NCERT figures are a Pro/Max feature."}
 
 
 @app.post("/ncert-figures/sign")
 async def ncert_figures_sign(body: NcertFigureSignRequest, verified_user_id: str = Depends(_get_verified_user_id)):
-    """Login-required (any signed-in student, not admin-gated -- this is what lets a figure
-    actually render for whoever is reading the chapter): short-lived signed URLs for
-    "ncert-figures/..." paths. See admin_ncert_figure_sign below for the admin editor's own
-    preview -- deliberately a SEPARATE, verify_admin-gated route rather than this one also
-    accepting an admin key: that would mean checking an arbitrary caller-supplied x-admin-key
+    """Login-required AND Pro/Max-only -- the exact same gate the "From NCERT" quote feature
+    itself applies before a figure is ever attached to a quote (see sections_candidate/
+    plan_for_sections in stream_response()), so a Free account can never fetch a figure even if
+    it somehow learned a path (a shared chat link from a Pro/Max account, a cached message, a
+    replayed request, ...). Checked right after authentication, before the rate limit or any
+    Storage call -- same order _require_todo_plan uses. Re-checked against the LIVE plan on every
+    call, never cached from whenever the figure's own message was generated, so a downgraded
+    account stops seeing figures immediately, consistent with every other Pro/Max gate in this
+    file (see TODO_PLAN_REQUIRED_DETAIL). See admin_ncert_figure_sign below for the admin
+    editor's own preview -- deliberately a SEPARATE, verify_admin-gated route rather than this one
+    also accepting an admin key: that would mean checking an arbitrary caller-supplied x-admin-key
     with no rate limit/lockout at all (verify_admin's own _admin_login_attempts machinery is what
     normally protects ADMIN_PASSWORD from being brute-forced), and this endpoint otherwise has no
     such protection."""
     if not verified_user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    plan = await get_user_plan(verified_user_id)
+    if plan not in ("pro", "max"):
+        raise HTTPException(status_code=403, detail=NCERT_FIGURE_PLAN_REQUIRED_DETAIL)
     await _check_user_rate("ncert-figure-sign", verified_user_id, CHAT_UPLOAD_SIGN_LIMIT)
     return await _ncert_figures_sign_core(body.paths)
 
