@@ -350,6 +350,31 @@
       .uc-updated { margin-left: 0; }
     }
 
+    /* ---------- Plans view ---------- */
+    #plansView { color: var(--fb-text); }
+    .plan-search-row { display: flex; gap: 10px; margin-bottom: 16px; }
+    .plan-search-row input { flex: 1; min-width: 200px; background: var(--fb-surface-2); border: 1px solid var(--fb-border-strong); border-radius: 8px; padding: 9px 14px; color: var(--fb-text); font: 13px 'Inter', sans-serif; outline: none; }
+    .plan-search-row input:focus { border-color: #4f8ef7; }
+    .plan-btn { background: #4f8ef7; border: none; border-radius: 7px; padding: 8px 14px; color: white; font: 600 12px 'Inter', sans-serif; cursor: pointer; white-space: nowrap; }
+    .plan-btn:hover { background: #3b7de8; }
+    .plan-btn.secondary { background: transparent; border: 1px solid var(--fb-border-strong); color: var(--fb-text-2); }
+    .plan-btn.secondary:hover { border-color: #4f8ef7; color: #4f8ef7; }
+    .plan-btn.danger { background: transparent; border: 1px solid #ef444460; color: #ef4444; }
+    .plan-btn.danger:hover { background: #ef444412; }
+    .plan-action-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+    .plan-action-row input[type="date"] { background: var(--fb-surface-2); border: 1px solid var(--fb-border-strong); border-radius: 7px; padding: 7px 10px; color: var(--fb-text); font: 12px 'Inter', sans-serif; }
+    .plan-action-row select { background: var(--fb-surface-2); border: 1px solid var(--fb-border-strong); border-radius: 7px; padding: 7px 10px; color: var(--fb-text); font: 12px 'Inter', sans-serif; }
+    .plan-note-input { width: 100%; background: var(--fb-surface-2); border: 1px solid var(--fb-border-strong); border-radius: 7px; padding: 8px 12px; color: var(--fb-text); font: 12px 'Inter', sans-serif; margin-bottom: 10px; }
+    .plan-student-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 14px; flex-wrap: wrap; }
+    .plan-student-header .label { font-size: 11px; color: var(--fb-muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 3px; }
+    .plan-student-header code { font-size: 12px; color: var(--fb-text-2); }
+    .plan-pill { display: inline-block; font-size: 15px; font-weight: 700; color: var(--fb-text); }
+    .plan-expiry-note { font-size: 12px; color: var(--fb-muted); margin-top: 2px; }
+    .plan-result-msg { font-size: 12px; margin: 8px 0; min-height: 14px; }
+    .plan-result-msg.ok { color: #4ade80; }
+    .plan-result-msg.err { color: #ef4444; }
+    .plan-no-expiry-note { font-size: 12px; color: var(--fb-muted); margin-top: 10px; }
+
     /* Smooth fade-in on page load */
     body { animation: pageFadeIn 0.22s ease; }
     @keyframes pageFadeIn { from { opacity: 0; } to { opacity: 1; } }
@@ -376,6 +401,7 @@
           <button type="button" id="tabReports" class="view-tab" onclick="switchView('reports')">Reported Questions<span id="reportsBadge" class="reports-badge" style="display:none;"></span></button>
           <button type="button" id="tabFeedback" class="view-tab" onclick="switchView('feedback')">Feedback<span id="feedbackBadge" class="reports-badge" style="display:none;"></span></button>
           <button type="button" id="tabUsage" class="view-tab" onclick="switchView('usage')">Usage &amp; Cost</button>
+          <button type="button" id="tabPlans" class="view-tab" onclick="switchView('plans')">Plans</button>
         </div>
         <button type="button" class="logout-btn theme-toggle" onclick="toggleTheme()" aria-label="Switch light or dark theme" title="Switch theme">
           <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
@@ -560,6 +586,60 @@
         <h3>Top 10 users by cost</h3>
         <div class="uc-table-wrap" id="ucTopUsersTable"><div class="uc-empty">Loading...</div></div>
       </div>
+    </div>
+
+    <div id="plansView" style="display:none;">
+      <div class="plan-search-row">
+        <input type="text" id="planSearchInput" placeholder="Student email or user id" onkeydown="if(event.key==='Enter')searchPlanStudent()"/>
+        <button type="button" class="plan-btn" onclick="searchPlanStudent()">Search</button>
+      </div>
+      <div id="planStudentError" class="plan-result-msg err"></div>
+
+      <div id="planStudentCard" class="uc-section" style="display:none;">
+        <div class="plan-student-header">
+          <div>
+            <div class="label">Student</div>
+            <code id="planStudentId"></code>
+          </div>
+          <div style="text-align:right;">
+            <div class="label">Current plan</div>
+            <div id="planStudentPlan" class="plan-pill"></div>
+            <div id="planStudentExpiry" class="plan-expiry-note"></div>
+          </div>
+        </div>
+
+        <div class="plan-action-row">
+          <button type="button" class="plan-btn" onclick="planActionPreset('pro', 30)">Set Pro 30 days</button>
+          <button type="button" class="plan-btn" onclick="planActionPreset('max', 30)">Set Max 30 days</button>
+          <button type="button" class="plan-btn secondary" onclick="planExtend()">Extend 30 days</button>
+          <button type="button" class="plan-btn danger" onclick="planSetFree()">Set free</button>
+        </div>
+        <div class="plan-action-row">
+          <select id="planCustomPlanSelect">
+            <option value="pro">Pro</option>
+            <option value="max">Max</option>
+          </select>
+          <input type="date" id="planCustomDate"/>
+          <button type="button" class="plan-btn secondary" onclick="planActionCustomDate()">Set custom date</button>
+        </div>
+        <input type="text" id="planNoteInput" class="plan-note-input" placeholder="Note (optional, e.g. payment reference)"/>
+        <div id="planActionResult" class="plan-result-msg"></div>
+
+        <h3 style="margin-top:16px;">Recent changes</h3>
+        <div class="uc-table-wrap" id="planEventsTable"><div class="uc-empty">No changes yet.</div></div>
+      </div>
+
+      <div class="uc-grid-2" style="margin-top:16px;">
+        <div class="uc-section">
+          <h3>Ending in 7 days</h3>
+          <div class="uc-table-wrap" id="planEndingSoonTable"><div class="uc-empty">Loading...</div></div>
+        </div>
+        <div class="uc-section">
+          <h3>Ended in last 7 days</h3>
+          <div class="uc-table-wrap" id="planEndedRecentlyTable"><div class="uc-empty">Loading...</div></div>
+        </div>
+      </div>
+      <div class="plan-no-expiry-note">Paid plans with no end date: <strong id="planNoExpiryCount">–</strong></div>
     </div>
   </div>
 
@@ -922,9 +1002,12 @@
       document.getElementById('feedbackView').style.display = view === 'feedback' ? 'block' : 'none';
       document.getElementById('tabUsage').classList.toggle('active', view === 'usage');
       document.getElementById('usageView').style.display = view === 'usage' ? 'block' : 'none';
+      document.getElementById('tabPlans').classList.toggle('active', view === 'plans');
+      document.getElementById('plansView').style.display = view === 'plans' ? 'block' : 'none';
       if (view === 'reports') loadReports();
       if (view === 'feedback') (fbSubView === 'session' ? loadSessionFeedback : loadFeedback)();
       if (view === 'usage') loadUsageCost();
+      if (view === 'plans') loadPlanLists();
     }
 
     async function refreshReportsBadge() {
@@ -1583,6 +1666,196 @@
       try { localStorage.setItem('uc_rupee_rate', String(ucRupeeRate())); } catch (e) {}
       ucRenderAll();
     });
+
+    // ---------------- Plans ----------------
+    let planCurrentIdentifier = '';
+
+    function planFormatDate(iso) {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return iso;
+      return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+    }
+
+    function planFormatPlanLabel(plan) {
+      return plan === 'max' ? 'Max' : plan === 'pro' ? 'Pro' : 'Free';
+    }
+
+    async function _planLookup(identifier) {
+      const res = await fetch(`${API_BASE}/admin/plan/lookup?identifier=${encodeURIComponent(identifier)}`, { headers: authHeaders() });
+      if (res.status === 401) { logout(); return null; }
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.detail || 'Student not found.');
+      }
+      return res.json();
+    }
+
+    async function searchPlanStudent() {
+      const identifier = document.getElementById('planSearchInput').value.trim();
+      const errEl = document.getElementById('planStudentError');
+      const card = document.getElementById('planStudentCard');
+      errEl.textContent = '';
+      if (!identifier) return;
+      try {
+        const data = await _planLookup(identifier);
+        if (!data) return;
+        planCurrentIdentifier = identifier;
+        renderPlanStudentCard(data);
+      } catch (e) {
+        errEl.textContent = e.message || 'Could not reach server.';
+        card.style.display = 'none';
+      }
+    }
+
+    function renderPlanStudentCard(data) {
+      const card = document.getElementById('planStudentCard');
+      document.getElementById('planStudentId').textContent = data.user_id || '';
+      document.getElementById('planStudentPlan').textContent = planFormatPlanLabel(data.plan);
+      const expiryEl = document.getElementById('planStudentExpiry');
+      expiryEl.textContent = data.plan_expires_at
+        ? `Active until ${planFormatDate(data.plan_expires_at)}`
+        : (data.plan !== 'free' ? 'No end date' : '');
+      const eventsEl = document.getElementById('planEventsTable');
+      const events = data.events || [];
+      eventsEl.innerHTML = !events.length ? '<div class="uc-empty">No changes yet.</div>' : `<table><thead><tr>
+        <th>When</th><th>Action</th><th>Old plan</th><th>New plan</th><th>Old end</th><th>New end</th><th>By</th><th>Note</th>
+      </tr></thead><tbody>${events.map(e => `<tr>
+        <td>${escapeHtml(planFormatDate(e.changed_at))}</td>
+        <td>${escapeHtml(e.action || '')}</td>
+        <td>${escapeHtml(e.old_plan || '–')}</td>
+        <td>${escapeHtml(e.new_plan || '–')}</td>
+        <td>${e.old_expires_at ? escapeHtml(planFormatDate(e.old_expires_at)) : '–'}</td>
+        <td>${e.new_expires_at ? escapeHtml(planFormatDate(e.new_expires_at)) : '–'}</td>
+        <td>${escapeHtml(e.changed_by || '')}</td>
+        <td>${escapeHtml(e.note || '')}</td>
+      </tr>`).join('')}</tbody></table>`;
+      document.getElementById('planActionResult').textContent = '';
+      document.getElementById('planActionResult').className = 'plan-result-msg';
+      card.style.display = 'block';
+    }
+
+    function planNote() {
+      return document.getElementById('planNoteInput').value.trim() || null;
+    }
+
+    function planShowResult(ok, message) {
+      const el = document.getElementById('planActionResult');
+      el.textContent = message;
+      el.className = 'plan-result-msg ' + (ok ? 'ok' : 'err');
+    }
+
+    async function planRefreshAfterAction() {
+      try {
+        const data = await _planLookup(planCurrentIdentifier);
+        if (data) renderPlanStudentCard(data);
+      } catch (e) {}
+      loadPlanLists();
+    }
+
+    async function planActionPreset(plan, days) {
+      if (!planCurrentIdentifier) return;
+      try {
+        const res = await fetch(`${API_BASE}/admin/plan/set`, {
+          method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ identifier: planCurrentIdentifier, plan, duration_days: days, note: planNote() })
+        });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { planShowResult(false, data.error); return; }
+        planShowResult(true, `Set to ${planFormatPlanLabel(plan)} for ${days} days.`);
+        planRefreshAfterAction();
+      } catch (e) {
+        planShowResult(false, 'Could not reach server.');
+      }
+    }
+
+    async function planActionCustomDate() {
+      if (!planCurrentIdentifier) return;
+      const plan = document.getElementById('planCustomPlanSelect').value;
+      const date = document.getElementById('planCustomDate').value;
+      if (!date) { planShowResult(false, 'Pick a date first.'); return; }
+      try {
+        const res = await fetch(`${API_BASE}/admin/plan/set`, {
+          method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ identifier: planCurrentIdentifier, plan, custom_end_date: date, note: planNote() })
+        });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { planShowResult(false, data.error); return; }
+        planShowResult(true, `Set to ${planFormatPlanLabel(plan)}, ends ${date}.`);
+        planRefreshAfterAction();
+      } catch (e) {
+        planShowResult(false, 'Could not reach server.');
+      }
+    }
+
+    async function planExtend() {
+      if (!planCurrentIdentifier) return;
+      try {
+        const res = await fetch(`${API_BASE}/admin/plan/extend`, {
+          method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ identifier: planCurrentIdentifier, days: 30, note: planNote() })
+        });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { planShowResult(false, data.error); return; }
+        planShowResult(true, 'Extended by 30 days.');
+        planRefreshAfterAction();
+      } catch (e) {
+        planShowResult(false, 'Could not reach server.');
+      }
+    }
+
+    async function planSetFree() {
+      if (!planCurrentIdentifier) return;
+      if (!confirm('Set this student to the free plan?')) return;
+      try {
+        const res = await fetch(`${API_BASE}/admin/plan/set`, {
+          method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ identifier: planCurrentIdentifier, plan: 'free', note: planNote() })
+        });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (data.error) { planShowResult(false, data.error); return; }
+        planShowResult(true, 'Set to free.');
+        planRefreshAfterAction();
+      } catch (e) {
+        planShowResult(false, 'Could not reach server.');
+      }
+    }
+
+    function renderPlanRowsTable(elId, rows) {
+      const el = document.getElementById(elId);
+      if (!rows.length) { el.innerHTML = '<div class="uc-empty">None.</div>'; return; }
+      el.innerHTML = `<table><thead><tr><th>User</th><th>Plan</th><th>End date</th></tr></thead><tbody>${
+        rows.map(r => `<tr>
+          <td><code title="${escapeHtml(r.user_id || '')}">${escapeHtml((r.user_id || '').slice(0, 8))}</code></td>
+          <td>${escapeHtml(planFormatPlanLabel(r.plan))}</td>
+          <td>${escapeHtml(planFormatDate(r.plan_expires_at))}</td>
+        </tr>`).join('')
+      }</tbody></table>`;
+    }
+
+    async function loadPlanLists() {
+      try {
+        const [endingRes, endedRes, countRes] = await Promise.all([
+          fetch(`${API_BASE}/admin/plan/ending-soon`, { headers: authHeaders() }),
+          fetch(`${API_BASE}/admin/plan/ended-recently`, { headers: authHeaders() }),
+          fetch(`${API_BASE}/admin/plan/no-expiry-count`, { headers: authHeaders() }),
+        ]);
+        if (endingRes.status === 401) return logout();
+        const ending = await endingRes.json();
+        const ended = await endedRes.json();
+        const count = await countRes.json();
+        renderPlanRowsTable('planEndingSoonTable', ending.rows || []);
+        renderPlanRowsTable('planEndedRecentlyTable', ended.rows || []);
+        document.getElementById('planNoExpiryCount').textContent = (count.count ?? '–');
+      } catch (e) {
+        document.getElementById('planEndingSoonTable').innerHTML = '<div class="uc-empty">Could not reach server.</div>';
+        document.getElementById('planEndedRecentlyTable').innerHTML = '<div class="uc-empty">Could not reach server.</div>';
+      }
+    }
 
     if (adminKey) {
       enterDashboard();

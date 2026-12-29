@@ -28,14 +28,12 @@ Checks:
 8. /session/heartbeat reuses the same get_user_plan() cache /chat (or anything else) already
    populated for that user -- no second DB round trip for the same user within the TTL.
 
-Not tested: "an already-expired plan is never cached" / "ttl is clamped to the plan's own end
-date." user_plan (see server.py's SELECT in get_user_plan and the upsert body in
-admin_set_user_plan) has no expiry/end-date column at all in this codebase -- plan is set by hand
-and stays set until the next explicit write, so there is nothing to clamp the TTL against today.
-Confirmed via `grep -i expir server.py tables.sql` and the schema reconstruction notes in
-supabase/staging_schema.sql, both turning up no such column. Test 1 above already confirms the
-TTL stored is exactly PLAN_CACHE_TTL_SECONDS, never more, which is the whole contract that applies
-here; see invalidate_plan_cache's own docstring for where a real expiry field would plug in later.
+user_plan now has an end-date column (plan_expires_at, add_plan_expires_at_and_plan_events.sql) --
+every row in this file's own FakeSupabase simply omits it, so every check here exercises the
+"no end date" path (ttl stays exactly PLAN_CACHE_TTL_SECONDS, plan is never affected), same as
+every account before that column existed. The expiry-aware behavior itself -- an expired plan
+reading back as "free", the TTL clamped to the seconds remaining until a future end date, the
+admin endpoints that set/extend/clear one -- is covered in test_plan_expiry.py, not here.
 
 Run with: python test_plan_cache.py
 """
