@@ -4,7 +4,7 @@ from starlette.datastructures import MutableHeaders
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List, Dict, Union
-from collections import OrderedDict, Counter
+from collections import OrderedDict, Counter, deque
 from contextlib import asynccontextmanager
 import asyncio
 import contextvars
@@ -215,9 +215,19 @@ async def lifespan(app: FastAPI):
     # _repair_stuck_processed_pdfs's own docstring for why this matters beyond the Processed PDFs
     # list's own read-time "Interrupted" computation.
     _spawn_background(_repair_stuck_processed_pdfs())
+    # See the batching comment above _analytics_enqueue -- this loop is what actually flushes
+    # answer_cache_log/ncert_retrieval_log rows to Supabase; cancelled on shutdown below, then a
+    # final full drain so nothing still queued at that point is silently lost on a clean deploy.
+    analytics_flush_task = asyncio.create_task(_analytics_flush_loop())
     yield
     geoip_task.cancel()
     keepalive_task.cancel()
+    analytics_flush_task.cancel()
+    try:
+        await analytics_flush_task
+    except asyncio.CancelledError:
+        pass
+    await _analytics_flush_all_queued()
     await async_client.aclose()
     # AsyncOpenAI wraps its own httpx pool the same way async_client above does -- closing it
     # too means a SIGTERM leaves nothing open, not just the Supabase pool.
@@ -2377,37 +2387,88 @@ def _is_deepseek_peak_hour() -> bool:
 # all (e.g. /usage/summary, which is purely "show ME my own stats") separately reject an empty
 # result with a real 401 instead of proceeding -- that's each endpoint's own call, not this
 # function's; this function only ever answers "who, verifiably, if anyone."
-async def _get_verified_user_id(authorization: str = Header(None)) -> str:
+def _bearer_token(authorization: "str | None") -> str:
     if not authorization or not authorization.lower().startswith("bearer "):
         return ""
-    token = authorization[7:].strip()
-    if not token:
-        return ""
-    try:
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/auth/v1/user",
-            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {token}"},
-        )
-        if resp.status_code != 200:
-            return ""
-        data = resp.json()
-        return data.get("id") or ""
-    except Exception:
-        return ""
+    return authorization[7:].strip()
 
-# Same verified-token lookup as _get_verified_user_id, plus the account's own email -- needed by
-# the two places that have to compare an EMAIL, not a user_id: the "specific people" public share
-# check (GET /public/shares/{id} matches the viewer's verified email against the invite list) and
-# the invite-create endpoint's "can't invite yourself" check. Both fields are "" on any missing/
-# invalid/expired token, same fail-open-to-nothing contract as _get_verified_user_id -- a caller
-# must still check for a non-empty value itself before trusting it.
-async def _get_verified_identity(authorization: str = Header(None)) -> dict:
-    empty = {"id": "", "email": ""}
-    if not authorization or not authorization.lower().startswith("bearer "):
-        return empty
-    token = authorization[7:].strip()
+# ---------- Verified-token cache (Redis) ----------
+# _get_verified_user_id/_get_verified_identity below are a FastAPI dependency on nearly every
+# budget/plan/device-sensitive route in this file -- under load that was one GET /auth/v1/user
+# round trip to Supabase's own Auth server PER REQUEST, for a result that cannot change during
+# the token's own lifetime (a Supabase access token is immutable once issued; only whether it's
+# still VALID can change -- expiry or a revocation). Caching the verified {id, email} result for
+# a short, fixed window turns most repeat calls within that window into a single Redis GET.
+#
+# Keyed on a sha256 hash of the token itself, NEVER the raw token -- the cached value holds only
+# what Supabase's /auth/v1/user already returns (id, email), nothing else, and the raw token is
+# never written to Redis, logged or printed anywhere here. 60 seconds, not something longer:
+# unlike the plan cache (get_user_plan), which is explicitly invalidated the moment anything that
+# changes it is written, nothing proactively invalidates most entries here (see _wipe_token_cache
+# below for the few spots that do) -- this short, fixed TTL is the ENTIRE safety margin against
+# serving a since-revoked/expired token's identity a little past its real cutoff, so it's kept
+# short on purpose rather than tuned for hit rate.
+#
+# Admin endpoints (verify_admin / verify_contractor_pdf_review / verify_admin_or_contractor_pdf)
+# never call this -- they authenticate via X-Admin-Key + hmac.compare_digest, a completely
+# separate code path that this cache has no way to reach. CONTRACTOR_PDF_KEY keeps getting a flat
+# 401 on every admin endpoint exactly as before; nothing added here changes that.
+#
+# A token that FAILS verification (missing, malformed, expired, or Supabase's Auth endpoint being
+# unreachable) is never cached -- the next call for that same token always re-checks for real, so
+# a token that starts working again (e.g. once a transient Supabase outage clears) is never stuck
+# behind a stale negative result for up to 60 seconds.
+_TOKEN_VERIFY_CACHE_TTL_SECONDS = 60
+_TOKEN_VERIFY_CACHE_KEY_PREFIX = "neet:authtok:"
+
+def _token_cache_key(token: str) -> str:
+    return _TOKEN_VERIFY_CACHE_KEY_PREFIX + hashlib.sha256(token.encode()).hexdigest()
+
+async def _token_cache_get(token: str) -> "dict | None":
+    now = time.monotonic()
+    if not _redis_available(now):
+        return None
+    try:
+        value = await redis_client.get(_token_cache_key(token))
+        _redis_on_success()
+        return json.loads(value) if value else None
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return None
+
+async def _token_cache_set(token: str, identity: dict):
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.set(_token_cache_key(token), json.dumps(identity), ex=_TOKEN_VERIFY_CACHE_TTL_SECONDS)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def _wipe_token_cache(token: str):
+    """Called only where a wipe is simple -- i.e. the handler already holds the exact token that
+    authenticated the request, and that request just made the cached identity stale (the student
+    logged this session out, or the account behind it was just deleted). Every other write that
+    could affect what a token resolves to (there are none today beyond these two) just relies on
+    the 60-second TTL above, same as get_user_plan relies on PLAN_CACHE_TTL_SECONDS wherever
+    invalidate_plan_cache doesn't reach."""
     if not token:
-        return empty
+        return
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.delete(_token_cache_key(token))
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def _verify_token_identity(token: str) -> dict:
+    empty = {"id": "", "email": ""}
+    cached = await _token_cache_get(token)
+    if cached is not None:
+        return cached
     try:
         resp = await async_client.get(
             f"{SUPABASE_URL}/auth/v1/user",
@@ -2416,9 +2477,30 @@ async def _get_verified_identity(authorization: str = Header(None)) -> dict:
         if resp.status_code != 200:
             return empty
         data = resp.json()
-        return {"id": data.get("id") or "", "email": (data.get("email") or "").strip().lower()}
+        identity = {"id": data.get("id") or "", "email": (data.get("email") or "").strip().lower()}
     except Exception:
         return empty
+    if identity["id"]:
+        await _token_cache_set(token, identity)
+    return identity
+
+async def _get_verified_user_id(authorization: str = Header(None)) -> str:
+    token = _bearer_token(authorization)
+    if not token:
+        return ""
+    return (await _verify_token_identity(token))["id"]
+
+# Same verified-token lookup as _get_verified_user_id, plus the account's own email -- needed by
+# the two places that have to compare an EMAIL, not a user_id: the "specific people" public share
+# check (GET /public/shares/{id} matches the viewer's verified email against the invite list) and
+# the invite-create endpoint's "can't invite yourself" check. Both fields are "" on any missing/
+# invalid/expired token, same fail-open-to-nothing contract as _get_verified_user_id -- a caller
+# must still check for a non-empty value itself before trusting it.
+async def _get_verified_identity(authorization: str = Header(None)) -> dict:
+    token = _bearer_token(authorization)
+    if not token:
+        return {"id": "", "email": ""}
+    return await _verify_token_identity(token)
 
 # ---------- Plan cache (Redis, shared across workers/replicas) ----------
 # get_user_plan is called at least once per /chat and once per /session/heartbeat request (a
@@ -3129,7 +3211,7 @@ class SessionLogoutRequest(BaseModel):
     target_device_id: str  # the session being logged out, may be the caller's own device
 
 @app.post("/session/logout")
-async def session_logout(req: SessionLogoutRequest, verified_user_id: str = Depends(_get_verified_user_id)):
+async def session_logout(req: SessionLogoutRequest, authorization: str = Header(None), verified_user_id: str = Depends(_get_verified_user_id)):
     """Manual logout from the Active Sessions list -- an immediate kick (no grace period; the
     student explicitly chose this, unlike the automatic device-limit kick). Reuses the exact same
     kicked_at mechanism, so the target device is discovered and signed out via its own next
@@ -3154,6 +3236,12 @@ async def session_logout(req: SessionLogoutRequest, verified_user_id: str = Depe
         rows = resp.json() if resp.status_code == 200 else []
         if not rows:
             raise HTTPException(status_code=404, detail="Session not found")
+        # The caller's OWN token is the only one this handler ever holds -- wiping its cached
+        # verified identity here is simple and cheap, and is correct whether target_device_id is
+        # the caller's own device or another one of their devices (this is a logout action by
+        # this student either way). See _wipe_token_cache's own comment for why every other spot
+        # a token's identity could go stale just relies on the 60-second TTL instead.
+        await _wipe_token_cache(_bearer_token(authorization))
         return {"status": "ok"}
     except HTTPException:
         raise
@@ -3588,23 +3676,75 @@ def normalize_for_cache_key(text: str) -> str:
     normalized = re.sub(r"[\s.?!]+$", "", normalized)
     return normalized
 
+# ---------- Embedding cache (Redis, falls back to the Supabase embedding_cache table) ----------
+# get_embedding is on /chat's critical retrieval path for every NCERT/diagram/PYQ match -- a plain
+# Supabase GET+POST round trip for a cache that almost never changes shape is strictly more than a
+# single Redis GET/SET costs. Binary, not layered: when Redis is available this bypasses the
+# Supabase table ENTIRELY (never reads or writes it that request); when it isn't (REDIS_URL unset,
+# or the breaker above is open from recent failures), this behaves exactly as it always has,
+# reading/writing embedding_cache -- never both, never neither. A Redis miss still computes a
+# fresh embedding exactly like a Supabase miss did, and writes it back to Redis the same
+# fire-and-forget way the old code wrote to Supabase.
+#
+# Keyed separately from the Supabase table's own question_hash (which stays untouched, same
+# formula as always, for the no-Redis path): the Redis key folds in the embedding model name too,
+# per the task's own spec, so a future model change can't silently serve a stale vector under the
+# same key -- something the Supabase table's key has no way to express without a schema change.
+EMBEDDING_CACHE_TTL_SECONDS = 7 * 24 * 3600  # 7 days
+_EMBEDDING_CACHE_KEY_PREFIX = "neet:embed:"
+EMBEDDING_MODEL_NAME = "text-embedding-3-small"
+
+def _embedding_redis_key(text: str) -> str:
+    return _EMBEDDING_CACHE_KEY_PREFIX + hashlib.sha256(
+        (normalize_for_cache_key(text) + "|" + EMBEDDING_MODEL_NAME).encode()
+    ).hexdigest()
+
+async def _embedding_cache_get(redis_key: str) -> "list | None":
+    now = time.monotonic()
+    if not _redis_available(now):
+        return None
+    try:
+        value = await redis_client.get(redis_key)
+        _redis_on_success()
+        return json.loads(value) if value else None
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return None
+
+async def _embedding_cache_set(redis_key: str, embedding: list):
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.set(redis_key, json.dumps(embedding), ex=EMBEDDING_CACHE_TTL_SECONDS)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
 async def get_embedding(text: str):
-    question_hash = hashlib.sha256(normalize_for_cache_key(text).encode()).hexdigest()
     # Service-role key: embedding_cache has RLS with no anon INSERT policy, so writes
     # via the anon key were silently rejected (401) — reads worked, writes never did.
     headers = service_headers()
+    use_redis = _redis_available(time.monotonic())
+    redis_key = _embedding_redis_key(text) if use_redis else None
+    question_hash = None
 
-    cache_resp = await async_client.get(
-        f"{SUPABASE_URL}/rest/v1/embedding_cache?question_hash=eq.{question_hash}&select=embedding",
-        headers=headers
-    )
-    # A non-200 (429/5xx) body is a JSON error dict, not a row list -- truthy, so without this
-    # check a transient cache-read failure raised out of `cached[0]` below instead of just
-    # falling through to a fresh embedding (the same as a genuine cache miss).
-    cached = cache_resp.json() if cache_resp.status_code == 200 else []
-
-    if cached:
-        return cached[0]["embedding"]
+    if use_redis:
+        cached = await _embedding_cache_get(redis_key)
+        if cached is not None:
+            return cached
+    else:
+        question_hash = hashlib.sha256(normalize_for_cache_key(text).encode()).hexdigest()
+        cache_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/embedding_cache?question_hash=eq.{question_hash}&select=embedding",
+            headers=headers
+        )
+        # A non-200 (429/5xx) body is a JSON error dict, not a row list -- truthy, so without this
+        # check a transient cache-read failure raised out of `cached[0]` below instead of just
+        # falling through to a fresh embedding (the same as a genuine cache miss).
+        cached = cache_resp.json() if cache_resp.status_code == 200 else []
+        if cached:
+            return cached[0]["embedding"]
 
     # AsyncOpenAI (openai_async_client) -- migrated from a sync client specifically so a burst of
     # concurrent embedding calls (see _match_with_merge_fallback's retry variants) can achieve real
@@ -3615,7 +3755,7 @@ async def get_embedding(text: str):
     # existing caller's own error handling is unchanged.
     response = await asyncio.wait_for(
         openai_async_client.embeddings.create(
-            model="text-embedding-3-small",
+            model=EMBEDDING_MODEL_NAME,
             input=text
         ),
         timeout=10,
@@ -3624,11 +3764,14 @@ async def get_embedding(text: str):
 
     # Fire-and-forget: nothing downstream needs this write to finish before the embedding
     # can be used, so awaiting it here only added latency to the critical path for no reason.
-    asyncio.create_task(async_client.post(
-        f"{SUPABASE_URL}/rest/v1/embedding_cache",
-        headers={**headers, "Content-Type": "application/json"},
-        json={"question_hash": question_hash, "embedding": embedding}
-    ))
+    if use_redis:
+        asyncio.create_task(_embedding_cache_set(redis_key, embedding))
+    else:
+        asyncio.create_task(async_client.post(
+            f"{SUPABASE_URL}/rest/v1/embedding_cache",
+            headers={**headers, "Content-Type": "application/json"},
+            json={"question_hash": question_hash, "embedding": embedding}
+        ))
 
     return embedding
 
@@ -4663,14 +4806,10 @@ async def _log_ncert_retrieval(language: str, question_subject: Optional[str], t
         **({"version": version} if version else {}),
     } for r in retrieved]
     outcome = "grounded" if used else ("set_aside" if retrieved else "none")
-    try:
-        await async_client.post(
-            f"{SUPABASE_URL}/rest/v1/ncert_retrieval_log", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
-            json={"language": language, "question_subject": question_subject, "outcome": outcome, "chunks": chunks,
-                  "top_raw_score": round(top_raw_score, 4) if top_raw_score is not None else None}
-        )
-    except Exception as e:
-        print(f"NCERT RETRIEVAL LOG FAILED: {e}", flush=True)
+    _analytics_enqueue("ncert_retrieval_log", {
+        "language": language, "question_subject": question_subject, "outcome": outcome, "chunks": chunks,
+        "top_raw_score": round(top_raw_score, 4) if top_raw_score is not None else None,
+    })
 
 # ---------- "From NCERT" exact-quote test feature (NCERT_SECTIONS_ENABLED, default off) ----------
 # Pro/Max only, text doubts only. Separate, additive test of whether a cheap DeepSeek picker call
@@ -5524,13 +5663,9 @@ async def _log_ncert_sections_event(language: str, picked_ids: list, quotes_show
                "total_added_latency_ms": total_latency_ms, "retried": retried,
                "retry_latency_ms": retry_latency_ms,
                **({"shortlist_size": shortlist_size, "shortlist_hit": shortlist_hit} if shortlist_size else {})}]
-    try:
-        await async_client.post(
-            f"{SUPABASE_URL}/rest/v1/ncert_retrieval_log", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
-            json={"language": language, "question_subject": None, "outcome": outcome, "chunks": chunks, "top_raw_score": None}
-        )
-    except Exception as e:
-        print(f"NCERT SECTIONS EVENT LOG FAILED: {e}", flush=True)
+    _analytics_enqueue("ncert_retrieval_log", {
+        "language": language, "question_subject": None, "outcome": outcome, "chunks": chunks, "top_raw_score": None,
+    })
 
 # Re-measured 2026-08-24 after backfilling embeddings for the ~80% of pyq rows that had none
 # (984/5,084 -> 5,084/5,084) -- worth re-checking since 4x more embedded content changes what a
@@ -8723,17 +8858,110 @@ async def _answer_cache_store(cache_key: str, answer: str, language: str, answer
     except Exception:
         return False
 
+# ---------- Batched analytics log writes (answer_cache_log, ncert_retrieval_log) ----------
+# Both tables are write-only telemetry -- nothing on any student-facing path ever reads them back
+# (both writers were already _spawn_background fire-and-forget, never awaited by a response). Each
+# one was still its own individual Supabase POST, though -- under load that's one extra call per
+# /chat answer apiece for data nobody needs synchronously. Queuing them in memory and flushing in
+# one bulk-insert POST per table, at most once a second or every 50 rows, cuts that call count by
+# roughly the batch size under real concurrency, while changing nothing about what gets recorded
+# or when a student sees their answer. Enforcement/money writes (usage_log, provider_usage_log,
+# max_usage_alerts) are NEVER queued here -- those stay the direct, synchronous, awaited calls
+# they always were; nothing about those is touched by this.
+_ANALYTICS_QUEUE_MAX_ROWS = 5000
+_ANALYTICS_FLUSH_BATCH_SIZE = 50
+_ANALYTICS_FLUSH_INTERVAL_SECONDS = 1.0
+
+_analytics_queue = deque()  # each item: (table_name, row_dict)
+# Created fresh inside _analytics_flush_loop itself, every time the app (or a test) starts one --
+# never at module load. An asyncio.Event binds to whichever event loop first awaits it; a single
+# module-level instance reused across independent event loops (e.g. one per TestClient lifespan
+# in a test suite, or two separate asyncio.run() calls) raises "bound to a different event loop"
+# the second time a different loop touches it. None here just means "no loop has started the
+# flush loop yet" -- _analytics_enqueue below guards for that and simply skips the early-wake
+# signal (the periodic 1-second tick still covers it once a loop IS running).
+_analytics_queue_event: "asyncio.Event | None" = None
+_analytics_dropped_total = 0
+_analytics_last_overflow_log = 0.0
+_analytics_last_flush_fail_log = 0.0
+
+def _analytics_enqueue(table: str, row: dict):
+    """Sync, non-blocking: a plain deque append plus the hard cap below -- this can never raise,
+    so every caller (both writers) calls this directly rather than wrapping it in a try/except.
+    Past _ANALYTICS_QUEUE_MAX_ROWS, the OLDEST row is dropped (not the new one), so a sustained
+    overflow still reflects the most recent activity instead of getting stuck behind stale rows;
+    logged at most once a minute, never once per dropped row, so a sustained overflow can't spam
+    the log on its own."""
+    global _analytics_dropped_total, _analytics_last_overflow_log
+    _analytics_queue.append((table, row))
+    if len(_analytics_queue) > _ANALYTICS_QUEUE_MAX_ROWS:
+        _analytics_queue.popleft()
+        _analytics_dropped_total += 1
+        now = time.monotonic()
+        if now - _analytics_last_overflow_log >= 60:
+            _analytics_last_overflow_log = now
+            print(f"ANALYTICS QUEUE OVERFLOW: cap={_ANALYTICS_QUEUE_MAX_ROWS}, dropped {_analytics_dropped_total} oldest row(s) so far", flush=True)
+    if _analytics_queue_event is not None and len(_analytics_queue) >= _ANALYTICS_FLUSH_BATCH_SIZE:
+        _analytics_queue_event.set()
+
+async def _analytics_flush_once():
+    """Pops up to one batch's worth, groups by table, sends exactly one bulk-insert POST (a JSON
+    array body) per table represented in that batch. Best-effort, like every other telemetry
+    write in this file: a failed POST just drops those rows -- nothing here retries or requeues
+    them -- and this never raises, so it can never block or fail whatever called it. A /chat
+    response is always already sent long before any flush of its own log rows happens (these are
+    only ever enqueued via _spawn_background, never awaited on the response path), so a failure
+    here cannot affect it either way. The failure line itself is throttled to once a minute, same
+    reasoning as the overflow line above -- a stuck Supabase connection must not turn into a
+    print-per-second log flood."""
+    global _analytics_last_flush_fail_log
+    if not _analytics_queue:
+        return
+    batch = [_analytics_queue.popleft() for _ in range(min(_ANALYTICS_FLUSH_BATCH_SIZE, len(_analytics_queue)))]
+    by_table = {}
+    for table, row in batch:
+        by_table.setdefault(table, []).append(row)
+    for table, rows in by_table.items():
+        try:
+            await async_client.post(
+                f"{SUPABASE_URL}/rest/v1/{table}", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+                json=rows,
+            )
+        except Exception as e:
+            now = time.monotonic()
+            if now - _analytics_last_flush_fail_log >= 60:
+                _analytics_last_flush_fail_log = now
+                print(f"ANALYTICS LOG FLUSH FAILED: table={table} rows={len(rows)}: {e}", flush=True)
+
+async def _analytics_flush_all_queued():
+    """Drains the queue completely, one batch at a time -- used on shutdown (nothing queued is
+    silently lost on a clean deploy) and by tests that need every queued row flushed right now."""
+    while _analytics_queue:
+        await _analytics_flush_once()
+
+async def _analytics_flush_loop():
+    """Background loop, started in lifespan and cancelled on shutdown: flushes whatever's queued
+    about once a second, or immediately once _analytics_enqueue signals the batch size was hit.
+    Creates this run's own Event, bound to whichever loop is running right now -- see the
+    module-level comment on _analytics_queue_event for why it can't be a shared singleton."""
+    global _analytics_queue_event
+    _analytics_queue_event = asyncio.Event()
+    while True:
+        try:
+            await asyncio.wait_for(_analytics_queue_event.wait(), timeout=_ANALYTICS_FLUSH_INTERVAL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+        _analytics_queue_event.clear()
+        await _analytics_flush_once()
+
 async def _log_answer_cache_event(event: str, reason: Optional[str], cache_key: str, language: str, answer_style: str, is_guest: bool):
-    """event: hit / miss / skip (lookup) or stored / not_stored (after generation). Best-effort."""
+    """event: hit / miss / skip (lookup) or stored / not_stored (after generation). Best-effort --
+    see the batching comment above: this only enqueues, the actual write happens on the next flush."""
     print(f"ANSWER CACHE: event={event} reason={reason or '-'} lang={_answer_cache_language(language)} style={_answer_cache_style(answer_style)} guest={str(is_guest).lower()} key={cache_key[:12]}", flush=True)
-    try:
-        await async_client.post(
-            f"{SUPABASE_URL}/rest/v1/answer_cache_log", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
-            json={"event": event, "reason": reason, "question_hash": cache_key, "prompt_version": ANSWER_CACHE_PROMPT_VERSION,
-                  "language": _answer_cache_language(language), "answer_style": _answer_cache_style(answer_style), "is_guest": is_guest}
-        )
-    except Exception as e:
-        print(f"ANSWER CACHE LOG FAILED: event={event} key={cache_key[:12]}: {e}", flush=True)
+    _analytics_enqueue("answer_cache_log", {
+        "event": event, "reason": reason, "question_hash": cache_key, "prompt_version": ANSWER_CACHE_PROMPT_VERSION,
+        "language": _answer_cache_language(language), "answer_style": _answer_cache_style(answer_style), "is_guest": is_guest,
+    })
 
 # Strong references for fire-and-forget regeneration tasks -- asyncio only keeps a weak reference
 # to a running Task, so an unreferenced multi-second model call could be garbage-collected mid-run.
@@ -18486,7 +18714,7 @@ async def _account_collect_upload_paths(user_id: str) -> Dict[str, set]:
     return {DIAGRAMS_BUCKET: public, CHAT_UPLOADS_BUCKET: private}
 
 @app.post("/account/delete")
-async def account_delete(body: AccountDeleteRequest, _: None = Depends(rate_limit(3, 3600, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
+async def account_delete(body: AccountDeleteRequest, authorization: str = Header(None), _: None = Depends(rate_limit(3, 3600, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
     if not verified_user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
     if body.confirm != "DELETE":
@@ -18557,6 +18785,10 @@ async def account_delete(body: AccountDeleteRequest, _: None = Depends(rate_limi
     # rows for this id must go too.
     await invalidate_plan_cache(user_id)
     await invalidate_context_cache(user_id)
+    # The deleted account's own token must not keep resolving to this (now-gone) user id for up
+    # to 60 seconds -- the caller already authenticated this very request with it, so wiping it
+    # is simple (see _wipe_token_cache's own comment).
+    await _wipe_token_cache(_bearer_token(authorization))
     print(f"ACCOUNT DELETED: user_id={user_id} {summary}", flush=True)
     return {"deleted": True}
 

@@ -127,7 +127,13 @@ class Harness:
 
 async def drain(gen):
     out = "".join([c async for c in gen])
-    await asyncio.sleep(0)  # let the fire-and-forget log task post
+    await asyncio.sleep(0)  # let the fire-and-forget log task enqueue
+    # ncert_retrieval_log now goes through the batched analytics queue (server.py's
+    # _analytics_enqueue) instead of POSTing immediately -- draining it here is what actually
+    # sends the bulk-insert POST, so this file's own posts_to("ncert_retrieval_log") checks
+    # still see the real write.
+    while server._analytics_queue:
+        await server._analytics_flush_once()
     return out
 
 
@@ -166,8 +172,8 @@ def test_wrong_subject_no_citation():
         check("Chapter line stripped from the answer", "Chapter:" not in out and "Some Basic Concepts" not in out, out)
         check("answer itself still streams", "newton (N)" in out)
         log = h.client.posts_to("ncert_retrieval_log")
-        check("logged as set_aside", len(log) == 1 and log[0][1]["outcome"] == "set_aside", log)
-        check("set-aside chunk logged with used=false", log and log[0][1]["chunks"][0]["used"] is False)
+        check("logged as set_aside", len(log) == 1 and log[0][1][0]["outcome"] == "set_aside", log)
+        check("set-aside chunk logged with used=false", log and log[0][1][0]["chunks"][0]["used"] is False)
 
 
 def test_normal_case_unchanged():
@@ -179,7 +185,7 @@ def test_normal_case_unchanged():
                     "- NCERT Class 12, Chapter 3 — Current Electricity\n\nStudent Question: What is Ohm's law?")
         check("prompt identical to before (plus the new <ref_data> wrap)", h.user_message() == expected, h.user_message())
         log = h.client.posts_to("ncert_retrieval_log")
-        check("logged as grounded", len(log) == 1 and log[0][1]["outcome"] == "grounded")
+        check("logged as grounded", len(log) == 1 and log[0][1][0]["outcome"] == "grounded")
     # No clear subject -> nothing set aside even across subjects.
     with Harness(ANSWER_WITH_CITATION, [CHEM_UNITS, PHY_UNITS]) as h:
         asyncio.run(drain(server.stream_response("what are SI units", personalize=False, skip_cache=True)))
@@ -190,7 +196,7 @@ def test_normal_case_unchanged():
         asyncio.run(drain(server.stream_response("What is Ohm's law?", personalize=False, skip_cache=True)))
         check("no retrieval: plain question", h.user_message() == "Student Question: What is Ohm's law?")
         log = h.client.posts_to("ncert_retrieval_log")
-        check("logged as none", len(log) == 1 and log[0][1]["outcome"] == "none")
+        check("logged as none", len(log) == 1 and log[0][1][0]["outcome"] == "none")
 
 
 def test_mixed_and_citation_order():
@@ -202,7 +208,7 @@ def test_mixed_and_citation_order():
         laws, units = msg.find("- NCERT Class 11, Chapter 4 — Laws of Motion"), msg.find("- NCERT Class 11, Chapter 1 — Units and Measurement")
         check("both near-tie physics citations, best first", 0 < laws < units, msg)
         check("prefer-first instruction present", "use the first unless" in msg)
-        used = {c["id"]: c["used"] for c in h.client.posts_to("ncert_retrieval_log")[0][1]["chunks"]}
+        used = {c["id"]: c["used"] for c in h.client.posts_to("ncert_retrieval_log")[0][1][0]["chunks"]}
         check("log marks used/unused per chunk", used == {"c1": False, "p3": True, "p1": True}, used)
     far = row("p4", "Physics", 11, "Units and Measurement", 0.60)
     best = row("p5", "Physics", 11, "Laws of Motion", 0.72)
@@ -229,7 +235,7 @@ def test_search_stats_and_log_privacy():
     question = "What is the SI unit of force?"
     with Harness(ANSWER_WITH_CITATION, [PHY_UNITS], top_raw_score=0.61234) as h:
         out = asyncio.run(drain(server.stream_response(question, personalize=False, skip_cache=True)))
-        payload = h.client.posts_to("ncert_retrieval_log")[0][1]
+        payload = h.client.posts_to("ncert_retrieval_log")[0][1][0]
         check("log fields", set(payload) == {"language", "question_subject", "outcome", "chunks", "top_raw_score"}, payload)
         check("chunk entry shape", payload["chunks"] == [{"id": "p1", "score": 0.55, "subject": "Physics", "class": 11,
                                                           "chapter": "Units and Measurement", "used": True}], payload["chunks"])
