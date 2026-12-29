@@ -166,11 +166,26 @@ sentry_sdk.init(
 # at startup via the lifespan handler below, not per-request, which would defeat the purpose.
 async_client: httpx.AsyncClient = None
 
+# max_keepalive_connections raised to equal max_connections, and keepalive_expiry 30s->60s: real
+# traffic peaks around 170 concurrent outbound calls (Stage 2 loadtest, 100 concurrent students)
+# -- well above the old 100-connection keepalive ceiling, so most calls were opening a brand new
+# TCP+TLS connection instead of reusing one already in the pool. See _GEMINI_ASYNC_POOL_LIMITS
+# below for the one other shared client with a comparably clear version of this same gap (it has
+# no explicit Limits at all, so it defaults to httpx's bare max_connections=100/
+# max_keepalive_connections=20/keepalive_expiry=5s -- worse on every dimension than this client's
+# old settings). openai_async_client/qwen_async_client/deepseek_async_client are left unchanged:
+# their SDKs already default to max_keepalive_connections=100 (openai/anthropic's own
+# DEFAULT_CONNECTION_LIMITS), which already covers Stage 2's peak concurrency, so there's no
+# comparably clear cap-based mismatch to fix there without the added risk of overriding each
+# SDK's own http_client/timeout wiring. A named module-level constant (not inlined in lifespan()
+# below) so a test can assert on the configured values without running the real lifespan.
+_SUPABASE_POOL_LIMITS = httpx.Limits(max_connections=300, max_keepalive_connections=300, keepalive_expiry=60)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global async_client, redis_client, _redis_rate_script
     async_client = httpx.AsyncClient(
-        limits=httpx.Limits(max_connections=300, max_keepalive_connections=100, keepalive_expiry=30),
+        limits=_SUPABASE_POOL_LIMITS,
         timeout=httpx.Timeout(connect=5, read=60, write=30, pool=10),
     )
     if APP_ENV == "staging":
@@ -604,7 +619,17 @@ qwen_async_client = openai.AsyncOpenAI(api_key=QWEN_API_KEY, base_url="https://d
 # in stream_response() below. PDF-attached doubts moved to Gemini too, after a standalone test
 # (91% accuracy across 3 real PDFs, scanned + text-based) confirmed Part.from_bytes handles
 # application/pdf the same way it handles images -- see the pdf branch in stream_response().
-gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+# Same keepalive-churn fix as _SUPABASE_POOL_LIMITS above -- the google-genai SDK builds its own
+# async httpx client with bare httpx defaults (max_connections=100, max_keepalive_connections=20,
+# keepalive_expiry=5s) whenever no http_options are given, which this codebase never did before.
+# async_client_args is merged onto the SDK's own ssl-context/timeout defaults (see
+# google.genai._api_client.BaseApiClient._ensure_httpx_ssl_ctx), not a wholesale replacement, so
+# only `limits` changes here.
+_GEMINI_ASYNC_POOL_LIMITS = httpx.Limits(max_connections=300, max_keepalive_connections=300, keepalive_expiry=60)
+gemini_client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=genai_types.HttpOptions(async_client_args={"limits": _GEMINI_ASYNC_POOL_LIMITS}),
+)
 import requests as http_requests
 from process_pyq_vision import scan_pdf_bytes, scan_mock_test_pdf
 from process_pyq_book_3col import scan_book_pdf_bytes
@@ -6086,13 +6111,95 @@ async def search_pyq(query: str, limit: int = 5, chapter: str = ""):
 
     return [], "none"
 
+# ---------- Student-history cache (Redis, shared across workers/replicas) ----------
+# fetch_student_mistake_rows and fetch_mock_wrong_rows are awaited on every personalized /chat
+# request (see the asyncio.gather in that handler) purely to feed compute_weak_chapters' "weak
+# chapters" hint -- a few minutes of staleness there is harmless, so each function's own result is
+# cached in Redis per verified user id, same mechanism and fail-open shape as the plan cache
+# above. Keyed on the user id ONLY (the verified id the caller already resolved from the Bearer
+# token -- never a token or anything else client-supplied), so one student's cached rows can
+# never be read under another's id.
+#
+# Wiped immediately by invalidate_context_cache (see its own docstring for every write path that
+# calls it) rather than left to expire on its own -- a student who just saved/unsaved a question
+# or submitted a mock test should see that reflected in their own weak-chapter hint on their very
+# next message, not up to CONTEXT_CACHE_TTL_SECONDS later.
+CONTEXT_CACHE_TTL_SECONDS = int(os.getenv("CONTEXT_CACHE_TTL_SECONDS", "300"))
+_MISTAKE_ROWS_CACHE_PREFIX = "neet:mistakes:"
+_MOCK_WRONG_ROWS_CACHE_PREFIX = "neet:mockwrong:"
+_context_cache_hits = 0
+_context_cache_misses = 0
+_context_cache_invalidations = 0
+
+async def _context_cache_get_rows(key: str) -> "list | None":
+    """Cached rows for `key`, or None on a cache miss, Redis being unset, or any Redis/JSON
+    error -- callers can't (and don't need to) tell those apart; all three just fall through to
+    the DB."""
+    now = time.monotonic()
+    if not _redis_available(now):
+        return None
+    try:
+        value = await redis_client.get(key)
+        _redis_on_success()
+        if value is None:
+            return None
+        return json.loads(value)
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return None
+
+async def _context_cache_set_rows(key: str, rows: list):
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.set(key, json.dumps(rows), ex=CONTEXT_CACHE_TTL_SECONDS)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def invalidate_context_cache(user_id: str):
+    """The one shared invalidation point for both fetch_student_mistake_rows and
+    fetch_mock_wrong_rows -- call right after any write that changes either's result for this
+    user. Wired into: saving or unsaving a question (POST /me/context-cache/invalidate, called by
+    the client right after its own direct saved_questions insert/delete -- that table is written
+    straight from chat.html/savedquestions.html/mocktest.html/personalised-test.html/pyqbank.html/
+    mockresults.html with the anon key, never through this server, so there is no server-side
+    saved_questions write to hook this into directly), submitting a mock test attempt (see
+    _grade_attempt), and account deletion (account_delete). There is no student-facing way to
+    delete a single mock result today (mock_results has no delete endpoint), so that case has
+    nothing to wire."""
+    global _context_cache_invalidations
+    if not user_id:
+        return
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        deleted = await redis_client.delete(
+            _MISTAKE_ROWS_CACHE_PREFIX + user_id, _MOCK_WRONG_ROWS_CACHE_PREFIX + user_id
+        )
+        _redis_on_success()
+        if deleted:
+            _context_cache_invalidations += 1
+    except Exception as exc:
+        _redis_on_failure(exc)
+
 async def fetch_student_mistake_rows(user_id: str) -> list:
     """The student's 15 most recent saved (missed) questions as {subject, chapter} rows -- raw
     data only, fetched concurrently with NCERT retrieval. Turning it into prompt text has to wait
     for retrieval anyway (see build_student_context), since which rows are relevant depends on the
-    subject of what was actually retrieved."""
+    subject of what was actually retrieved. Cached in Redis for CONTEXT_CACHE_TTL_SECONDS -- see
+    the cache block above and invalidate_context_cache."""
+    global _context_cache_hits, _context_cache_misses
     if not user_id:
         return []
+    cache_key = _MISTAKE_ROWS_CACHE_PREFIX + user_id
+    cached = await _context_cache_get_rows(cache_key)
+    if cached is not None:
+        _context_cache_hits += 1
+        return cached
+    _context_cache_misses += 1
     # Uses the service-role key deliberately: this table is RLS-scoped to the authenticated
     # owner, and this request is made server-side on the student's behalf (already filtered to
     # their own user_id below), not through their session.
@@ -6109,9 +6216,14 @@ async def fetch_student_mistake_rows(user_id: str) -> list:
             }
         )
         rows = resp.json()
-        return rows if isinstance(rows, list) else []
     except Exception:
         return []
+    if not isinstance(rows, list):
+        return []
+    # Only a verified, well-shaped success is ever cached -- never an exception or a malformed
+    # response, which must never turn into "no history" for CONTEXT_CACHE_TTL_SECONDS.
+    await _context_cache_set_rows(cache_key, rows)
+    return rows
 
 async def fetch_mock_wrong_rows(user_id: str) -> list:
     """Chapters from questions answered wrongly in mock tests in the last 60 days, as
@@ -6119,9 +6231,18 @@ async def fetch_mock_wrong_rows(user_id: str) -> list:
     can combine both into one weak-chapter signal. mock_results has no per-question columns to
     filter on server-side (question_details is a jsonb array), so this reads the student's recent
     result rows and unpacks each one's wrong entries in Python; capped at 20 rows (~2000
-    questions) since that's already far more than 60 days of real usage would ever produce."""
+    questions) since that's already far more than 60 days of real usage would ever produce.
+    Cached in Redis for CONTEXT_CACHE_TTL_SECONDS -- see the cache block above and
+    invalidate_context_cache."""
+    global _context_cache_hits, _context_cache_misses
     if not user_id:
         return []
+    cache_key = _MOCK_WRONG_ROWS_CACHE_PREFIX + user_id
+    cached = await _context_cache_get_rows(cache_key)
+    if cached is not None:
+        _context_cache_hits += 1
+        return cached
+    _context_cache_misses += 1
     headers = service_headers()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
     try:
@@ -6137,16 +6258,18 @@ async def fetch_mock_wrong_rows(user_id: str) -> list:
             }
         )
         rows = resp.json()
-        if not isinstance(rows, list):
-            return []
-        out = []
-        for r in rows:
-            for q in (r.get("question_details") or []):
-                if q.get("status") == "wrong" and q.get("chapter"):
-                    out.append({"subject": q.get("subject"), "chapter": q.get("chapter")})
-        return out
     except Exception:
         return []
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for r in rows:
+        for q in (r.get("question_details") or []):
+            if q.get("status") == "wrong" and q.get("chapter"):
+                out.append({"subject": q.get("subject"), "chapter": q.get("chapter")})
+    # Same "only cache a verified success" rule as fetch_student_mistake_rows above.
+    await _context_cache_set_rows(cache_key, out)
+    return out
 
 def compute_weak_chapters(mistake_rows: list, mock_wrong_rows: list) -> list:
     """The single source of truth for which chapters count as a weak spot -- combines
@@ -6236,6 +6359,19 @@ async def get_personalisation(_: None = Depends(rate_limit(30, 60, by="account")
             for subject, chapters in sorted(by_subject.items())
         ]
     }
+
+# chat.html/savedquestions.html/mocktest.html/personalised-test.html/pyqbank.html/mockresults.html
+# all write saved_questions directly with the anon key (RLS-scoped to the signed-in user), never
+# through this server -- so there is no server-side insert/delete to hook
+# invalidate_context_cache into for a save or unsave. This is that hook instead: the client calls
+# it, fire-and-forget, right after its own insert/delete succeeds. See invalidate_context_cache's
+# own docstring for the other (server-side) write paths.
+@app.post("/me/context-cache/invalidate")
+async def invalidate_my_context_cache(_: None = Depends(rate_limit(30, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    await invalidate_context_cache(verified_user_id)
+    return {"ok": True}
 
 class MeSettingsUpdateRequest(BaseModel):
     personalize: Optional[bool] = None
@@ -6548,6 +6684,57 @@ async def _empty_str():
 async def _empty_dict():
     return {}
 
+# ---------- Diagram-exists cache (Redis, shared across workers/replicas) ----------
+# _diagram_exists_for's own embedding + match_diagrams RPC round trip runs on nearly every
+# text-only /chat request (see diagram_exists_coro). Keyed on the SHA-256 of the normalized
+# question text (normalize_for_cache_key -- same normalization get_embedding's own cache key
+# uses) plus a "diagrams version" counter in Redis, so the key space is bounded only by distinct
+# question text, never by user -- this is deliberately NOT per-user, unlike the student-history
+# cache above, since whether a diagram exists for a given doubt doesn't depend on who's asking.
+#
+# The version counter (not a per-row delete) is what makes every admin write that changes the
+# diagram library (create/update/delete/backfill-embeddings -- see bump_diagrams_version's own
+# call sites) take effect immediately: bumping it makes every previously-cached answer, for every
+# question text, miss on its very next lookup, without having to enumerate or delete individual
+# cache keys. ncert_search/retrieved study content deliberately has NO cache of this kind -- see
+# the task's own instruction against it -- editing a chapter must have zero staleness risk.
+DIAGRAM_CACHE_TTL_SECONDS = int(os.getenv("DIAGRAM_CACHE_TTL_SECONDS", "600"))
+_DIAGRAM_CACHE_KEY_PREFIX = "neet:diagexists:"
+_DIAGRAMS_VERSION_KEY = "neet:diagrams:version"
+_diagram_cache_hits = 0
+_diagram_cache_misses = 0
+_diagram_cache_invalidations = 0
+
+async def _diagrams_version() -> str:
+    """Current diagram-library version tag, read from Redis -- "0" if Redis is down/unset or the
+    version has never been bumped yet (every diagram-library write bumps it from there on)."""
+    now = time.monotonic()
+    if not _redis_available(now):
+        return "0"
+    try:
+        value = await redis_client.get(_DIAGRAMS_VERSION_KEY)
+        _redis_on_success()
+        return value or "0"
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return "0"
+
+async def bump_diagrams_version():
+    """Call after any admin write that changes the diagram library -- /admin/diagrams-create,
+    /admin/diagram-update/{id}, /admin/diagram-delete/{id}, /admin/diagrams-backfill-embeddings.
+    Fails open (a Redis problem just means old cached answers linger up to
+    DIAGRAM_CACHE_TTL_SECONDS longer, never an error back to the admin action itself)."""
+    global _diagram_cache_invalidations
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.incr(_DIAGRAMS_VERSION_KEY)
+        _redis_on_success()
+        _diagram_cache_invalidations += 1
+    except Exception as exc:
+        _redis_on_failure(exc)
+
 async def _diagram_exists_for(text: str) -> bool:
     """Cheap existence check reusing the same embedding + match_diagrams RPC /diagram-match
     already uses (get_embedding is sha256-cached, so this is effectively free when the same
@@ -6556,7 +6743,28 @@ async def _diagram_exists_for(text: str) -> bool:
     offering a format-clarification ("explain it, or show the diagram?") is even honest to
     offer; the real lookup still happens through the existing /diagram-match flow when the
     student actually asks to see it. Best-effort: any failure here just means the format-
-    clarification option won't be offered, same fail-safe direction as /diagram-match itself."""
+    clarification option won't be offered, same fail-safe direction as /diagram-match itself.
+
+    The true/false answer itself is cached in Redis for DIAGRAM_CACHE_TTL_SECONDS -- see the
+    cache block above. Only a real (status 200) answer is ever cached; a failed/thrown lookup
+    still returns False exactly as before, but is never written to the cache as if it were a
+    confirmed "no diagram"."""
+    global _diagram_cache_hits, _diagram_cache_misses
+    cache_key = None
+    now = time.monotonic()
+    if _redis_available(now):
+        version = await _diagrams_version()
+        cache_key = _DIAGRAM_CACHE_KEY_PREFIX + version + ":" + hashlib.sha256(normalize_for_cache_key(text).encode()).hexdigest()
+        try:
+            cached = await redis_client.get(cache_key)
+            _redis_on_success()
+            if cached is not None:
+                _diagram_cache_hits += 1
+                return cached == "1"
+        except Exception as exc:
+            _redis_on_failure(exc)
+            cache_key = None  # Redis failed mid-flight -- fail open, and skip the write below too
+    _diagram_cache_misses += 1
     try:
         embedding = await get_embedding(text)
         headers = anon_headers({"Content-Type": "application/json"})
@@ -6566,7 +6774,14 @@ async def _diagram_exists_for(text: str) -> bool:
             json={"query_embedding": embedding, "match_threshold": DIAGRAM_MATCH_THRESHOLD, "match_count": 1, "filter_chapter": None}
         )
         if response.status_code == 200:
-            return bool(response.json())
+            exists = bool(response.json())
+            if cache_key:
+                try:
+                    await redis_client.set(cache_key, "1" if exists else "0", ex=DIAGRAM_CACHE_TTL_SECONDS)
+                    _redis_on_success()
+                except Exception as exc:
+                    _redis_on_failure(exc)
+            return exists
     except Exception:
         pass
     return False
@@ -13528,10 +13743,15 @@ async def _grade_attempt(attempt: dict, answers: dict, submitted_at: datetime) -
     if write.status_code == 409:  # a concurrent retry already wrote this result_id
         existing = await _mock_result_get(attempt["result_id"])
         if existing:
+            await invalidate_context_cache(attempt["user_id"])
             return existing
     if write.status_code >= 400:
         raise RuntimeError(f"result insert failed ({write.status_code})")
-    return write.json()[0]
+    result_row = write.json()[0]
+    # fetch_mock_wrong_rows' cached answer for this student is now stale -- see
+    # invalidate_context_cache's own docstring.
+    await invalidate_context_cache(attempt["user_id"])
+    return result_row
 
 def _mock_test_submit_response(attempt: dict, result: dict, already_submitted: bool) -> dict:
     details = result.get("question_details") or []
@@ -18791,8 +19011,11 @@ async def account_delete(body: AccountDeleteRequest, _: None = Depends(rate_limi
         raise HTTPException(status_code=500, detail="Could not delete your account. Please try again.")
     # The user_plan row is already gone (deleted in the ACCOUNT_DELETE_TABLES loop above) -- clear
     # any cached plan for this id too, so nothing still reads a stale cached plan for an account
-    # that no longer exists.
+    # that no longer exists. Same reasoning for the student-history cache: saved_questions and
+    # mock_results are already gone (also deleted in that loop), so any cached mistake/mock-wrong
+    # rows for this id must go too.
     await invalidate_plan_cache(user_id)
+    await invalidate_context_cache(user_id)
     print(f"ACCOUNT DELETED: user_id={user_id} {summary}", flush=True)
     return {"deleted": True}
 
@@ -19023,6 +19246,7 @@ async def admin_diagrams_create(body: DiagramCreate, _: None = Depends(verify_ad
         if response.status_code >= 400:
             return {"error": response.text}
         created = response.json()
+        await bump_diagrams_version()
         return {"diagram": created[0] if created else None}
     except Exception as e:
         print(f"ADMIN DIAGRAMS CREATE ERROR: {e}", flush=True)
@@ -19118,6 +19342,7 @@ async def admin_diagram_update(diagram_id: int, body: DiagramUpdate, _: None = D
         updated = response.json()
         if not updated:
             return {"error": "Row not found"}
+        await bump_diagrams_version()
         return {"updated": updated[0]}
     except Exception as e:
         print(f"ADMIN DIAGRAM UPDATE ERROR: {e}", flush=True)
@@ -19156,6 +19381,7 @@ async def admin_diagram_delete(diagram_id: int, _: None = Depends(verify_admin))
         deleted = del_resp.json()
         if not deleted:
             return {"error": "Row not found"}
+        await bump_diagrams_version()
         return {"success": True}
     except Exception as e:
         print(f"ADMIN DIAGRAM DELETE ERROR: {e}", flush=True)
@@ -19187,6 +19413,8 @@ async def admin_diagrams_backfill_embeddings(_: None = Depends(verify_admin)):
             )
             if patch_resp.status_code < 400:
                 updated += 1
+        if updated:
+            await bump_diagrams_version()
         return {"updated": updated, "total_missing": len(rows)}
     except Exception as e:
         print(f"ADMIN DIAGRAMS BACKFILL EMBEDDINGS ERROR: {e}", flush=True)

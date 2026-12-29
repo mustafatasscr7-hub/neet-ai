@@ -33,4 +33,22 @@
     if (!headers.has('X-Device-Id')) headers.set('X-Device-Id', getDeviceId());
     return nativeFetch(input, { ...init, headers });
   };
+
+  // Fire-and-forget: tells the server to drop this student's cached weak-chapter hint rows
+  // (fetch_student_mistake_rows/fetch_mock_wrong_rows in server.py, see CONTEXT_CACHE_TTL_SECONDS)
+  // right after a direct Supabase write to saved_questions (save/unsave) -- that table is
+  // written straight from each page with the anon key, never through the NEET-AI API, so the
+  // server has no other way to see it. Never awaited by callers and never blocks the UI; a
+  // failure here is harmless, since the cache would just catch up on its own after
+  // CONTEXT_CACHE_TTL_SECONDS regardless.
+  function invalidateContextCache(accessToken) {
+    if (!accessToken) return;
+    try {
+      nativeFetch(API_ORIGIN + '/me/context-cache/invalidate', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + accessToken, 'X-Device-Id': getDeviceId() },
+      }).catch(() => {});
+    } catch (e) { /* ignore -- best effort */ }
+  }
+  window.invalidateContextCache = invalidateContextCache;
 })();

@@ -1786,6 +1786,7 @@ ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${q.diagram_url}">` : '
         year: q.year,
         source: 'Mistake Journal'
       }, { onConflict: 'user_id,question_id' });
+      invalidateContextCache(session.access_token);
     }
 
 
@@ -1990,6 +1991,7 @@ ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${q.diagram_url}">` : '
         year: q.year,
         source: source
       });
+      if (!error) invalidateContextCache(session.access_token);
       if (!btn) return; // no button reference passed -- fall back silently, nothing to update
       if (error) {
         btn.textContent = t('pyqbank', 'saveFailedBtn');

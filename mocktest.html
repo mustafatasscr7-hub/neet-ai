@@ -1401,6 +1401,7 @@ async function saveQuestionFromMock(index) {
             source: 'Mock Test'
           });
         }
+        invalidateContextCache(session.access_token);
       } catch (e) {
         console.log('Saved-question flush error:', e);
       }
@@ -1527,6 +1528,7 @@ async function saveQuestionFromMock(index) {
             source: 'Mistake Journal'
           }, { onConflict: 'user_id,question_id' });
         }
+        if (wrongQuestions.length) invalidateContextCache(session.access_token);
       } catch(e) {
         console.log('Mistake save error:', e);
       }
