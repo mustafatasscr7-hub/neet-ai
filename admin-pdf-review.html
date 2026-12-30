@@ -2340,8 +2340,16 @@
         // (detected from the page header + printed question number), reviewer-correctable.
         subject: mockMode ? q.subject : null,
         mock_position: mockMode ? q.mock_position : null,
-        needs_review: mockMode ? !!q.needs_review : false,
-        review_reason: mockMode ? (q.review_reason || null) : null,
+        // needs_review/review_reason used to be read unconditionally (added 2026-11-11 for Mock
+        // exam mode), but were accidentally gated behind mockMode here from day one -- so the
+        // Standard/3col_book PYQ flow's own server-side flags (process_pyq_vision.py's
+        // _flag_suspicious_mcq_options, _flag_invalid_question_shape etc.) were silently thrown
+        // away for every non-mock scan, leaving empty-option/scrambled/solution-leak rows looking
+        // like ordinary, savable questions with no warning (the 2026-12-31 PDF-extraction
+        // regression report). Read unconditionally now -- the server only ever sets these for a
+        // row that genuinely needs a second look, in any layout.
+        needs_review: !!q.needs_review,
+        review_reason: q.review_reason || null,
         crop_image_b64: mockMode ? (q.crop_image_b64 || null) : null,
         model_read: mockMode ? !!q.model_read : false,
         saved: false, savePending: false
@@ -2361,6 +2369,13 @@
         statusEl.textContent = data.cost.attempted
           ? `Vision re-read ${data.cost.attempted} flagged question${data.cost.attempted === 1 ? '' : 's'} (${data.cost.model_read} fixed, ${data.cost.gate_failed} still flagged). Cost: $${data.cost.usd.toFixed(4)}.`
           : 'No flagged questions needed a vision re-read.';
+      } else if (data.cost && (layout === 'standard' || layout === '3col_book')) {
+        // scan_pdf_bytes's own page-level vision fallback (process_pyq_vision.py,
+        // PYQ_PAGE_VISION_FALLBACK_ENABLED) -- only ever present when at least one page's text-
+        // layer extraction failed a quality check and got re-read as an image, so this never
+        // shows on an ordinary, good-PDF scan.
+        statusEl.style.display = 'block';
+        statusEl.textContent = `${data.cost.pages_called} page${data.cost.pages_called === 1 ? '' : 's'} needed a Gemini Vision re-read after the text-layer extraction failed a quality check. Cost: $${data.cost.usd.toFixed(4)}.`;
       } else if (data.cost) {
         statusEl.style.display = 'block';
         statusEl.textContent = `Read ${data.cost.pages_called} page${data.cost.pages_called === 1 ? '' : 's'} (${data.cost.pages_cached} from cache). Actual cost: $${data.cost.usd.toFixed(4)}.`;
@@ -2887,10 +2902,10 @@
           <input type="number" min="1" max="180" id="position-${b.id}" value="${b.mock_position != null ? b.mock_position : ''}" oninput="refreshMockQLabel('${b.id}')"/>
         </div>
       </div>
+      ` : ''}
       ${b.review_reason ? `<div class="q-dup-warning warn" style="display:block;">${escapeHtml(b.review_reason)}</div>` : ''}
       ${b.model_read ? `<div class="q-model-read-note">Re-read from the source image by Gemini Vision because the deterministic scan flagged this question -- please still double check against the image below.</div>` : ''}
       ${b.crop_image_b64 ? `<img class="q-crop-image" src="data:image/png;base64,${b.crop_image_b64}" alt="Cropped source region for this flagged question" title="Source PDF region for this question -- compare against the fields below"/>` : ''}
-      ` : ''}
 
       <div class="q-field">
         <div class="q-field-label-row"><label>Question</label><button type="button" class="formula-btn" onmousedown="event.preventDefault()" onclick="openFormulaEditor(this)">∑ Formula</button></div>
@@ -3369,6 +3384,61 @@
         ? (document.getElementById('position-' + id).value ? parseInt(document.getElementById('position-' + id).value, 10) : null)
         : null
     };
+  }
+
+  // ---------------- Row validity gate (shared by PDF-scan and paste-parsed blocks) ----------------
+  // Mirrors process_pyq_vision.py's _looks_like_solution_leak -- see that function's own comment
+  // for why it's anchored at the start and requires the punctuation right after the label word.
+  const SOLUTION_LEAK_RE = /^\s*(solution|explanation|soln?|hint|working|answer\s*key|ans)\s*[:.\-]\s/i;
+
+  // Part of the 2026-12-31 PDF-extraction regression fix: re-derives the same validity gates the
+  // server already computes (process_pyq_vision.py's _flag_invalid_question_shape and
+  // _flag_suspicious_mcq_options) from the CURRENT field values at save time, instead of only
+  // trusting whatever needs_review/review_reason the scan originally returned. This matters for
+  // two reasons: (1) it's what makes "fixed" actually unblock Save -- editing a blank option back
+  // in makes this function stop firing, with no separate "mark as fixed" click needed; and (2) it
+  // also catches a bad row from the Mathpix/SimpleTex paste parser, which has no server round-trip
+  // at all and so never gets a needs_review flag from anywhere else. Returns null when the row is
+  // fine, or a human-readable reason to show the admin and block Save otherwise.
+  function computeRowBlockingIssue(fields) {
+    if (!fields.question) return 'No question text -- fix it, or click Remove, before saving.';
+    if (SOLUTION_LEAK_RE.test(fields.question)) {
+      return 'This reads like a worked solution, explanation, or answer-key line, not a question -- fix it, or click Remove, before saving.';
+    }
+    const labels = ['A', 'B', 'C', 'D'];
+    const opts = ['option_a', 'option_b', 'option_c', 'option_d'].map(k => (fields[k] || '').trim());
+    if (opts.filter(Boolean).length < 2) {
+      return 'Fewer than 2 options have text -- likely a fragment, not a complete question. Fix the options, or click Remove, before saving.';
+    }
+    const empties = labels.filter((_, i) => !opts[i]);
+    if (empties.length) {
+      return `Option${empties.length > 1 ? 's' : ''} ${empties.join(', ')} came back empty -- fill ${empties.length > 1 ? 'them' : 'it'} in, or click Remove, before saving.`;
+    }
+    const seenAt = {};
+    const dupePairs = [];
+    opts.forEach((opt, i) => {
+      const norm = opt.replace(/\$/g, '').replace(/\s+/g, '').toLowerCase();
+      if (seenAt[norm] !== undefined) dupePairs.push(`${seenAt[norm]}/${labels[i]}`);
+      else seenAt[norm] = labels[i];
+    });
+    if (dupePairs.length) {
+      return `Option(s) ${dupePairs.join(', ')} came back identical -- extraction may have scrambled this question's options. Fix it, or click Remove, before saving.`;
+    }
+    return null;
+  }
+
+  // Mirrors process_pyq_vision.py's _clear_answer_pointing_to_empty_option. Mutates both the
+  // in-memory fields object AND the live DOM input (so a second Save click re-reads a field that's
+  // actually blank now, not the stale bad value) and reports whether it changed anything, so the
+  // caller can tell the admin what just happened.
+  function autoClearAnswerPointingToEmptyOption(id, fields) {
+    const ans = (fields.correct_answer || '').trim().toLowerCase();
+    if (!['a', 'b', 'c', 'd'].includes(ans)) return false;
+    if ((fields['option_' + ans] || '').trim()) return false;
+    fields.correct_answer = '';
+    const ansInput = document.getElementById('ans-' + id);
+    if (ansInput) ansInput.value = '';
+    return true;
   }
 
   // ---------------- Block actions ----------------
@@ -3950,8 +4020,28 @@
     if (idx === -1) return;
     const block = blocks[idx];
     const fields = readBlockFromDom(id);
-    const result = checkDuplicates(existingRowsFor(block), fields.question, fields.chapter);
     const btn = document.getElementById('save-btn-' + id);
+
+    // Re-validated fresh from the current fields, not from the original scan-time needs_review
+    // flag -- see computeRowBlockingIssue's own comment for why. Checked before the duplicate/
+    // chapter-guess confirmations below so a genuinely broken row (empty options, a solution
+    // mistaken for a question) is never saved just because the admin clicked through those.
+    const clearedBadAnswer = autoClearAnswerPointingToEmptyOption(id, fields);
+    const blockingIssue = computeRowBlockingIssue(fields);
+    if (blockingIssue) {
+      const warnEl = document.getElementById('dup-warning-' + id);
+      warnEl.textContent = (clearedBadAnswer ? 'The answer pointed at an empty option and was cleared. ' : '') + blockingIssue;
+      warnEl.className = 'q-dup-warning block';
+      return;
+    }
+    if (clearedBadAnswer) {
+      const warnEl = document.getElementById('dup-warning-' + id);
+      warnEl.textContent = 'The answer pointed at an empty option and was cleared -- click Save again to confirm.';
+      warnEl.className = 'q-dup-warning warn';
+      return;
+    }
+
+    const result = checkDuplicates(existingRowsFor(block), fields.question, fields.chapter);
 
     // A per-question TF-IDF guess was never auto-applied to the dropdown (buildChapterOptionsHtml/
     // pendingChapterGuess) -- if it's still blank, require one extra click so the guess can't
@@ -4105,10 +4195,23 @@
 
       const toSave = [];
       const skipped = [];
+      const blockedForReview = [];
       let warnedCount = 0;
       unsaved.forEach(b => {
         const domFields = readBlockFromDom(b.id);
         if (!domFields.question) { skipped.push(b.id); return; }
+        // Same re-validation saveBlock() runs per-question, applied here per-row so one flagged
+        // question doesn't block the whole bulk save -- the good rows still save, the bad one
+        // stays put (still editable) for the admin to fix or remove individually.
+        const clearedBadAnswer = autoClearAnswerPointingToEmptyOption(b.id, domFields);
+        const blockingIssue = computeRowBlockingIssue(domFields);
+        const warnEl = document.getElementById('dup-warning-' + b.id);
+        if (blockingIssue) {
+          blockedForReview.push(b.id);
+          if (warnEl) { warnEl.textContent = (clearedBadAnswer ? 'The answer pointed at an empty option and was cleared. ' : '') + blockingIssue; warnEl.className = 'q-dup-warning block'; }
+          return;
+        }
+        if (clearedBadAnswer && warnEl) { warnEl.textContent = 'The answer pointed at an empty option and was cleared.'; warnEl.className = 'q-dup-warning warn'; }
         // exactMatch no longer needs its own counter here -- the server's own duplicate check
         // (data.skipped_duplicates below) is now the authoritative answer for what got skipped;
         // this client-side heuristic (existingRowsFor(b), a locally cached list) stays only for
@@ -4131,7 +4234,9 @@
       });
 
       if (toSave.length === 0) {
-        alert('Nothing to save — every remaining block is blank.');
+        alert(blockedForReview.length
+          ? `Nothing to save - ${blockedForReview.length} remaining block(s) are flagged for review and need fixing (or Remove) first.`
+          : 'Nothing to save - every remaining block is blank.');
         return;
       }
 
@@ -4184,6 +4289,7 @@
         }
         let msg = `Saved ${createdCount} question(s).`;
         if (skipped.length) msg += ` Skipped ${skipped.length} blank block(s).`;
+        if (blockedForReview.length) msg += ` Left ${blockedForReview.length} flagged block(s) unsaved - fix or remove them individually.`;
         if (data.skipped_duplicates) msg += ` Skipped ${data.skipped_duplicates} duplicate${data.skipped_duplicates === 1 ? '' : 's'} already in this ${mockMode ? 'mock' : 'paper'} -- not saved, still here to review.`;
         if (warnedCount) msg += ` ${warnedCount} were saved despite a similarity warning — worth a second look.`;
         alert(msg);
