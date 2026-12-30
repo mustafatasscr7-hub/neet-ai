@@ -17143,7 +17143,9 @@ function openSettings() {
         showEmailLinkPanel();
         return;
       }
-      const { error } = await client.auth.resetPasswordForEmail(session.user.email);
+      const { error } = await client.auth.resetPasswordForEmail(session.user.email, {
+        redirectTo: window.location.origin + '/reset-password.html'
+      });
       if (error) { alert('Error: ' + error.message); return; }
       alert('Password reset email sent!');
     }

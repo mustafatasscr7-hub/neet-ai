@@ -149,6 +149,9 @@
 
     .toggle-text span:hover { text-decoration: underline; }
 
+    .forgot-link { font-size: 13px; color: #4f8ef7; cursor: pointer; font-weight: 500; text-align: right; margin-top: -8px; }
+    .forgot-link:hover { text-decoration: underline; }
+
     .error-msg { color: #ef4444; font-size: 13px; text-align: center; display: none; }
     .success-msg { color: #10b981; font-size: 13px; text-align: center; display: none; }
 
@@ -240,6 +243,7 @@
     body.light-mode .resend-link:disabled { color: #b5b5c0 !important; }
     body.light-mode .back-link { color: #7a7a85 !important; }
     body.light-mode .back-link:hover { color: #4f4f58 !important; }
+    body.light-mode .forgot-link { color: #4f8ef7 !important; }
 
     /* Smooth fade-in on page load */
     body { animation: pageFadeIn 0.22s ease; }
@@ -290,6 +294,7 @@
 
       <input type="email" class="input-field" id="emailInput" placeholder="Email address" data-i18n-placeholder="login.emailPlaceholder" />
       <input type="password" class="input-field" id="passwordInput" placeholder="Password" data-i18n-placeholder="login.passwordPlaceholder" />
+      <div class="forgot-link" id="forgotPasswordLink" data-i18n="login.forgotPassword">Forgot password?</div>
       <input type="text" class="input-field" id="referralCodeInput" placeholder="Referral code (optional)" data-i18n-placeholder="login.referralCodePlaceholder" style="display:none;text-transform:uppercase;" />
 
       <button class="submit-btn" id="submitBtn">Sign In</button>
@@ -332,6 +337,14 @@
         <button class="resend-link" id="resendOtpBtn" data-i18n="login.resendOtp">Resend OTP</button>
       </div>
       <button class="back-link" id="otpBackBtn" data-i18n="login.back">← Back</button>
+    </div>
+
+    <div id="forgotPasswordView" style="display:none;flex-direction:column;gap:20px;">
+      <div class="otp-sent-to" data-i18n="login.resetSubtitle">Enter your email and we'll send you a link to reset your password.</div>
+      <input type="email" class="input-field" id="resetEmailInput" placeholder="Email address" data-i18n-placeholder="login.emailPlaceholder" />
+
+      <button class="submit-btn" id="sendResetLinkBtn" data-i18n="login.sendResetLink">Send reset link</button>
+      <button class="back-link" id="resetBackBtn" data-i18n="login.backToSignIn">← Back to sign in</button>
     </div>
 
     <div class="error-msg" id="errorMsg"></div>
@@ -390,10 +403,17 @@
       // referral_register's one-time-only enforcement), so hide the field the rest of the time
       // rather than let it sit there implying it does something on the sign-in path.
       document.getElementById('referralCodeInput').style.display = isSignUp ? 'block' : 'none'
+      // Forgot password only makes sense when signing in with a password already set --
+      // hide it on the sign-up side the same way the referral field is hidden on sign-in.
+      document.getElementById('forgotPasswordLink').style.display = isSignUp ? 'none' : 'block'
     }
     updateFormText()
     if (urlReferralCode) document.getElementById('referralCodeInput').value = urlReferralCode
     document.addEventListener('langchange', updateFormText)
+
+    // reset-password.html's expired-link state links back here with ?forgot=1 to reopen the
+    // forgot-password step directly, instead of dropping the student back on plain sign-in.
+    if (new URLSearchParams(window.location.search).get('forgot') === '1') showView('forgotPassword')
 
     // Toggle Sign In / Sign Up
     document.getElementById('toggleLink').addEventListener('click', () => {
@@ -455,6 +475,7 @@
       document.getElementById('defaultView').style.display = view === 'default' ? 'flex' : 'none'
       document.getElementById('phoneView').style.display = view === 'phone' ? 'flex' : 'none'
       document.getElementById('otpView').style.display = view === 'otp' ? 'flex' : 'none'
+      document.getElementById('forgotPasswordView').style.display = view === 'forgotPassword' ? 'flex' : 'none'
       hideMessages()
     }
 
@@ -463,6 +484,73 @@
     document.getElementById('otpBackBtn').addEventListener('click', () => {
       clearInterval(resendTimerInterval)
       showView('phone')
+    })
+
+    // ---------- Forgot password ----------
+    let resetCooldownInterval = null
+
+    document.getElementById('forgotPasswordLink').addEventListener('click', () => {
+      document.getElementById('resetEmailInput').value = document.getElementById('emailInput').value.trim()
+      showView('forgotPassword')
+    })
+    document.getElementById('resetBackBtn').addEventListener('click', () => {
+      clearInterval(resetCooldownInterval)
+      showView('default')
+    })
+
+    function startResetCooldown() {
+      let seconds = 60
+      const btn = document.getElementById('sendResetLinkBtn')
+      const label = t('login', 'sendResetLink')
+      btn.disabled = true
+      btn.textContent = `${label} (${seconds}s)`
+      clearInterval(resetCooldownInterval)
+      resetCooldownInterval = setInterval(() => {
+        seconds--
+        if (seconds <= 0) {
+          clearInterval(resetCooldownInterval)
+          btn.disabled = false
+          btn.textContent = label
+        } else {
+          btn.textContent = `${label} (${seconds}s)`
+        }
+      }, 1000)
+    }
+
+    async function sendResetLink() {
+      const email = document.getElementById('resetEmailInput').value.trim()
+      if (!email || !email.includes('@')) { showError(t('login', 'enterValidEmail')); return }
+
+      const sendBtn = document.getElementById('sendResetLinkBtn')
+      sendBtn.disabled = true
+
+      // Always ends in the same neutral message, whatever Supabase actually did -- a real
+      // rejection (unknown email, rate limit aside) must never be distinguishable from success,
+      // or this becomes an account-enumeration oracle. Only a rate-limit response gets its own
+      // (still account-silent) message, and re-enables the button instead of starting a cooldown
+      // the user would just be waiting out for nothing.
+      let rateLimited = false
+      try {
+        const { error } = await client.auth.resetPasswordForEmail(email, {
+          redirectTo: window.location.origin + '/reset-password.html'
+        })
+        if (error && error.status === 429) rateLimited = true
+      } catch (e) {
+        // Network/unexpected error -- still show the neutral message below.
+      }
+
+      if (rateLimited) {
+        sendBtn.disabled = false
+        showError(t('login', 'resetLinkRateLimited'))
+        return
+      }
+
+      showSuccess(t('login', 'resetLinkSentMessage'))
+      startResetCooldown()
+    }
+    document.getElementById('sendResetLinkBtn').addEventListener('click', sendResetLink)
+    document.getElementById('resetEmailInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') document.getElementById('sendResetLinkBtn').click()
     })
 
     async function sendOtp() {
