@@ -3646,6 +3646,46 @@ async def log_token_usage_with_bonus(user_id: str, tokens: int, ip: str = ""):
     if remaining > 0:
         await log_token_usage(user_id, remaining, ip)
 
+# ---------- Dropped-answer billing: charge only once the student actually got the full answer ----------
+# _stream_qwen/_stream_deepseek used to fire this charge the instant THEIR OWN stream finished --
+# which happens well before stream_response (their caller, several buffering/verification/retry
+# layers up) knows whether the complete answer ever actually reached the student. A client
+# disconnect, a provider error after the primary already streamed some of an answer, a verifier
+# timeout on the buffer-then-verify paths (_stream_mcq_hedge_verified/_stream_verified_numeric,
+# which hold the ENTIRE primary answer back in a local buffer and only yield it -- or never do, if
+# the verifier step raises -- once a decision is made), or a worker killed mid-request could all
+# charge real tokens against a student who received nothing, or only a cut-off fragment.
+#
+# The fix is deferral, not a refund: a caller that owns the whole request's lifetime (currently
+# only stream_response's /chat text branch and its Gemini media branch) hands this a `charge_sink`
+# dict via billing_context -- every chargeable call during that one request accumulates into the
+# SAME sink (across however many retry/override attempts that request ends up making, exactly
+# preserving today's total for a request that does complete), and the caller commits it with one
+# real DB write of its own, but only from the single point in its own code that's only reached
+# once the complete answer is already built and about to be returned. Cancelled or raised before
+# that point (any of the cases above) means the commit line is simply never reached -- nothing to
+# undo, no negative-delta/refund logic, no risk of ever going below zero or double-crediting. A
+# refund-after-the-fact was considered and rejected: log_token_usage_with_bonus draws down a
+# student's referral bonus balance FIRST, so reversing an already-fired charge would also have to
+# reverse that spend correctly, which a plain negative delta on the daily-budget table alone can't
+# do; deferring the single real charge avoids ever needing to undo either one.
+#
+# No per-process/module-level state: `billing_context`/its charge_sink are plain local dicts
+# created fresh inside one call to stream_response and passed down the call chain as normal
+# function arguments, the same way billing_context itself already works -- nothing here is shared
+# across requests or needs to agree between this process's workers.
+#
+# Every OTHER caller of _stream_qwen/_stream_deepseek (today: /solve, and any future one that
+# doesn't opt in) passes no charge_sink at all -- billing_context.get("charge_sink") is then None
+# and this falls straight through to the exact immediate fire-and-forget charge these two
+# functions always fired before this change, byte-for-byte the same behavior.
+def _defer_or_bill_tokens(billing_context: "dict | None", user_id: str, ip: str, tokens: int):
+    sink = billing_context.get("charge_sink") if billing_context else None
+    if sink is not None:
+        sink["tokens"] = sink.get("tokens", 0) + tokens
+    else:
+        asyncio.create_task(log_token_usage_with_bonus(user_id, tokens, ip))
+
 import hashlib
 import unicodedata
 
@@ -7613,14 +7653,21 @@ STREAM_ERROR_MARKER = "[[NEETAI_ERROR]]"
 def _error_stream_chunk(language: str) -> str:
     return STREAM_ERROR_MARKER + _friendly_stream_error(language)
 
-async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: list, full_system: str, user_message: str, user_id: str, ip: str):
+async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: list, full_system: str, user_message: str, user_id: str, ip: str, charge_sink: dict = None):
     """Shared by stream_response's images and pdf branches -- previously ~90% identical inline code
     duplicated in both (cache lookup, the actual Gemini call, cost tracking, media-doubt logging),
     unlike DeepSeek/Qwen which already went through shared helpers (_stream_deepseek/_stream_qwen).
     The only real difference between an image doubt and a PDF doubt is how media_parts gets built
     and what doubt_type log_media_doubt records -- both now live at the two call sites instead of
     duplicating everything else around them. Pure extraction: every line of logic below is
-    unchanged from what previously sat inline in each branch, just no longer copy-pasted twice."""
+    unchanged from what previously sat inline in each branch, just no longer copy-pasted twice.
+
+    charge_sink (optional, same dropped-answer-billing shape as _defer_or_bill_tokens' own
+    billing_context["charge_sink"]): when given, the student-facing token charge below
+    accumulates into it instead of firing immediately -- the caller (stream_response's media
+    branch) commits it with its own real charge, only once it's sure the student got the complete
+    reply. None (every caller before this, and any future direct caller that doesn't pass one)
+    means "charge immediately", the exact pre-existing behavior."""
     selected_model = "gemini-3.5-flash-lite"
     print(f"MODEL SELECTED: {selected_model}", flush=True)
     sys.stdout.flush()
@@ -7679,7 +7726,11 @@ async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: 
                 if capped:
                     _note_output_cap("gemini-3.5-flash-lite", "/chat", 1024, last_usage.candidates_token_count or 0)
                 asyncio.create_task(log_provider_usage("gemini-3.5-flash-lite", False, last_usage.prompt_token_count, last_usage.candidates_token_count, cost, "/chat", user_id, cache_hit_tokens=cache_hit_tokens, output_capped=capped))
-                asyncio.create_task(log_token_usage(user_id, last_usage.prompt_token_count + last_usage.candidates_token_count, ip))
+                media_tokens = last_usage.prompt_token_count + last_usage.candidates_token_count
+                if charge_sink is not None:
+                    charge_sink["tokens"] = charge_sink.get("tokens", 0) + media_tokens
+                else:
+                    asyncio.create_task(log_token_usage(user_id, media_tokens, ip))
             if full_answer:
                 asyncio.create_task(log_media_doubt(user_id, ip, doubt_type, media_files, full_answer))
     except Exception as e:
@@ -7808,7 +7859,9 @@ async def _stream_qwen(system: str, messages: list, user_id: str, ip: str, endpo
     response, not a real answer. Provider cost logging (log_provider_usage) is deliberately
     unaffected -- real tokens were genuinely spent either way, this only controls the
     user-facing quota deduction. None (the default, used by every caller that doesn't pass one,
-    e.g. /solve) means "always bill", matching the pre-existing behavior.
+    e.g. /solve) means "always bill", matching the pre-existing behavior. A billing_context that
+    also carries a "charge_sink" dict defers the actual charge into it instead of firing it here
+    -- see _defer_or_bill_tokens' own header for why (dropped-answer billing).
 
     The same dict also carries back what happened to the reply: "output_capped" is set when an
     answer-producing call stopped at max_tokens (see _note_output_cap), and the verification
@@ -7869,7 +7922,12 @@ async def _stream_qwen(system: str, messages: list, user_id: str, ip: str, endpo
                 # _stream_deepseek already does (DeepSeek's usage.input_tokens excludes its cache
                 # reads). Counting them here used to make a peak-hour doubt use ~5x more of the
                 # budget than the same doubt off-peak.
-                asyncio.create_task(log_token_usage_with_bonus(user_id, cache_miss_tokens + output_tokens, ip))
+                #
+                # Immediate fire-and-forget charge, UNLESS billing_context carries a charge_sink
+                # (stream_response's text/media branches do) -- see _defer_or_bill_tokens' own
+                # header for why the real charge has to wait for the caller that owns this
+                # request's whole lifetime to confirm the student actually got the complete answer.
+                _defer_or_bill_tokens(billing_context, user_id, ip, cache_miss_tokens + output_tokens)
 
 async def _stream_deepseek(system: str, messages: list, user_id: str, ip: str, is_peak: bool, endpoint: str, billing_context: dict = None, max_tokens: int = 1024):
     """The default off-peak provider, and also the peak-window fallback when Qwen is
@@ -7914,8 +7972,10 @@ async def _stream_deepseek(system: str, messages: list, user_id: str, ip: str, i
                     _note_output_cap(DEEPSEEK_MODEL, endpoint, max_tokens, usage.output_tokens, billing_context)
                 asyncio.create_task(log_provider_usage(DEEPSEEK_MODEL, is_peak, cache_miss_tokens + cache_hit_tokens, usage.output_tokens, cost, endpoint, user_id, cache_hit_tokens=cache_hit_tokens, output_capped=capped))
                 if billing_context is None or billing_context.get("bill", True):
-                    # Same rule as _stream_qwen: cache-miss input + output, cache hits never count.
-                    asyncio.create_task(log_token_usage_with_bonus(user_id, cache_miss_tokens + usage.output_tokens, ip))
+                    # Same rule as _stream_qwen: cache-miss input + output, cache hits never
+                    # count. Deferred to billing_context's own charge_sink when the caller set one
+                    # -- see _defer_or_bill_tokens.
+                    _defer_or_bill_tokens(billing_context, user_id, ip, cache_miss_tokens + usage.output_tokens)
             except Exception:
                 pass
 
@@ -10353,8 +10413,17 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # first-token wait plus a 120s overall cap (see _stream_with_stream_timeout_guard).
             # A TimeoutError here is caught by this function's own outer except below, same as
             # any other failure, and surfaces as the normal friendly stream error.
-            async for chunk in _force_citation_when_no_retrieval(_stream_with_stream_timeout_guard(_stream_gemini_media(media_parts, doubt_type, media_files, full_system, media_user_message, user_id, ip)), show_old_chapter):
+            #
+            # Dropped-answer billing (see _defer_or_bill_tokens' own header for the full
+            # reasoning, and chat_charge_sink below for the text branch's identical mechanism):
+            # media_charge_sink accumulates whatever _stream_gemini_media would otherwise have
+            # charged immediately, and is only actually committed below, once the loop has
+            # finished without the timeout guards or a provider failure cutting it short.
+            media_charge_sink = {"tokens": 0}
+            async for chunk in _force_citation_when_no_retrieval(_stream_with_stream_timeout_guard(_stream_gemini_media(media_parts, doubt_type, media_files, full_system, media_user_message, user_id, ip, media_charge_sink)), show_old_chapter):
                 yield chunk
+            if media_charge_sink["tokens"] > 0:
+                asyncio.create_task(log_token_usage(user_id, media_charge_sink["tokens"], ip))
             if resolved_pdfs and resolved_pdfs.dropped_names:
                 # Covers both reasons a candidate never made it into resolved_pdfs.parts -- trimmed
                 # for the plan's combined page cap (_select_pdfs_within_page_cap), or its Storage
@@ -10409,6 +10478,13 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             sections_holder = {"raw_block": None}
             _wrap_for_sections = (lambda s: _strip_ncert_block(s, sections_holder)) if ncert_sections_active else (lambda s: s)
             full_answer = ""
+            # Dropped-answer billing (see _defer_or_bill_tokens' own header): one sink for this
+            # entire text-answer request, shared by every billing_context created below no matter
+            # how many override/retry attempts it ends up taking -- each one's chargeable tokens
+            # accumulate here instead of being charged immediately, and the real charge only ever
+            # fires once, from this request's own single common success point further down,
+            # reached only once the complete answer is actually built.
+            chat_charge_sink = {"tokens": 0}
             # billing_context lets this loop waive the student's daily-budget charge the moment
             # it recognizes the response is a clarifying question (rule 11), not a real answer --
             # set BEFORE the underlying stream finishes, which is what matters: the nested
@@ -10416,7 +10492,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # by which point this loop has already processed every chunk including the one that
             # revealed "AMBIGUOUS: yes" (that marker is always within the first line, yielded
             # many chunks before the short clarification response ends).
-            billing_context = {"bill": True}
+            billing_context = {"bill": True, "charge_sink": chat_charge_sink}
             # Every text doubt now goes through this same 2-line-deep buffered check (previously
             # only FALSE_POSITIVE_CLARIFY_WORDS doubts like "reflex" were buffered at all, and
             # only 1 line deep) -- a deliberate tradeoff of a small, constant, uniform buffering
@@ -10633,7 +10709,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                         "produce real content this time, not just a bare classification marker."
                     )
                     full_answer = ""
-                    billing_context = {"bill": True}
+                    billing_context = {"bill": True, "charge_sink": chat_charge_sink}
                     # Qwen is the one that stops right after this marker (confirmed live), and a
                     # plain retry through it reproduced the empty reply -- so a request Qwen
                     # served retries on Qwen with an extra note first (cheap, measured 30/30),
@@ -10649,7 +10725,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                         "CLARIFY_TYPE under any circumstances for this doubt."
                     )
                     full_answer = ""
-                    billing_context = {"bill": True}
+                    billing_context = {"bill": True, "charge_sink": chat_charge_sink}
                     override_stream = _wrap_for_sections(_stream_with_peak_fallback(override_system, messages, user_id, ip, "/chat", billing_context, force_qwen, max_tokens=answer_max_tokens))
                 if override_reason == "invalid_clarify":
                     # Hard server-side re-validation of the retry itself (added 2026-09-21) --
@@ -10692,7 +10768,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                     if retry_invalid:
                         final_system = full_system.replace(SYSTEM_PROMPT, SYSTEM_PROMPT_NO_CLARIFY, 1)
                         full_answer = ""
-                        billing_context = {"bill": True}
+                        billing_context = {"bill": True, "charge_sink": chat_charge_sink}
                         final_stream = _wrap_for_sections(_stream_with_peak_fallback(final_system, messages, user_id, ip, "/chat", billing_context, force_qwen, max_tokens=answer_max_tokens))
                         async for text_chunk in _force_citation_when_no_retrieval(final_stream, show_old_chapter):
                             full_answer += text_chunk
@@ -10786,6 +10862,17 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                 _spawn_background(_log_ncert_sections_event(retrieval_language, picked_section_ids, quotes_shown, quotes_dropped, picker_latency_ms, total_request_latency_ms, retried, retry_latency_ms, shortlist_size_for_log, shortlist_hit_for_log))
                 if quotes_shown:
                     yield _encode_ncert_sections_marker(quotes_shown)
+            # Dropped-answer billing's own commit point (see _defer_or_bill_tokens' header and
+            # chat_charge_sink's own comment above): everything that could still make this
+            # request fail or get cut off (the main stream, every override/retry attempt, the
+            # NCERT quote verification/retry above) has already happened without raising or being
+            # cancelled by the time control reaches here, so the student's complete answer is
+            # genuinely built -- this is the one place in the whole request that actually commits
+            # whatever chargeable tokens accumulated into the sink along the way, in one real
+            # write. Skipped entirely (no-op) if nothing was ever chargeable (e.g. every attempt
+            # was a waived clarifying-question reply).
+            if chat_charge_sink["tokens"] > 0:
+                asyncio.create_task(log_token_usage_with_bonus(user_id, chat_charge_sink["tokens"], ip))
             if cache_skip_reason is None:
                 # billing_context is the dict of whichever attempt produced full_answer (each
                 # override retry starts a fresh one), so its capped/corrected flags are this answer's.
