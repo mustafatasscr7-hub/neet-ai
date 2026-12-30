@@ -9093,7 +9093,22 @@ async def _stream_mcq_hedge_verified(system: str, messages: list, question_text:
     stream_response's text branch. Buffers the full first answer (from whichever model
     _stream_with_peak_fallback would have picked anyway -- this isn't Qwen-specific the way the
     insufficient-data verifier is, since the audit's own confirmed failure case was a DeepSeek
-    answer), then only spends a second call if _has_hedging_language finds something in it."""
+    answer), then only spends a second call if _has_hedging_language finds something in it.
+
+    Both this verifier and _verify_given_values (_stream_verified_numeric's own) need the
+    PRIMARY ANSWER's own text as input (_verify_mcq_hedge is told the proposed answer explicitly;
+    this function also only knows whether to call it at all -- _has_hedging_language -- once that
+    answer exists), so neither can start before the primary finishes: there is no "run it in the
+    background from the start" version of either path, and none is built here.
+
+    _verify_mcq_hedge's own call is bounded to _FIRST_TOKEN_TIMEOUT_SECS, the same cap
+    _stream_verified_numeric's verifier already used -- previously this call had no timeout of
+    its own at all (only whatever the underlying SDK call might eventually raise on its own,
+    unbounded in practice), an avoidable open-ended wait on a path that already makes the student
+    wait for the full primary answer. On timeout this raises exactly like any other exception from
+    _verify_mcq_hedge always has -- there is no new fallback here, so a timeout and a plain error
+    reach the student the same way they already did before this change (the caller's own
+    catch-all turns either into the same friendly error, same as any other mid-stream failure)."""
     chunks = []
     async for c in _stream_with_peak_fallback(system, messages, user_id, ip, endpoint, billing_context, force_qwen, max_tokens=max_tokens):
         chunks.append(c)
@@ -9107,7 +9122,10 @@ async def _stream_mcq_hedge_verified(system: str, messages: list, question_text:
     if billing_context is not None:
         billing_context["corrected"] = True  # second-guessed itself -- never shared-cached
     yield SIMULATED_STREAM_MARKER
-    option, reason, tie_break = await _verify_mcq_hedge(question_text, first_answer, user_id, ip, billing_context)
+    option, reason, tie_break = await asyncio.wait_for(
+        _verify_mcq_hedge(question_text, first_answer, user_id, ip, billing_context),
+        timeout=_FIRST_TOKEN_TIMEOUT_SECS,
+    )
     if option:
         yield _append_hedge_verification_note(first_answer, option, reason, tie_break)
     else:
@@ -25435,7 +25453,19 @@ if __name__ == "__main__":
     except ValueError:
         workers = 1
     if workers > 1:
+        # timeout_worker_healthcheck (default 5s): on every multi-worker deploy, uvicorn's own
+        # supervisor (uvicorn/supervisors/multiprocess.py) pings each freshly spawned worker on a
+        # background thread and, if it doesn't pong back within this many seconds, SIGKILLs it and
+        # spawns a replacement -- logged as "Child process [N] died" with no Python traceback,
+        # since the supervisor killed it, the worker didn't crash on its own. workers>1 forces
+        # uvicorn to use multiprocessing's "spawn" start method (not fork), so each worker does a
+        # full, cold `import server` -- measured locally at ~31s for this file's own import alone
+        # (openai/anthropic/google-genai/Pillow/etc. SDK init, SYSTEM_PROMPT_HASH, client objects),
+        # well past the 5s default, especially with two workers importing at once right after a
+        # fresh VM boot. The default's job is to catch a worker that's genuinely hung AFTER
+        # startup, where a ping is normally near-instant; 30s gives a cold import real headroom
+        # without materially slowing detection of an actually-stuck worker later.
         uvicorn.run("server:app", host="0.0.0.0", port=port, proxy_headers=False,
-                    timeout_graceful_shutdown=25, workers=workers)
+                    timeout_graceful_shutdown=25, workers=workers, timeout_worker_healthcheck=30)
     else:
         uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False, timeout_graceful_shutdown=25)
