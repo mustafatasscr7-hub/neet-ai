@@ -213,6 +213,7 @@
     .q-status.pending { background: #f59e0b20; color: #f59e0b; }
     .q-status.needs_fix { background: #f9731620; color: #fb923c; }
     .q-status.rejected { background: #ef444420; color: #ef4444; }
+    .q-status.approved { background: #4ade8020; color: #4ade80; }
     .q-upload-meta { color: #555; }
     .q-uploader-tag { color: #555; font-style: italic; }
     .q-manual-mock-tag { color: #4f8ef7; font-weight: 600; }
@@ -223,6 +224,10 @@
     .q-needsfix-info { margin-top: 8px; font-size: 11px; color: #888; }
     .q-warn { font-size: 11px; padding: 3px 9px; border-radius: 20px; font-weight: 600; background: #f59e0b1c; color: #f5b445; text-decoration: none; }
     a.q-warn:hover { text-decoration: underline; }
+    /* The duplicate_of warning above renders as a <button> (opens the side panel) instead of an
+       <a> -- strip the browser's default button chrome so it still reads as the same pill. */
+    button.q-warn { border: none; font-family: 'Inter', sans-serif; cursor: pointer; }
+    button.q-warn:hover { text-decoration: underline; }
 
     /* Status filter pills (Pending/Needs fix/Approved/Rejected) in the filter row -- doubles as
        the review-status filter. Quiet text pills, not boxes: thin border, small text, blue
@@ -437,6 +442,25 @@
     .q-edit-active-check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #888; margin-bottom: 14px; cursor: pointer; }
     .q-save-btn { background: #4f8ef7; border: none; color: white; padding: 5px 14px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; font-family: 'Inter', sans-serif; margin-left: auto; }
     .q-save-btn:hover { background: #3b7de8; }
+
+    /* Side panel opened by clicking a card's yellow "N% the same as question ..." duplicate
+       badge (reviewWarningsHtml) -- loads that other question in place, editable, instead of
+       navigating to it on a new page. Overlay z-index (980) sits below confirm-modal.js's own
+       (3000) so the Delete confirm dialog still lands on top of this panel. */
+    #dupPreviewOverlay { display: none; position: fixed; inset: 0; background: #000000a0; z-index: 980; }
+    .dup-preview-panel {
+      position: fixed; top: 0; right: 0; bottom: 0; width: 420px; max-width: 100vw;
+      background: #111; border-left: 1px solid #2a2a2a; box-shadow: -8px 0 24px #00000060;
+      overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px;
+      transform: translateX(100%); transition: transform 0.18s ease;
+    }
+    #dupPreviewOverlay.open .dup-preview-panel { transform: translateX(0); }
+    .dup-preview-head { display: flex; align-items: center; justify-content: space-between; }
+    .dup-preview-head h2 { font-size: 15px; font-weight: 700; }
+    .dup-preview-body { display: flex; flex-direction: column; gap: 14px; }
+    .dup-preview-meta { font-size: 11px; color: #555; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .dup-preview-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .dup-preview-saved-msg { font-size: 12px; color: #4ade80; font-weight: 600; }
 
     /* Diagram upload widgets inside the edit form -- same visual pattern as admin-pdf-review.html */
     .diag-paste-zone { border: 1px dashed #333; border-radius: 6px; padding: 6px 8px; }
@@ -671,6 +695,16 @@
       <div class="chapter-review-result" id="chapterReviewResult"></div>
       <div id="chapterReviewList" class="chapter-review-list">Loading...</div>
       <div class="pagination" id="chapterReviewPagination"></div>
+    </div>
+  </div>
+
+  <div id="dupPreviewOverlay" onclick="dupPreviewBackdropClick(event)">
+    <div class="dup-preview-panel" role="dialog" aria-modal="true" aria-labelledby="dupPreviewTitle">
+      <div class="dup-preview-head">
+        <h2 id="dupPreviewTitle">Duplicate question</h2>
+        <button type="button" id="dupPreviewCloseBtn" class="q-edit-btn" onclick="closeDupPreviewPanel()" aria-label="Close">&#10005;</button>
+      </div>
+      <div id="dupPreviewBody" class="dup-preview-body"></div>
     </div>
   </div>
 
@@ -930,6 +964,15 @@
     // whichever card the pill lives on, in any mode, not its own view.
     let dupMatchPanelOpenIds = new Set();
     let dupMatchData = {};
+
+    // ---------------- Duplicate-badge side panel ----------------
+    // Opened by clicking a card's yellow "N% the same as question ..." badge (reviewWarningsHtml)
+    // -- loads that other question in place instead of navigating to it on a new page.
+    let dupPreviewId = null; // id of the question currently shown in the panel, or null if closed
+    let dupPreviewRow = null; // its loaded row data
+    let dupPreviewRejectOpen = false; // whether the Reject (error) note box is open inside the panel
+    let dupPreviewRejectDraft = { preset: PYQ_REJECT_REASONS[0], note: '' };
+    let dupPreviewTriggerEl = null; // the badge <button> that opened the panel, so Esc/Close can return focus to it
 
     // ---------------- Chapter audit panel ----------------
     // PART B of "fix wrong/missing PYQ chapters": bulk-correct a source PDF whose questions
@@ -4054,8 +4097,248 @@
 
     function reviewWarningsHtml(q) {
       return (q.warnings || []).map(w => w.duplicate_of
-        ? `<a class="q-warn" href="?id=${encodeURIComponent(w.duplicate_of)}" target="_blank" rel="noopener">${escapeHtml(w.text)}</a>`
+        ? `<button type="button" class="q-warn" onclick="openDupPreviewPanel('${escapeAttr(w.duplicate_of)}', this)">${escapeHtml(w.text)}</button>`
         : `<span class="q-warn">${escapeHtml(w.text)}</span>`).join('');
+    }
+
+    // ---------------- Duplicate-badge side panel ----------------
+    // Opened by clicking a card's yellow "N% the same as question ..." badge above -- loads that
+    // other question into a right-hand slide-in panel (editable in place) instead of navigating
+    // to it on a new page. Only one panel at a time: opening a second badge just reloads this
+    // same overlay with the new id, same as clicking a different row anywhere else on this page.
+    function openDupPreviewPanel(id, triggerEl) {
+      dupPreviewId = id;
+      dupPreviewRow = null;
+      dupPreviewRejectOpen = false;
+      dupPreviewRejectDraft = { preset: PYQ_REJECT_REASONS[0], note: '' };
+      dupPreviewTriggerEl = triggerEl || document.activeElement;
+      const overlay = document.getElementById('dupPreviewOverlay');
+      overlay.style.display = 'block';
+      requestAnimationFrame(() => overlay.classList.add('open'));
+      document.addEventListener('keydown', dupPreviewKeydown);
+      document.getElementById('dupPreviewBody').innerHTML = '<div class="loading-text">Loading...</div>';
+      // Move focus into the dialog right away (the close button is the one element guaranteed to
+      // exist before the async load below finishes) rather than waiting on the question to load.
+      document.getElementById('dupPreviewCloseBtn').focus();
+      loadDupPreviewQuestion(id);
+    }
+
+    // Every focusable element currently inside the panel, in DOM/tab order -- used both to trap
+    // Tab inside the dialog while it's open (aria-modal="true" implies focus shouldn't leak to
+    // the page behind it) and to pick a landing spot when content re-renders.
+    function dupPreviewFocusable() {
+      return Array.from(document.querySelectorAll('.dup-preview-panel button, .dup-preview-panel input, .dup-preview-panel textarea, .dup-preview-panel select'))
+        .filter(el => !el.disabled && el.offsetParent !== null);
+    }
+
+    function dupPreviewKeydown(e) {
+      if (e.key === 'Escape') { closeDupPreviewPanel(); return; }
+      if (e.key !== 'Tab') return;
+      const focusable = dupPreviewFocusable();
+      if (!focusable.length) return;
+      const first = focusable[0], last = focusable[focusable.length - 1];
+      // Wrap Tab/Shift+Tab at the panel's edges instead of letting focus escape to the page
+      // behind the dimmed backdrop.
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+
+    function closeDupPreviewPanel() {
+      const overlay = document.getElementById('dupPreviewOverlay');
+      dupPreviewId = null;
+      dupPreviewRow = null;
+      overlay.classList.remove('open');
+      document.removeEventListener('keydown', dupPreviewKeydown);
+      setTimeout(() => { if (!dupPreviewId) overlay.style.display = 'none'; }, 180);
+      // Return focus to whichever badge opened the panel -- it may be gone already (a refresh
+      // re-rendered the list it lived in), so check before calling .focus() on it.
+      if (dupPreviewTriggerEl && document.contains(dupPreviewTriggerEl)) dupPreviewTriggerEl.focus();
+      dupPreviewTriggerEl = null;
+    }
+
+    // Wired to the overlay's own onclick -- only the dimmed backdrop itself (not a click that
+    // bubbled up from inside the panel) should close it.
+    function dupPreviewBackdropClick(e) {
+      if (e.target.id === 'dupPreviewOverlay') closeDupPreviewPanel();
+    }
+
+    async function loadDupPreviewQuestion(id) {
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-search?id=${encodeURIComponent(id)}&full=true&warnings=true`, { headers: authHeaders() });
+        if (dupPreviewId !== id) return; // panel closed/replaced while this was in flight
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        if (dupPreviewId !== id) return;
+        const row = (data.rows || [])[0];
+        if (!row) {
+          document.getElementById('dupPreviewBody').innerHTML = '<div class="empty-text">Could not find that question (it may have been deleted).</div>';
+          return;
+        }
+        dupPreviewRow = row;
+        renderDupPreviewBody();
+      } catch (e) {
+        if (dupPreviewId !== id) return;
+        document.getElementById('dupPreviewBody').innerHTML = '<div class="empty-text">Could not reach server.</div>';
+      }
+    }
+
+    function dupPreviewRejectBoxHtml() {
+      if (!dupPreviewRejectOpen) return '';
+      return `
+        <div class="q-note-box">
+          <select id="dupPreviewRejectPreset">
+            ${PYQ_REJECT_REASONS.map(r => `<option value="${escapeHtml(r)}" ${r === dupPreviewRejectDraft.preset ? 'selected' : ''}>${escapeHtml(r)}</option>`).join('')}
+          </select>
+          <textarea id="dupPreviewRejectNote" placeholder="Optional note">${escapeHtml(dupPreviewRejectDraft.note)}</textarea>
+          <div class="q-note-actions">
+            <button type="button" class="q-reject-btn" onclick="sendDupPreviewReject(this)">Confirm</button>
+            <button type="button" class="q-edit-btn" style="margin-left:0" onclick="closeDupPreviewReject()">Cancel</button>
+          </div>
+        </div>`;
+    }
+
+    function openDupPreviewReject() {
+      dupPreviewRejectOpen = true;
+      document.getElementById('dupPreviewRejectArea').innerHTML = dupPreviewRejectBoxHtml();
+    }
+
+    function closeDupPreviewReject() {
+      dupPreviewRejectOpen = false;
+      dupPreviewRejectDraft = { preset: PYQ_REJECT_REASONS[0], note: '' };
+      document.getElementById('dupPreviewRejectArea').innerHTML = '';
+    }
+
+    function renderDupPreviewBody() {
+      const q = dupPreviewRow;
+      const body = document.getElementById('dupPreviewBody');
+      if (!q) { body.innerHTML = '<div class="empty-text">Could not find that question (it may have been deleted).</div>'; return; }
+      const correctLetter = (q.correct_answer || '').toLowerCase().trim();
+      const hasAnswerKey = ['a', 'b', 'c', 'd'].includes(correctLetter);
+      const statusHtml = reviewStatusHtml(q) || (q.review_status === 'approved' ? '<span class="q-status approved">Approved</span>' : '');
+      body.innerHTML = `
+        <div class="dup-preview-meta">
+          <span class="q-year">${q.year || ''}</span>
+          ${q.subject ? `<span>${escapeHtml(q.subject)}</span>` : ''}
+          ${q.chapter ? `<span>${escapeHtml(q.chapter)}</span>` : ''}
+          ${statusHtml}
+        </div>
+        <div class="q-edit-field">
+          <label>Question</label>
+          <textarea id="dupPreviewQuestion" rows="4" oninput="autoResizeTextarea(this)">${escapeHtml(q.question || '')}</textarea>
+        </div>
+        <div class="q-edit-field"><label>Option A</label><input type="text" id="dupPreviewOptA" value="${escapeAttr(q.option_a || '')}"></div>
+        <div class="q-edit-field"><label>Option B</label><input type="text" id="dupPreviewOptB" value="${escapeAttr(q.option_b || '')}"></div>
+        <div class="q-edit-field"><label>Option C</label><input type="text" id="dupPreviewOptC" value="${escapeAttr(q.option_c || '')}"></div>
+        <div class="q-edit-field"><label>Option D</label><input type="text" id="dupPreviewOptD" value="${escapeAttr(q.option_d || '')}"></div>
+        ${hasAnswerKey ? `
+        <div class="q-edit-field">
+          <label>Answer key</label>
+          <select id="dupPreviewAnswer">
+            <option value="a" ${correctLetter === 'a' ? 'selected' : ''}>A</option>
+            <option value="b" ${correctLetter === 'b' ? 'selected' : ''}>B</option>
+            <option value="c" ${correctLetter === 'c' ? 'selected' : ''}>C</option>
+            <option value="d" ${correctLetter === 'd' ? 'selected' : ''}>D</option>
+          </select>
+        </div>` : ''}
+        <div id="dupPreviewSavedMsg" class="dup-preview-saved-msg" style="display:none;">Saved</div>
+        <div id="dupPreviewRejectArea">${dupPreviewRejectBoxHtml()}</div>
+        <div class="dup-preview-actions">
+          <button type="button" class="q-save-btn" onclick="saveDupPreviewQuestion(this)">Save</button>
+          ${q.review_status !== 'rejected' ? `<button type="button" class="q-reject-btn" onclick="openDupPreviewReject()">Reject (error)</button>` : ''}
+          <button type="button" class="q-delete-btn" onclick="deleteDupPreviewQuestion(this)">Delete</button>
+        </div>`;
+      body.querySelectorAll('textarea').forEach(autoResizeTextarea);
+    }
+
+    async function saveDupPreviewQuestion(btnEl) {
+      const q = dupPreviewRow;
+      if (!q) return;
+      const payload = {
+        question: document.getElementById('dupPreviewQuestion').value.trim(),
+        option_a: document.getElementById('dupPreviewOptA').value.trim(),
+        option_b: document.getElementById('dupPreviewOptB').value.trim(),
+        option_c: document.getElementById('dupPreviewOptC').value.trim(),
+        option_d: document.getElementById('dupPreviewOptD').value.trim()
+      };
+      const answerSel = document.getElementById('dupPreviewAnswer');
+      if (answerSel) payload.correct_answer = answerSel.value;
+      const originalLabel = btnEl.textContent;
+      btnEl.disabled = true;
+      btnEl.textContent = 'Saving...';
+      const savedMsg = document.getElementById('dupPreviewSavedMsg');
+      if (savedMsg) savedMsg.style.display = 'none';
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-update/${q.id}`, {
+          method: 'PATCH',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(payload)
+        });
+        if (res.status === 401) return logout();
+        if (!res.ok) { alert('Save failed: ' + await describeHttpError(res)); return; }
+        const data = await res.json();
+        if (data.error) { alert('Save failed: ' + data.error); return; }
+        dupPreviewRow = Object.assign({}, dupPreviewRow, data.updated);
+        const idx = currentRows.findIndex(r => r.id === q.id);
+        if (idx !== -1) currentRows[idx] = Object.assign({}, currentRows[idx], data.updated);
+        if (duplicateRowsMap[q.id]) duplicateRowsMap[q.id] = Object.assign({}, duplicateRowsMap[q.id], data.updated);
+        if (reportedRowsMap[q.id]) reportedRowsMap[q.id] = Object.assign({}, reportedRowsMap[q.id], data.updated);
+        if (document.getElementById('dupPreviewSavedMsg')) document.getElementById('dupPreviewSavedMsg').style.display = 'block';
+      } catch (e) {
+        alert('Could not reach server.');
+      } finally {
+        btnEl.disabled = false;
+        btnEl.textContent = originalLabel;
+      }
+    }
+
+    // After a Reject/Delete from the panel, the duplicate relationship itself may have changed
+    // (the other side is gone, or no longer awaiting review) -- a full re-fetch of whichever view
+    // is active is the only way its badge recomputes correctly, same pattern undoLastDelete
+    // already uses after restoring a row.
+    async function refreshAfterDupPreviewAction() {
+      if (duplicatesMode) await loadDuplicates();
+      else if (reportsMode) await loadReportedQuestions();
+      else await loadResults();
+    }
+
+    async function sendDupPreviewReject(btnEl) {
+      const q = dupPreviewRow;
+      if (!q) return;
+      const preset = document.getElementById('dupPreviewRejectPreset').value;
+      const note = (document.getElementById('dupPreviewRejectNote').value || '').trim();
+      dupPreviewRejectDraft = { preset, note };
+      const reason = note ? `${preset}: ${note}` : preset;
+      btnEl.disabled = true;
+      btnEl.textContent = 'Rejecting...';
+      const result = await postReject(q.id, reason);
+      if (result.error === 'unauthorized') return logout();
+      if (result.error) {
+        alert('Reject failed: ' + result.error);
+        btnEl.disabled = false;
+        btnEl.textContent = 'Confirm';
+        return;
+      }
+      closeDupPreviewPanel();
+      await refreshAfterDupPreviewAction();
+    }
+
+    async function deleteDupPreviewQuestion(btnEl) {
+      const q = dupPreviewRow;
+      if (!q) return;
+      if (!(await showConfirmModal('Permanently delete this question from Supabase? (Ctrl+Z to undo right after)', { confirmLabel: 'Delete', danger: true }))) return;
+      btnEl.disabled = true;
+      btnEl.textContent = 'Deleting...';
+      const result = await deleteOneQuietly(q.id);
+      if (result.error === 'unauthorized') return logout();
+      if (result.error) {
+        alert('Delete failed: ' + result.error);
+        btnEl.disabled = false;
+        btnEl.textContent = 'Delete';
+        return;
+      }
+      pushUndoEntry([result.row]);
+      closeDupPreviewPanel();
+      await refreshAfterDupPreviewAction();
     }
 
     // Split into a primary line (status badge -- sits with year/subject/chapter) and a
