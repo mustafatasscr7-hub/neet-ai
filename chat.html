@@ -3071,6 +3071,17 @@
     let conversations = [];
     let currentConversation = [];
     let currentId = null;
+    // Bumped every time chatWindow's "what's currently shown" state actually changes -- a new
+    // empty chat, a different chat opened, the open chat deleted elsewhere, or a reload/bfcache
+    // resync (see showWelcome/loadConversation/loadConversationFromSupabase, the only three
+    // places that do). Anything async that still wants to touch chatWindow for a PARTICULAR view
+    // once it resumes after an await (a stream in flight, the remote-update poll) snapshots this
+    // at the moment it starts and compares again right before writing to the DOM; a mismatch
+    // means the view has since moved on, so it skips the write instead of rendering stale content
+    // into whatever's on screen now -- the actual bug behind "welcome screen + an old answer both
+    // visible at once" (New Chat clicked mid-stream, or clicked while a slow remote-update fetch
+    // for the chat just left was still in flight).
+    let chatViewToken = 0;
     // Long-chat load perf (2026-11-01): a saved chat's full `messages` array already sits in
     // memory (fetched in bulk for the whole sidebar at login -- there's no per-chat paged
     // endpoint to call), but building a DOM row for every single one of possibly thousands of
@@ -11175,6 +11186,7 @@ function plainTextFromMarkdown(text) {
     }
 
     function loadConversationFromSupabase(chat) {
+      chatViewToken++;
       closeSharePopover();
       chatWindow.innerHTML = '';
       inputArea.style.display = 'block';
@@ -11195,6 +11207,7 @@ function plainTextFromMarkdown(text) {
     function loadConversation(id) {
       const conv = conversations.find(c => c.id === id || c.supabaseId === id);
       if (!conv) return;
+      chatViewToken++;
       closeSharePopover();
       chatWindow.innerHTML = '';
       resetFilesHeaderBtnForChat();
@@ -11213,6 +11226,7 @@ function plainTextFromMarkdown(text) {
     }
 
     function showWelcome() {
+      chatViewToken++;
       closeSharePopover();
       chatWindow.innerHTML = '';
       oldestRenderedIndex = null;
@@ -11258,6 +11272,25 @@ function plainTextFromMarkdown(text) {
       lastSeenOpenChatUpdatedAt = null;
       document.querySelectorAll('.history-item').forEach(i => i.classList.remove('active'));
       showWelcome();
+    });
+
+    // Safari (and some other browsers) can restore this whole page from the back-forward cache
+    // on Back/Forward instead of reloading it -- JS execution resumes exactly where it was
+    // frozen, including whatever chatWindow happened to show at that instant and any fetch that
+    // was still in flight (see requestViewToken's own comment on streamAIResponse/
+    // applyRemoteMessagesUpdate for why a response landing after the resume is already safely
+    // ignored). This re-asserts the view chat state (currentId/currentConversation, both still
+    // intact across the freeze) actually calls for, and bumps chatViewToken again so anything
+    // still pending from before the freeze is treated as stale rather than trusted.
+    window.addEventListener('pageshow', function(e) {
+      if (!e.persisted || SHARE_MODE) return;
+      if (currentId && conversations.some(c => c.id === currentId || c.supabaseId === currentId)) {
+        loadConversation(currentId);
+      } else {
+        currentConversation = [];
+        currentId = null;
+        showWelcome();
+      }
     });
 
     document.getElementById('longChatNudgeNewChat').addEventListener('click', function(e) {
@@ -11956,10 +11989,20 @@ function plainTextFromMarkdown(text) {
       // still searches on the actual topic rather than the wrapper instruction around it.
       const pyqSearchText = options.pyqSearchText || questionText;
       const retryTarget = options.retryTarget || null;
+      // Snapshotted once, synchronously, before this request's first await -- everything below
+      // reads/writes THESE, never the live currentConversation/currentId/chatViewToken globals,
+      // so a request that outlives its own chat view (New Chat clicked mid-stream, or the student
+      // switches to a different chat while this one is still generating) keeps saving the answer
+      // into the conversation it actually belongs to instead of corrupting whatever is live by
+      // the time it finishes -- and requestViewToken (checked in ensureAiRow) is what keeps a
+      // stale answer from ever rendering into chatWindow once it no longer reflects that view.
+      const requestConversation = currentConversation;
+      const requestChatId = currentId;
+      const requestViewToken = chatViewToken;
       // Declared up here (not down where it's first used inside the try block below) so the
       // catch block at the bottom of this function can reach it too, for the same reason the
       // !response.ok branch needs it -- see the addMessageRow(..., aiIndex) comment down there.
-      const aiIndex = retryTarget ? retryTarget.aiIndex : currentConversation.length;
+      const aiIndex = retryTarget ? retryTarget.aiIndex : requestConversation.length;
       isStreaming = true;
       // sendMessage() disables sendBtn for its own pre-stream upload window (see sendInProgress)
       // -- once real streaming actually starts, the button becomes the Stop control and must be
@@ -12050,7 +12093,7 @@ function plainTextFromMarkdown(text) {
         // window this turn, and what the current running summary already is.
         //
         // historyLen = number of messages strictly before the question being asked right now --
-        // works identically for both a fresh send (aiIndex is currentConversation.length, AFTER
+        // works identically for both a fresh send (aiIndex is requestConversation.length, AFTER
         // the new user message has already been pushed, so the question sits at aiIndex-1) and a
         // retry (aiIndex is the EXISTING ai message's index, with its own question at aiIndex-1
         // too) -- same formula, no separate branches needed.
@@ -12061,25 +12104,25 @@ function plainTextFromMarkdown(text) {
         // [historyLen-6, historyLen-5] -- only meaningful once historyLen>=6 (k>=3), matching
         // exactly when the server's own _TEXT_HISTORY_MAX_TURNS window first starts dropping
         // anything.
-        const droppedQ = historyLen >= 6 ? (currentConversation[historyLen - 6]?.text || '') : '';
-        const droppedA = historyLen >= 6 ? (currentConversation[historyLen - 5]?.text || '') : '';
+        const droppedQ = historyLen >= 6 ? (requestConversation[historyLen - 6]?.text || '') : '';
+        const droppedA = historyLen >= 6 ? (requestConversation[historyLen - 5]?.text || '') : '';
         // Most recent ai message (before the current question) that already carries an updated
         // summary -- scanning backward stops at the first hit, normally within a couple of
         // messages. Empty string if the window has never overflowed yet in this conversation.
         let runningSummary = '';
         for (let idx = historyLen - 1; idx >= 0; idx--) {
-          const m = currentConversation[idx];
+          const m = requestConversation[idx];
           if (m && m.role === 'ai' && m.runningSummary) { runningSummary = m.runningSummary; break; }
         }
         // Every PDF still active anywhere in this chat, not just the last couple of exchanges the
         // sliding `history` above carries -- see server.py's ChatPdfHistoryEntry for why a PDF
         // attached several exchanges back must still reach the model on every later turn, not
-        // just the 4-message window. currentConversation[historyLen] is THIS turn's own question
+        // just the 4-message window. requestConversation[historyLen] is THIS turn's own question
         // (true for a fresh send, a Retry and an Edit alike -- see streamAIResponse's own
         // aiIndex/historyLen comment above), excluded here since its own PDF, if any, travels
         // separately via options.pdf/pdf_name/pdf_ref below, as raw bytes.
-        const currentTurnMsg = currentConversation[historyLen];
-        const pdfHistory = currentConversation
+        const currentTurnMsg = requestConversation[historyLen];
+        const pdfHistory = requestConversation
           .filter((m, i) => i !== historyLen && m.role === 'user' && !!m.pdf)
           .map(m => ({
             ref: m.pdf, name: m.pdfName || '',
@@ -12096,7 +12139,7 @@ function plainTextFromMarkdown(text) {
         // PDFs had this history mechanism. m.images holds this turn's own fresh references (an
         // array, since several images per message are already supported) once persistence
         // resolves -- see sendMessage's own comment on userMsgObj.images.
-        const imageHistory = currentConversation
+        const imageHistory = requestConversation
           .filter((m, i) => i !== historyLen && m.role === 'user' && m.images && m.images.length)
           .flatMap(m => m.images.map(ref => ({ ref })));
         const requestBody = {
@@ -12106,7 +12149,7 @@ function plainTextFromMarkdown(text) {
           // and the image/PDF path was already capped identically via _MEDIA_HISTORY_MAX_TURNS),
           // so this is purely to avoid sending an ever-growing, mostly-discarded payload over the
           // wire as a session gets longer -- not a second source of truth for the actual limit.
-          history: currentConversation.slice(0, -1).slice(-4),
+          history: requestConversation.slice(0, -1).slice(-4),
           answer_style: localStorage.getItem('answerStyle') || 'detailed',
           // Only a real display name, never the phone/email/'Student' fallback .profile-name
           // itself shows when none is set -- the server also guards against this independently
@@ -12304,7 +12347,13 @@ function plainTextFromMarkdown(text) {
           aiRow.className = 'message-row ai';
           aiRow.dataset.msgIndex = aiIndex;
           aiRow.innerHTML = '<div class="avatar ai"><img src="/assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="message-content ai"><div class="message-bubble ai"><div class="bubble-text"></div></div></div>';
-          chatWindow.appendChild(aiRow);
+          // Only actually joins the visible chatWindow while requestViewToken is still current --
+          // a stale stream (view moved on to New Chat, a different chat, delete, etc. -- see
+          // requestViewToken's own comment above) still gets a real aiRow/bubble/textArea here so
+          // every render call below keeps working exactly as before, it just never appears on
+          // screen: the fix for a leftover answer rendering into the welcome screen (or into
+          // whatever chat replaced this one).
+          if (requestViewToken === chatViewToken) chatWindow.appendChild(aiRow);
           bubble = aiRow.querySelector('.message-bubble.ai');
           textArea = aiRow.querySelector('.bubble-text');
         }
@@ -12382,17 +12431,17 @@ function plainTextFromMarkdown(text) {
         // OUTPUT_CAPPED_MARKER_PREFIX) -- same out-of-band trailer mechanism as RSUM/NCSEC/
         // PDFINFO above, but with no payload: its mere presence in the buffer is the whole
         // signal. Used only to show a muted notice in the rendered bubble; never added to
-        // fullText, so it never reaches what actually gets saved to currentConversation/Supabase.
+        // fullText, so it never reaches what actually gets saved to requestConversation/Supabase.
         function decodeOutputCappedMarker() {
           return /\u0000CAPPED\u0000/.test(runningSummaryMarkerBuffer);
         }
-        // Writes a refreshed uri/expiry onto every message in currentConversation whose own .pdf
+        // Writes a refreshed uri/expiry onto every message in requestConversation whose own .pdf
         // ref matches -- mutates the SAME objects the next client.from('chats').update(...) call
         // already persists verbatim, so this needs no save of its own; it just has to run before
         // that call, which every branch below already does (right after this is decoded).
         function applyPdfFileInfoUpdates(fileInfo) {
           if (!fileInfo) return;
-          for (const msg of currentConversation) {
+          for (const msg of requestConversation) {
             const info = msg && msg.pdf && fileInfo[msg.pdf];
             if (info) { msg.pdfGeminiUri = info.uri || undefined; msg.pdfGeminiExpiry = info.expiry || undefined; }
           }
@@ -12712,7 +12761,7 @@ function plainTextFromMarkdown(text) {
         const newNcertSectionsQuotes = inRunningSummaryMarker ? decodeNcertSectionsMarker() : null;
         const answerWasCapped = inRunningSummaryMarker ? decodeOutputCappedMarker() : false;
         // Applied here, before any of the persistence branches below -- every one of them ends
-        // in a client.from('chats').update({ messages: currentConversation }) that must already
+        // in a client.from('chats').update({ messages: requestConversation }) that must already
         // see these refreshed uri/expiry values on whichever message(s) they belong to.
         if (inRunningSummaryMarker) applyPdfFileInfoUpdates(decodePdfFileInfoMarker());
         removeTypingRow(); // safety net -- covers a done-with-no-value edge case (empty response)
@@ -12731,11 +12780,11 @@ function plainTextFromMarkdown(text) {
             // slot outright rather than appending to versions -- and since clarify turns never
             // get an actions row, any stale Retry/version-nav row from the answer it replaced
             // must go with it (nothing left that's retriable in place here).
-            currentConversation[aiIndex] = { role: 'ai', text: fullText, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined };
+            requestConversation[aiIndex] = { role: 'ai', text: fullText, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined };
             const oldActions = aiRow.querySelector('.message-actions');
             if (oldActions) oldActions.remove();
           } else {
-            currentConversation.push({ role: 'ai', text: fullText, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined });
+            requestConversation.push({ role: 'ai', text: fullText, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined });
           }
 
           if (pendingSidebarSave) {
@@ -12743,12 +12792,12 @@ function plainTextFromMarkdown(text) {
             pendingSidebarSave = null;
           }
 
-          const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
-          if (conv) conv.messages = currentConversation;
+          const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
+          if (conv) conv.messages = requestConversation;
 
           const { data: { session: sessionAfter } } = await client.auth.getSession();
           if (sessionAfter && conv && conv.supabaseId) {
-            await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
+            await client.from('chats').update({ messages: requestConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
           }
           refreshUsageBanner();
         } else if (isPlannerTask || isPlannerUpgrade) {
@@ -12773,16 +12822,16 @@ function plainTextFromMarkdown(text) {
           textArea.innerHTML = parseWithMath(reply);
 
           const hasCard = isPlannerTask && !!title; // fails safe to a plain reply if TITLE was somehow empty/missing
-          const msgIndex = retryTarget ? aiIndex : currentConversation.length;
+          const msgIndex = retryTarget ? aiIndex : requestConversation.length;
           const aiMsg = { role: 'ai', text: reply, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined };
           if (hasCard) aiMsg.plannerCard = { title, due, status: 'pending' };
           if (isPlannerUpgrade) aiMsg.plannerUpgrade = true;
           if (retryTarget) {
-            currentConversation[aiIndex] = aiMsg;
+            requestConversation[aiIndex] = aiMsg;
             const oldActions = aiRow.querySelector('.message-actions');
             if (oldActions) oldActions.remove();
           } else {
-            currentConversation.push(aiMsg);
+            requestConversation.push(aiMsg);
           }
 
           if (hasCard) renderPlannerTaskCard(bubble, textArea, msgIndex, title, due, 'pending');
@@ -12793,12 +12842,12 @@ function plainTextFromMarkdown(text) {
             pendingSidebarSave = null;
           }
 
-          const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
-          if (conv) conv.messages = currentConversation;
+          const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
+          if (conv) conv.messages = requestConversation;
 
           const { data: { session: sessionAfter } } = await client.auth.getSession();
           if (sessionAfter && conv && conv.supabaseId) {
-            await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
+            await client.from('chats').update({ messages: requestConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
           }
           refreshUsageBanner();
         } else if (isPlannerAutoAdd) {
@@ -12811,7 +12860,7 @@ function plainTextFromMarkdown(text) {
           const dueMatch = fullText.match(/^\s*DUE:\s*(.*)$/im);
           const title = titleMatch ? titleMatch[1].trim() : '';
           const due = dueMatch ? (dueMatch[1].trim() || null) : null;
-          const msgIndex = retryTarget ? aiIndex : currentConversation.length;
+          const msgIndex = retryTarget ? aiIndex : requestConversation.length;
           let aiMsg;
           if (!title) {
             const fallback = t('chat', 'emptyReplyFallback');
@@ -12834,11 +12883,11 @@ function plainTextFromMarkdown(text) {
             }
           }
           if (retryTarget) {
-            currentConversation[aiIndex] = aiMsg;
+            requestConversation[aiIndex] = aiMsg;
             const oldActions = aiRow.querySelector('.message-actions');
             if (oldActions) oldActions.remove();
           } else {
-            currentConversation.push(aiMsg);
+            requestConversation.push(aiMsg);
           }
 
           if (pendingSidebarSave) {
@@ -12846,12 +12895,12 @@ function plainTextFromMarkdown(text) {
             pendingSidebarSave = null;
           }
 
-          const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
-          if (conv) conv.messages = currentConversation;
+          const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
+          if (conv) conv.messages = requestConversation;
 
           const { data: { session: sessionAfter } } = await client.auth.getSession();
           if (sessionAfter && conv && conv.supabaseId) {
-            await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
+            await client.from('chats').update({ messages: requestConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
           }
           refreshUsageBanner();
         } else if (isPlannerMulti) {
@@ -12872,15 +12921,15 @@ function plainTextFromMarkdown(text) {
           textArea.innerHTML = parseWithMath(reply);
 
           const hasCard = tasks.length > 0;
-          const msgIndex = retryTarget ? aiIndex : currentConversation.length;
+          const msgIndex = retryTarget ? aiIndex : requestConversation.length;
           const aiMsg = { role: 'ai', text: reply, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined };
           if (hasCard) aiMsg.plannerMulti = { tasks, truncated };
           if (retryTarget) {
-            currentConversation[aiIndex] = aiMsg;
+            requestConversation[aiIndex] = aiMsg;
             const oldActions = aiRow.querySelector('.message-actions');
             if (oldActions) oldActions.remove();
           } else {
-            currentConversation.push(aiMsg);
+            requestConversation.push(aiMsg);
           }
 
           if (hasCard) renderPlannerMultiCard(textArea, tasks, msgIndex);
@@ -12890,12 +12939,12 @@ function plainTextFromMarkdown(text) {
             pendingSidebarSave = null;
           }
 
-          const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
-          if (conv) conv.messages = currentConversation;
+          const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
+          if (conv) conv.messages = requestConversation;
 
           const { data: { session: sessionAfter } } = await client.auth.getSession();
           if (sessionAfter && conv && conv.supabaseId) {
-            await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
+            await client.from('chats').update({ messages: requestConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
           }
           refreshUsageBanner();
         } else {
@@ -12911,7 +12960,7 @@ function plainTextFromMarkdown(text) {
           // server.py's friendly-error marker (STREAM_ERROR_MARKER) -- this turn failed before
           // producing anything real at all, so show the message like a plain AI reply but treat
           // it as a dead end: no metaHtml/diagram/PYQ buttons, no alternate-method lookup, and
-          // never saved to currentConversation/Supabase, so a reload or retry never replays a
+          // never saved to requestConversation/Supabase, so a reload or retry never replays a
           // stale error as if it were the real answer.
           textArea.innerHTML = parseWithMath(fullText.slice(STREAM_ERROR_MARKER.length));
           refreshUsageBanner();
@@ -12933,7 +12982,7 @@ function plainTextFromMarkdown(text) {
         // off-topic input) -- fullText ends up genuinely empty after all the stripping above,
         // which would otherwise render as a silent, blank bubble despite the request having
         // technically succeeded. Replacing fullText itself (not just what's shown this one time)
-        // means the fallback is also what gets saved to currentConversation/Supabase, so a
+        // means the fallback is also what gets saved to requestConversation/Supabase, so a
         // reload shows the same honest fallback instead of blank again -- consistent with every
         // other render path rather than a render-time-only patch.
         if (!fullText.trim()) {
@@ -12990,9 +13039,9 @@ function plainTextFromMarkdown(text) {
         let aiMsg;
         if (retryTarget) {
           // Same message, new version -- append to its history rather than pushing a second,
-          // separate currentConversation entry (which is what used to make retry look like a
+          // separate requestConversation entry (which is what used to make retry look like a
           // stacked duplicate instead of a version of the original answer).
-          aiMsg = currentConversation[aiIndex];
+          aiMsg = requestConversation[aiIndex];
           // !aiMsg.unfinished excludes a saveUnfinishedAnswer fragment from ever being treated
           // as a real prior version -- it's debris from a failed attempt, not something worth
           // letting the student switch back to via the version-nav arrows, so this retry starts
@@ -13012,7 +13061,7 @@ function plainTextFromMarkdown(text) {
             // of what the first attempt was.
             aiMsg.fileSummary = isFileSummary || undefined;
           } else {
-            // currentConversation[aiIndex] was never actually written -- happens when retrying a
+            // requestConversation[aiIndex] was never actually written -- happens when retrying a
             // response that failed/errored before it got recorded (its row still exists and is
             // now retriable, see the addMessageRow(..., aiIndex) fix above, but there's no real
             // prior version to append to). ensureVersions(undefined) used to throw here, silently
@@ -13021,7 +13070,7 @@ function plainTextFromMarkdown(text) {
             // successfully. Starting fresh as the first version is exactly what the non-retry
             // branch below already does for a brand-new message -- there's nothing to version.
             aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString(), fileSummary: isFileSummary || undefined };
-            currentConversation[aiIndex] = aiMsg;
+            requestConversation[aiIndex] = aiMsg;
           }
           // The existing actions row (copy/retry/share/version-nav) already lives in
           // .message-content from this row's original generation -- replace it in place with
@@ -13036,7 +13085,7 @@ function plainTextFromMarkdown(text) {
           oldActions.replaceWith(buildActionsDiv('ai', keepTimeStr, aiMsg));
         } else {
           aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString(), fileSummary: isFileSummary || undefined };
-          currentConversation.push(aiMsg);
+          requestConversation.push(aiMsg);
           aiRow.querySelector('.message-content').appendChild(buildActionsDiv('ai', aiTimeStr, aiMsg));
         }
 
@@ -13068,7 +13117,7 @@ function plainTextFromMarkdown(text) {
         if (newRunningSummary) aiMsg.runningSummary = newRunningSummary;
 
         // Wait for the sidebar save (title generation + the initial insert that assigns
-        // conv.supabaseId and the real currentId) to actually finish before relying on either --
+        // conv.supabaseId and the real requestChatId) to actually finish before relying on either --
         // see pendingSidebarSave's own comment for why this doesn't just await it eagerly instead
         // and why skipping this wait is a real, confirmed bug (an answer finishing faster than
         // title generation silently dropped the entire AI message, not just its diagram).
@@ -13077,12 +13126,12 @@ function plainTextFromMarkdown(text) {
           pendingSidebarSave = null;
         }
 
-        const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
-        if (conv) conv.messages = currentConversation;
+        const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
+        if (conv) conv.messages = requestConversation;
 
         const { data: { session: sessionAfter } } = await client.auth.getSession();
         if (sessionAfter && conv && conv.supabaseId) {
-          await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
+          await client.from('chats').update({ messages: requestConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
         }
         refreshUsageBanner();
         }
@@ -13231,24 +13280,33 @@ function plainTextFromMarkdown(text) {
     // rendered and this is a harmless no-op (just re-confirms the baseline).
     async function applyRemoteMessagesUpdate() {
       if (!currentId) return;
+      // Snapshotted before the first await, same reasoning as streamAIResponse's own
+      // requestConversation/requestChatId/requestViewToken -- re-checked against the live
+      // chatViewToken after each await below, so a response that arrives after the student has
+      // already left this chat (New Chat, a different chat, delete -- anything that bumps the
+      // token) is ignored instead of rendering into/overwriting whatever replaced it.
+      const requestChatId = currentId;
+      const requestViewToken = chatViewToken;
       try {
         const { data: { session } } = await client.auth.getSession();
         if (!session) return;
+        if (chatViewToken !== requestViewToken) return;
         const { data: row, error } = await client.from('chats').select('messages, title, updated_at')
-          .eq('id', currentId).eq('user_id', session.user.id).single();
+          .eq('id', requestChatId).eq('user_id', session.user.id).single();
         if (error || !row) return;
+        if (chatViewToken !== requestViewToken) return;
         const freshMessages = row.messages || [];
         if (freshMessages.length > currentConversation.length) {
           renderMessageRange(freshMessages, currentConversation.length, freshMessages.length, null);
           if (!userScrolled) scrollBottom();
         }
         currentConversation = freshMessages;
-        const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
+        const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
         if (conv) {
           conv.messages = freshMessages;
           if (row.title && row.title !== conv.title) {
             conv.title = row.title;
-            const span = document.querySelector('#conv-' + currentId + ' .item-title');
+            const span = document.querySelector('#conv-' + requestChatId + ' .item-title');
             if (span) span.textContent = displayableTitle(row.title);
             updateHeaderTitle(row.title);
           }
