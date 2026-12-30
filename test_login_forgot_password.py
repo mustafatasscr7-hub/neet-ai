@@ -1,4 +1,5 @@
-"""Regression/feature test for login.html's new "Forgot password?" flow.
+"""Regression/feature test for login.html's "Forgot password?" flow, and the 2026-12-31 polish
+pass on top of it (quiet default styling + a smart hint after a failed sign-in).
 
 Covers: the link and step appear; resetPasswordForEmail is called with a redirectTo that
 resolves to this page's own origin + '/reset-password.html' (so production, staging and a
@@ -8,6 +9,20 @@ account-enumeration oracle); a 429 (rate-limited) response gets its own message 
 does NOT start the cooldown; the 60s cooldown disables/relabels the button and re-enables it
 after the countdown runs out; no password/email is ever written to the console; Hindi strings
 exist; and the rest of login.html's sign-in/sign-up toggle still works.
+
+The polish pass adds: the link's own quiet-by-default/blue-on-hover-or-focus styling, a >=36px
+tap target and a visible keyboard focus ring, in both dark and light mode; a failed
+email/password sign-in with Supabase's "invalid_credentials" error shape (the one shape it
+returns for BOTH a wrong password and an unknown email, by Supabase's own design -- see
+isInvalidLoginCredentialsError's own comment in login.html) shows "Incorrect email or
+password." plus an inline "Reset your password" link, and turns the quiet link blue too; a
+network failure or a 429 rate limit on sign-in must NOT show either; the inline link opens the
+same forgot-password step, prefilled, without moving focus off the password field; and both the
+error and the blue state clear on editing either field or switching to sign-up (a successful
+sign-in's own clearing call is checked directly, since a real top-level navigation tears down
+the page's JS context before it could otherwise be observed -- confirmed live that neither
+`route.abort()`'ing the navigation nor redefining `window.location.href` survives that, so this
+is the only reliable way to check it).
 
 Drives the real login.html entirely offline via a background static file server. The Supabase
 JS CDN script still loads for real (same as every other page), but `client.auth.*` methods are
@@ -257,6 +272,193 @@ def main():
             check("toggling to sign-up changes the submit button", pg8.inner_text("#submitBtn") == "Sign Up")
             check("referral field appears on sign-up", pg8.is_visible("#referralCodeInput"))
             pg8.close()
+
+            BLUE = "rgb(79, 142, 247)"  # #4f8ef7, the app's one accent -- never purple
+
+            # ---- 10. Quiet default styling: 13px muted grey, right-aligned, >=36px tap target, both themes ----
+            print("\n# The link is quiet by default (13px, muted grey, right-aligned), with a >=36px tap target, in dark AND light mode")
+            for theme_label, theme_script in [("dark", None), ("light", "localStorage.setItem('theme', 'light')")]:
+                pg = browser.new_context().new_page()
+                if theme_script:
+                    pg.add_init_script(theme_script)
+                pg.goto(login_url)
+                style = pg.evaluate("""() => {
+                    const el = document.getElementById('forgotPasswordLink')
+                    const cs = getComputedStyle(el)
+                    const rect = el.getBoundingClientRect()
+                    // Geometry, not cs.justifyContent's own string value -- confirmed live that
+                    // this Chromium build reports a plain "justify-content: flex-end;" back as
+                    // "flow-end" (a legitimate alternate serialization per the CSS Box Alignment
+                    // spec, not a bug), so the only robust check is where the text actually sits.
+                    const range = document.createRange()
+                    range.selectNodeContents(el)
+                    const textRect = range.getBoundingClientRect()
+                    return { color: cs.color, fontSize: cs.fontSize, height: rect.height,
+                             textDecoration: cs.textDecorationLine,
+                             gapFromRightEdge: rect.right - textRect.right }
+                }""")
+                check(f"[{theme_label}] font-size is 13px", style["fontSize"] == "13px", style)
+                check(f"[{theme_label}] default color is muted grey, not the blue accent", style["color"] != BLUE, style)
+                check(f"[{theme_label}] right-aligned under the field (text sits at the box's right edge)", style["gapFromRightEdge"] < 6, style)
+                check(f"[{theme_label}] no underline in the quiet default state", "underline" not in style["textDecoration"], style)
+                check(f"[{theme_label}] tap target is at least 36px tall", style["height"] >= 36, style["height"])
+
+                pg.hover("#forgotPasswordLink")
+                pg.wait_for_timeout(200)  # .forgot-link's own 0.15s color transition -- read after it settles, not mid-animation
+                hover_style = pg.evaluate("""() => {
+                    const cs = getComputedStyle(document.getElementById('forgotPasswordLink'))
+                    return { color: cs.color, textDecoration: cs.textDecorationLine }
+                }""")
+                check(f"[{theme_label}] hover turns it blue", hover_style["color"] == BLUE, hover_style)
+                check(f"[{theme_label}] hover underlines it", "underline" in hover_style["textDecoration"], hover_style)
+                pg.close()
+
+            # ---- 11. Real keyboard focus: blue + underline + a visible focus ring ----
+            print("\n# Tabbing to the link (not just hovering it) also turns it blue, underlines it, and shows a focus ring")
+            pg9 = browser.new_context(color_scheme="dark").new_page()
+            pg9.goto(login_url)
+            pg9.click("#emailInput")
+            pg9.keyboard.press("Tab")  # -> passwordInput
+            pg9.keyboard.press("Tab")  # -> forgotPasswordLink
+            check("Tab order reaches the link right after the password field",
+                  pg9.evaluate("document.activeElement.id") == "forgotPasswordLink")
+            pg9.wait_for_timeout(200)  # let the 0.15s color transition settle before reading it
+            focus_style = pg9.evaluate("""() => {
+                const cs = getComputedStyle(document.getElementById('forgotPasswordLink'))
+                return { color: cs.color, textDecoration: cs.textDecorationLine, outlineStyle: cs.outlineStyle, outlineWidth: cs.outlineWidth }
+            }""")
+            check("keyboard focus turns it blue", focus_style["color"] == BLUE, focus_style)
+            check("keyboard focus underlines it", "underline" in focus_style["textDecoration"], focus_style)
+            check("keyboard focus shows a real (non-zero) outline", focus_style["outlineStyle"] != "none" and focus_style["outlineWidth"] != "0px", focus_style)
+            pg9.close()
+
+            # ---- 12. The smart hint: shown ONLY for Supabase's "invalid_credentials" shape ----
+            def install_signin_mock(page, result_js="{ error: { status: 400, code: 'invalid_credentials', message: 'Invalid login credentials' } }"):
+                page.evaluate(f"""() => {{
+                    window.__signInCalls = [];
+                    window.__signInMockResult = () => ({result_js});
+                    client.auth.signInWithPassword = async (creds) => {{
+                        window.__signInCalls.push(creds);
+                        return window.__signInMockResult();
+                    }};
+                }}""")
+
+            def set_signin_mock_result(page, result_js):
+                page.evaluate(f"() => {{ window.__signInMockResult = () => ({result_js}); }}")
+
+            print("\n# After invalid-credentials sign-in: 'Incorrect email or password.' + inline 'Reset your password' link, and the quiet link turns blue -- focus stays on the password field")
+            pg10 = browser.new_context(color_scheme="dark").new_page()
+            pg10.goto(login_url)
+            install_signin_mock(pg10)
+            pg10.fill("#emailInput", "student@example.com")
+            pg10.fill("#passwordInput", "wrongpass")
+            pg10.focus("#passwordInput")
+            pg10.keyboard.press("Enter")  # Enter-to-submit, same as a real student finishing typing -- never moves focus by itself
+            pg10.wait_for_selector("#errorMsg", state="visible")
+            error_text = pg10.inner_text("#errorMsg")
+            check("error text is the new wording", "Incorrect email or password." in error_text, error_text)
+            check("an inline reset-password link is shown", pg10.is_visible(".inline-reset-link"), error_text)
+            check("inline link text is 'Reset your password'", pg10.inner_text(".inline-reset-link") == "Reset your password", error_text)
+            pg10.wait_for_timeout(200)  # let the 0.15s color transition (triggered by the hint-active class) settle
+            hint_color = pg10.evaluate("() => getComputedStyle(document.getElementById('forgotPasswordLink')).color")
+            check("the quiet link under the field also turns blue", hint_color == BLUE, hint_color)
+            check("focus was never moved off the password field", pg10.evaluate("document.activeElement.id") == "passwordInput")
+
+            # ---- 13. Clicking the inline link opens the forgot step, prefilled ----
+            print("\n# Clicking the inline link opens the forgot-password step, prefilled with the typed email")
+            pg10.click(".inline-reset-link")
+            check("forgotPasswordView is shown", pg10.is_visible("#forgotPasswordView"))
+            check("resetEmailInput is prefilled with the typed email", pg10.input_value("#resetEmailInput") == "student@example.com")
+            pg10.close()
+
+            # ---- 14. Requirement 4: identical text for a wrong password and for an unknown email ----
+            print("\n# The same 'invalid_credentials' shape -- Supabase's own stand-in for both a wrong password and an unknown email -- always shows the identical text")
+            texts = []
+            for case_email in ["real-account@example.com", "no-such-account@example.com"]:
+                pg = browser.new_context(color_scheme="dark").new_page()
+                pg.goto(login_url)
+                install_signin_mock(pg)  # same mocked shape both times, exactly as Supabase itself returns for either case
+                pg.fill("#emailInput", case_email)
+                pg.fill("#passwordInput", "somepassword")
+                pg.click("#submitBtn")
+                pg.wait_for_selector("#errorMsg", state="visible")
+                texts.append(pg.inner_text("#errorMsg"))
+                pg.close()
+            check("identical error text regardless of which case it actually was (never an enumeration oracle)", texts[0] == texts[1], texts)
+
+            # ---- 15. Network error and rate limit: an error shows, but never the hint ----
+            print("\n# A network failure or a 429 rate limit on sign-in never shows the inline link or the blue hint")
+            for label, is_network in [("network error", True), ("rate limited (429)", False)]:
+                pg = browser.new_context(color_scheme="dark").new_page()
+                pg.goto(login_url)
+                if is_network:
+                    pg.evaluate("""() => {
+                        client.auth.signInWithPassword = async () => { throw new TypeError('Failed to fetch') };
+                    }""")
+                else:
+                    install_signin_mock(pg, "{ error: { status: 429, message: 'too many requests' } }")
+                pg.fill("#emailInput", "student@example.com")
+                pg.fill("#passwordInput", "somepassword")
+                pg.click("#submitBtn")
+                pg.wait_for_selector("#errorMsg", state="visible")
+                check(f"[{label}] some error message is still shown", pg.inner_text("#errorMsg") != "")
+                check(f"[{label}] no inline reset-password link", not pg.is_visible(".inline-reset-link"))
+                hint_color = pg.evaluate("() => getComputedStyle(document.getElementById('forgotPasswordLink')).color")
+                check(f"[{label}] the quiet link stays grey, not blue", hint_color != BLUE, hint_color)
+                pg.close()
+
+            # ---- 16. State clears on editing either field, or switching to sign-up ----
+            print("\n# The error and the blue hint both clear when the student edits the email, edits the password, or switches to sign-up")
+            for trigger_label, trigger_fn in [
+                ("editing the email", lambda p: p.type("#emailInput", "x")),
+                ("editing the password", lambda p: p.type("#passwordInput", "x")),
+                ("switching to sign-up", lambda p: p.click("#toggleLink")),
+            ]:
+                pg = browser.new_context(color_scheme="dark").new_page()
+                pg.goto(login_url)
+                install_signin_mock(pg)
+                pg.fill("#emailInput", "student@example.com")
+                pg.fill("#passwordInput", "wrongpass")
+                pg.click("#submitBtn")
+                pg.wait_for_selector("#errorMsg", state="visible")
+                trigger_fn(pg)
+                check(f"[{trigger_label}] the error message is hidden", not pg.is_visible("#errorMsg"))
+                hint_color = pg.evaluate("() => getComputedStyle(document.getElementById('forgotPasswordLink')).color")
+                check(f"[{trigger_label}] the blue hint is cleared", hint_color != BLUE, hint_color)
+                pg.close()
+
+            # ---- 17. A successful sign-in also clears the hint (checked directly -- see module docstring) ----
+            print("\n# clearSignInHint() -- called right before navigating away on a successful sign-in -- actually clears the hint-active class")
+            pg11 = browser.new_context(color_scheme="dark").new_page()
+            pg11.goto(login_url)
+            install_signin_mock(pg11)
+            pg11.fill("#emailInput", "student@example.com")
+            pg11.fill("#passwordInput", "wrongpass")
+            pg11.click("#submitBtn")
+            pg11.wait_for_selector("#errorMsg", state="visible")
+            check("the hint is active before the (simulated) successful attempt",
+                  pg11.evaluate("() => document.getElementById('forgotPasswordLink').classList.contains('hint-active')"))
+            pg11.evaluate("() => clearSignInHint()")  # the exact call the success branch makes right before window.location.href = ...
+            check("clearSignInHint() removes the hint-active class",
+                  not pg11.evaluate("() => document.getElementById('forgotPasswordLink').classList.contains('hint-active')"))
+            pg11.close()
+
+            # ---- 18. Hindi strings for the new error text + inline link ----
+            print("\n# Hindi strings exist for the new 'Incorrect email or password.' text and the inline reset link")
+            pg12 = browser.new_context(color_scheme="dark").new_page()
+            pg12.add_init_script("localStorage.setItem('neet_lang', 'hi')")
+            pg12.goto(login_url)
+            install_signin_mock(pg12)
+            pg12.fill("#emailInput", "student@example.com")
+            pg12.fill("#passwordInput", "wrongpass")
+            pg12.click("#submitBtn")
+            pg12.wait_for_selector("#errorMsg", state="visible")
+            error_text_hi = pg12.inner_text("#errorMsg")
+            check("error text is in Hindi, not the English wording", "Incorrect email or password." not in error_text_hi, error_text_hi)
+            check("error text is non-empty", error_text_hi.strip() != "", error_text_hi)
+            link_text_hi = pg12.inner_text(".inline-reset-link")
+            check("inline link text is in Hindi, not 'Reset your password'", link_text_hi not in ("Reset your password", ""), link_text_hi)
+            pg12.close()
 
             browser.close()
     finally:
