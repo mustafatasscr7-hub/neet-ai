@@ -36,6 +36,8 @@ const accessors = `
   setLastSeenOpenChatUpdatedAt: (v) => { lastSeenOpenChatUpdatedAt = v; },
   getChatSyncUserId: () => chatSyncUserId,
   setChatSyncUserId: (v) => { chatSyncUserId = v; },
+  getChatViewToken: () => chatViewToken,
+  setChatViewToken: (v) => { chatViewToken = v; },
 `;
 
 function fakeEl() {
@@ -53,6 +55,13 @@ function makeModule({ session, fetchImpl, supabaseFrom }) {
     conversations: [],
     userScrolled: false,
     input: { value: '' },
+    // Bumped by showWelcome/loadConversation/loadConversationFromSupabase in the real file
+    // (none of which this extracted block declares or calls) whenever the view actually
+    // changes -- applyRemoteMessagesUpdate compares against it to ignore a response that
+    // arrives after the student has moved on. Stays at a fixed value for every test here except
+    // the one that explicitly bumps it mid-poll, matching every other test's implicit "the
+    // student stayed on the same chat the whole time" setup.
+    chatViewToken: 0,
   };
   const sandbox = {
     console, Date, Math, Set, URL, encodeURIComponent, setTimeout, clearTimeout,
@@ -84,6 +93,7 @@ function makeModule({ session, fetchImpl, supabaseFrom }) {
     get currentId() { return state.currentId; }, set currentId(v) { state.currentId = v; },
     get conversations() { return state.conversations; }, set conversations(v) { state.conversations = v; },
     get userScrolled() { return state.userScrolled; }, set userScrolled(v) { state.userScrolled = v; },
+    get chatViewToken() { return state.chatViewToken; }, set chatViewToken(v) { state.chatViewToken = v; },
     input: state.input,
     renderMessageRange(messages, start, end) { calls.renderedRanges.push({ start, end }); },
     scrollBottom() { calls.scrollBottoms++; },
@@ -195,6 +205,43 @@ const tableStub = (overrides = {}) => Object.assign({
     assert.deepStrictEqual(calls.renderedRanges[0], { start: 2, end: 4 });
     assert.strictEqual(state.currentConversation.length, 4);
     assert.strictEqual(mod.getPendingAction(), null);
+  });
+
+  console.log('open chat modified elsewhere, but the student already moved to another chat');
+  await test('a response that arrives after chatViewToken changed is ignored, not applied', async () => {
+    const freshMessages = [{ role: 'user', text: 'q' }, { role: 'ai', text: 'a' }, { role: 'user', text: 'q2' }, { role: 'ai', text: 'a2' }];
+    let resolveSingle;
+    let singleCalledResolve;
+    const singleCalled = new Promise((r) => { singleCalledResolve = r; });
+    const { mod, state, calls } = makeModule({
+      session: SESSION,
+      fetchImpl: async () => ({
+        status: 200, ok: true, headers: { get: (h) => (h === 'ETag' ? '"etag-2b"' : null) },
+        json: async () => ({ latest_updated_at: 't2', chat_count: 1, chat: { id: 'chat-1', updated_at: 't2' } }),
+      }),
+      supabaseFrom: (table) => table === 'chats'
+        ? tableStub({ single: () => { singleCalledResolve(); return new Promise((resolve) => { resolveSingle = resolve; }); } })
+        : tableStub(),
+    });
+    state.currentId = 'chat-1';
+    state.conversations = [{ id: 'chat-1', title: 'Chat', messages: freshMessages.slice(0, 2), supabaseId: 'chat-1' }];
+    state.currentConversation = freshMessages.slice(0, 2);
+    mod.setLastSeenOpenChatUpdatedAt('t1');
+    const syncPromise = mod.doChatSync();
+    // Waits for applyRemoteMessagesUpdate to actually be blocked on its own `chats` select
+    // (not just assumed to be, which would race against doChatSync's own earlier awaits) before
+    // simulating the student clicking New Chat (or opening a different chat) while that select
+    // is still pending -- real usage bumps chatViewToken from inside showWelcome/
+    // loadConversation; mirrored directly here since this sandbox's own stubs for those don't
+    // touch the real one.
+    await singleCalled;
+    mod.setChatViewToken(mod.getChatViewToken() + 1);
+    state.currentId = null;
+    state.currentConversation = [];
+    resolveSingle({ data: { messages: freshMessages, title: 'Chat', updated_at: 't2' }, error: null });
+    await syncPromise;
+    assert.strictEqual(calls.renderedRanges.length, 0, 'a late response must never render into whatever chat is open now');
+    assert.strictEqual(state.currentConversation.length, 0, 'must never overwrite the chat the student switched to');
   });
 
   console.log('deferred while streaming / with a draft');
