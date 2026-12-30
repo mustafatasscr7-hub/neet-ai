@@ -32,6 +32,7 @@ import shutil
 import socket
 from urllib.parse import urlsplit, urljoin
 from question_math_repair import repair_math_delimiters
+from utils.lazy_client import LazyClient
 import subprocess
 import tempfile
 import threading
@@ -148,6 +149,18 @@ def _sentry_before_send(event, hint):
         print(f"SENTRY BEFORE_SEND FAILED (event dropped, non-fatal): {scrub_err}", flush=True)
         return None
 
+# auto_enabling_integrations=False (2026-12-31 cold-startup-time investigation): measured live,
+# this one call cost ~2.3s of the cold `import server` time (timed in isolation inside a full
+# server.py import -- isolated further outside any other context, without openai/anthropic/
+# google-genai already imported first, well over that). All of it was sentry_sdk's own detection
+# pass for OTHER installed packages' auto-enabling integrations (redis, openai, langchain,
+# google-genai, celery, aws_lambda, openai_agents...) that this app never asked for and nothing
+# here tests against -- none of this app's own error-capturing behavior depends on them; the two
+# integrations actually wanted (FastAPI, Starlette) are passed explicitly below either way and
+# are completely unaffected by this flag, which only controls the EXTRA auto-detected ones.
+# Confirmed live: the exact same call with this flag added dropped from ~2.3s to ~0.13s, a 17x
+# cut, with every existing Sentry-related test (capture_exception/capture_message monkeypatches)
+# still passing -- those patch the function directly, never touch which integrations are active.
 sentry_sdk.init(
     dsn=SENTRY_DSN,
     environment=_SENTRY_ENVIRONMENT,
@@ -156,6 +169,7 @@ sentry_sdk.init(
     send_default_pii=False,
     include_local_variables=False,
     before_send=_sentry_before_send,
+    auto_enabling_integrations=False,
     integrations=[StarletteIntegration(), FastApiIntegration()],
 )
 
@@ -213,6 +227,12 @@ async def lifespan(app: FastAPI):
                 decode_responses=True,
             )
             _redis_rate_script = redis_client.register_script(_RATE_TAKE_SCRIPT)
+    # Forces every provider client (openai/deepseek/qwen/gemini) to actually construct now,
+    # before uvicorn accepts any real connection -- see _prewarm_provider_clients's own comment
+    # (below gemini_client's definition). Runs in a thread since the constructors themselves are
+    # synchronous, blocking calls (confirmed live: ~0.4-1.4s of real CPU/SSL-context work each),
+    # and lifespan() must not block the event loop for that long.
+    await asyncio.to_thread(_prewarm_provider_clients)
     # See _warm_openai_embedding_connection's own comment (below openai_async_client's definition)
     # for why this exists -- runs before the `yield`, so it completes before uvicorn accepts any
     # real connection.
@@ -548,7 +568,16 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 # retry variants concurrently (measured live: only ~1.4x speedup gathering 5 sync calls, vs. the
 # near-linear speedup real async concurrency gives). Same AsyncOpenAI pattern already used for
 # qwen_async_client below.
-openai_async_client = openai.AsyncOpenAI(api_key=OPENAI_KEY)
+#
+# Wrapped in LazyClient (2026-12-31 cold-startup-time investigation): openai.AsyncOpenAI()
+# itself (not its import -- the `openai` package is already imported above either way) measured
+# ~0.4s to construct, every time, regardless of caching. This, plus the same cost repeated for
+# every other provider client below, was a real chunk of the multi-worker cold `import server`
+# time that timeout_worker_healthcheck watches. _warm_openai_embedding_connection below (called
+# from lifespan(), before uvicorn accepts any real connection) forces construction right back to
+# roughly its old place in the startup sequence -- just no longer counted as *import* time -- so
+# no real request ever pays this, exactly as before.
+openai_async_client = LazyClient(lambda: openai.AsyncOpenAI(api_key=OPENAI_KEY))
 
 # Confirmed live via the /chat latency profiling investigation: the FIRST call through
 # openai_async_client in a freshly-started process pays several seconds (5-14s across repeated
@@ -612,20 +641,26 @@ async def _openai_keepalive_loop():
 # served by DeepSeek-V4.1-Flash-1017 at the Flash price, so both names reach the same model. Also
 # the provider label written to provider_usage_log, which is why its CHECK constraint lists both.
 DEEPSEEK_MODEL = "deepseek-flash"
-deepseek_client = anthropic.Anthropic(api_key=DEEPSEEK_KEY, base_url="https://api.deepseek.com/anthropic")
+# All 4 clients below wrapped in LazyClient for the same reason openai_async_client just above
+# is -- anthropic.Anthropic/AsyncAnthropic and openai.OpenAI/AsyncOpenAI each measured several
+# hundred ms to construct, every single call, regardless of the SDK package already being
+# imported/cached. _prewarm_provider_clients (called from lifespan(), before uvicorn accepts any
+# real connection) forces all of them, plus gemini_client below, right back to construction at
+# roughly their old place in the startup sequence -- just not counted as *import* time anymore.
+deepseek_client = LazyClient(lambda: anthropic.Anthropic(api_key=DEEPSEEK_KEY, base_url="https://api.deepseek.com/anthropic"))
 # Async twin used only by the streaming path (_stream_deepseek) -- the sync client above stays
 # for the non-streaming .messages.create() call sites (title generation, etc.), which are short
 # single-shot calls where blocking the event loop briefly isn't the concurrency-killer that a
 # whole streamed answer held open on a sync client is.
-deepseek_async_client = anthropic.AsyncAnthropic(api_key=DEEPSEEK_KEY, base_url="https://api.deepseek.com/anthropic")
+deepseek_async_client = LazyClient(lambda: anthropic.AsyncAnthropic(api_key=DEEPSEEK_KEY, base_url="https://api.deepseek.com/anthropic"))
 # Peak-hour fallback for text doubt-answering only (never images/PDFs) -- confirmed via a live
 # 45-question test to be equivalent to DeepSeek on accuracy/reliability, used during DeepSeek's
 # own peak-pricing windows (see _is_deepseek_peak_hour) to avoid the peak surcharge. Same
 # OpenAI-compatible endpoint pattern already verified live in that test. See
 # _stream_with_peak_fallback below for the actual routing/failover logic.
-qwen_client = openai.OpenAI(api_key=QWEN_API_KEY, base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+qwen_client = LazyClient(lambda: openai.OpenAI(api_key=QWEN_API_KEY, base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1"))
 # Async twin used only by the streaming path (_stream_qwen) -- see deepseek_async_client comment.
-qwen_async_client = openai.AsyncOpenAI(api_key=QWEN_API_KEY, base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+qwen_async_client = LazyClient(lambda: openai.AsyncOpenAI(api_key=QWEN_API_KEY, base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1"))
 # Image-attached doubts (/chat) run on Gemini 3.5 Flash-Lite, swapped from Claude Sonnet after
 # 4 rounds of live comparison testing: 95-100% accuracy on handwritten doubts, NCERT diagrams,
 # organic mechanisms and IUPAC-adjacent naming, both on clean crops and camera-photo-style
@@ -641,10 +676,29 @@ qwen_async_client = openai.AsyncOpenAI(api_key=QWEN_API_KEY, base_url="https://d
 # google.genai._api_client.BaseApiClient._ensure_httpx_ssl_ctx), not a wholesale replacement, so
 # only `limits` changes here.
 _GEMINI_ASYNC_POOL_LIMITS = httpx.Limits(max_connections=300, max_keepalive_connections=300, keepalive_expiry=60)
-gemini_client = genai.Client(
+# genai.Client(...) itself measured ~1.2-1.4s to construct, every single call -- by far the
+# single biggest individual contributor found in the cold-startup-time investigation. See the
+# LazyClient comment on openai_async_client above for why this is wrapped the same way.
+gemini_client = LazyClient(lambda: genai.Client(
     api_key=GEMINI_API_KEY,
     http_options=genai_types.HttpOptions(async_client_args={"limits": _GEMINI_ASYNC_POOL_LIMITS}),
-)
+))
+
+def _prewarm_provider_clients():
+    """Forces every LazyClient above to actually construct now, inside lifespan() (see its own
+    call site), instead of on whichever student's request happens to be first through a given
+    provider on a freshly-started worker -- same intent as _warm_openai_embedding_connection,
+    just without that function's own extra real network call (these clients' SDK constructors
+    don't validate the key against the provider at all, confirmed live -- only an actual request
+    does, so there's nothing more useful than this to warm here). Never raises: a construction
+    failure here is already impossible in practice (no eager key validation), but this still must
+    never be able to block startup on a provider-specific code path."""
+    for client in (openai_async_client, deepseek_client, deepseek_async_client, qwen_client, qwen_async_client, gemini_client):
+        try:
+            client._ensure()
+        except Exception as e:
+            print(f"PROVIDER CLIENT PREWARM FAILED (non-fatal): {e}", flush=True)
+
 import requests as http_requests
 from process_pyq_vision import scan_pdf_bytes, scan_mock_test_pdf
 from process_pyq_book_3col import scan_book_pdf_bytes
@@ -26901,13 +26955,20 @@ if __name__ == "__main__":
         # spawns a replacement -- logged as "Child process [N] died" with no Python traceback,
         # since the supervisor killed it, the worker didn't crash on its own. workers>1 forces
         # uvicorn to use multiprocessing's "spawn" start method (not fork), so each worker does a
-        # full, cold `import server` -- measured locally at ~31s for this file's own import alone
-        # (openai/anthropic/google-genai/Pillow/etc. SDK init, SYSTEM_PROMPT_HASH, client objects),
-        # well past the 5s default, especially with two workers importing at once right after a
-        # fresh VM boot. The default's job is to catch a worker that's genuinely hung AFTER
-        # startup, where a ping is normally near-instant; 30s gives a cold import real headroom
-        # without materially slowing detection of an actually-stuck worker later.
+        # full, cold `import server` -- the pong-responding thread is started before the import
+        # begins (see Process.target in uvicorn's own supervisor), but a long, mostly-synchronous
+        # top-level exec can still starve it of the GIL for the whole duration, so this really is
+        # ~"how long does `import server` take" in practice. Measured locally at ~31s before the
+        # 2026-12-31 cold-startup-time fix (deferred SDK client construction -- anthropic/openai/
+        # google-genai client constructors each cost several hundred ms to ~1.4s PER CALL,
+        # independent of import caching -- to lifespan() instead of module import time; plus
+        # sentry_sdk.init()'s own auto_enabling_integrations scan, ~2.3s, now disabled) -- down to
+        # a measured ~6-7s median after. 60s (was 30s) is kept well above even the OLD ~31s figure
+        # on purpose: real headroom for a slower machine, two workers importing at once right
+        # after a fresh VM boot, or the cold-import time creeping back up later, without
+        # materially slowing detection of a worker that's genuinely hung AFTER startup, where a
+        # ping is normally near-instant.
         uvicorn.run("server:app", host="0.0.0.0", port=port, proxy_headers=False,
-                    timeout_graceful_shutdown=25, workers=workers, timeout_worker_healthcheck=30)
+                    timeout_graceful_shutdown=25, workers=workers, timeout_worker_healthcheck=60)
     else:
         uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False, timeout_graceful_shutdown=25)
