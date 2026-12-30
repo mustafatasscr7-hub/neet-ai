@@ -5134,6 +5134,32 @@ def _ncert_sanitize_figures_for_ai(text: str):
     return "\n".join(out_lines), captions
 
 
+# A verified "From NCERT" quote (or, more rarely, the model's own free-text answer) can end up
+# carrying one of these placeholders verbatim -- a quote that happens to span a figure's own line
+# in the sanitized section text (see _verify_ncert_quotes) quotes straight through the "[Figure:
+# ...]"/"[Figure]" text the AI-facing sanitizer left there, or the model echoes it into its own
+# prose. The figure is always rendered as its own picture elsewhere on the card -- this is pure
+# leaked plumbing a student must never see. The raw, pre-sanitize "[[figure: <path> | <caption>]]"
+# form is matched too, defensively, even though it should never reach this far in practice. The
+# outer "(?:...)+ " repeats the tag-plus-trailing-whitespace unit one or more times so several
+# figures in a row (a real, already-handled case -- see _ncert_dedupe_card_figures) collapse into
+# ONE match and therefore ONE joining space, not one leftover space per extra figure.
+_FIGURE_TAG_LEAK_RE = re.compile(r"\s*(?:(?:\[\[figure:.*?\]\]|\[Figure(?::[^\]]*)?\])\s*)+", re.I)
+
+
+def _strip_figure_tag_leak(text: str) -> str:
+    """Removes every figure placeholder/marker (see _FIGURE_TAG_LEAK_RE's own comment) from
+    `text`, consuming any whitespace already touching it and rejoining the two sides with a
+    single space -- so a quote that quoted straight through a figure reads as one clean sentence
+    instead of two halves stitched around a gap. Deliberately does NOT strip the result's own
+    leading/trailing whitespace: this runs on chunk-sized fragments of a live-streamed answer
+    (see _clean_plain_text) as well as on one complete, standalone quote, and only the latter
+    caller knows it's safe to trim the ends."""
+    if not text or "[" not in text:
+        return text
+    return _FIGURE_TAG_LEAK_RE.sub(" ", text)
+
+
 # Per-REQUEST context, deliberately appended to user_message below, never to SYSTEM_PROMPT (whose
 # hash is pinned) -- exactly the "figures shown automatically" note point 10 of this feature's own
 # spec asks for, worded so the model never claims to see the image itself, only its caption.
@@ -6214,6 +6240,13 @@ def _verify_ncert_quotes(raw_block: str, sections: list):
                 continue
             quote_text = extended_quote
             start = end - len(quote_text)
+        # A quote whose span crossed a figure's own line in the sanitized text (see
+        # _ncert_sanitize_figures_for_ai) still carries that "[Figure: ...]" placeholder verbatim
+        # at this point -- stripped only now, for display, after every matching/extension step
+        # above has already run on (and every offset below still refers to) the real, unstripped
+        # text. See _strip_figure_tag_leak's own header for why only THIS caller may trim the
+        # result's ends: a quote is always a complete, standalone unit, never a stream fragment.
+        quote_text = _strip_figure_tag_leak(quote_text).strip()
         chapter = matched_section.get("chapter", "")
         citation = f"{chapter}, {matched_section.get('heading', '')}"
         accepted.append({
@@ -9634,12 +9667,14 @@ _EMOJI_RE = re.compile(
 _EM_DASH_RE = re.compile(r"[ \t]*—[ \t]*")
 
 def _clean_plain_text(s: str) -> str:
-    """Em dash -> spaced hyphen, emoji stripped. Only ever applied to text already confirmed to
-    be OUTSIDE a code fence, inline code span, or math delimiter -- see _sanitize_text_scan.
-    Consumes any horizontal whitespace already touching the dash before inserting exactly one
-    space on each side -- a plain s.replace(chr(0x2014), " - ") doubled up to "word  -  word"
-    whenever the source (the normal case) already had a space on each side of the em dash."""
-    return _EMOJI_RE.sub("", _EM_DASH_RE.sub(" - ", s))
+    """Em dash -> spaced hyphen, emoji stripped, a leaked NCERT figure placeholder removed (see
+    _strip_figure_tag_leak -- the model's own prose can echo one just as easily as a verified
+    quote can). Only ever applied to text already confirmed to be OUTSIDE a code fence, inline
+    code span, or math delimiter -- see _sanitize_text_scan. Consumes any horizontal whitespace
+    already touching the dash before inserting exactly one space on each side -- a plain
+    s.replace(chr(0x2014), " - ") doubled up to "word  -  word" whenever the source (the normal
+    case) already had a space on each side of the em dash."""
+    return _strip_figure_tag_leak(_EMOJI_RE.sub("", _EM_DASH_RE.sub(" - ", s)))
 
 _CODE_MATH_MARKER_RE = re.compile(r"```|\$\$|\$|`")
 _MARKER_OPEN_STATE = {"```": "fence", "`": "inline_code", "$$": "display_math", "$": "inline_math"}

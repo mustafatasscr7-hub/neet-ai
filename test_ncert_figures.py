@@ -147,6 +147,37 @@ def test_sanitize_figures_for_ai():
     check("an empty caption still sanitizes (falls back to the word \"diagram\")", out4 == "[Figure: diagram]", out4)
 
 
+def test_strip_figure_tag_leak():
+    print("\n# _strip_figure_tag_leak -- no student must ever see \"[Figure: ...]\" or \"[[figure\" text")
+    strip = server._strip_figure_tag_leak
+    plain = "A gas expands to fill its container completely."
+    check("text with no bracket at all is returned byte-for-byte (fast path)", strip(plain) is plain)
+    check("empty/None text is a no-op", strip("") == "" and strip(None) is None)
+    spanning = "Para A ends here. [Figure: Diffusion setup] Para B starts here."
+    check("the sanitized placeholder is removed and the two sides joined by ONE space", strip(spanning) == "Para A ends here. Para B starts here.", strip(spanning))
+    bare = "Para A ends here. [Figure] Para B starts here."
+    check("a bare \"[Figure]\" (truncated-marker fallback) is removed the same way", strip(bare) == "Para A ends here. Para B starts here.", strip(bare))
+    raw_marker = "Para A ends here. [[figure: ncert-figures/abc.webp | caption]] Para B starts here."
+    check("the raw, pre-sanitize \"[[figure: ...]]\" form is removed too, defensively", strip(raw_marker) == "Para A ends here. Para B starts here.", strip(raw_marker))
+    # A tag at the very start/end of the given string still leaves ONE space at that edge -- by
+    # design, the bare helper never trims the result's own ends (see its own docstring on why).
+    # The quote-verifier caller (_verify_ncert_quotes), the only one that ever hands this a
+    # complete, standalone unit rather than a stream fragment, chains its own .strip() afterward
+    # to clean that up -- checked here too, so the *actual* end-to-end contract is covered.
+    at_start = "[Figure: Setup] Para B starts here."
+    check("a tag at the very start leaves one space at that edge (no outer trim)", strip(at_start) == " Para B starts here.", repr(strip(at_start)))
+    check("...and the quote path's own extra .strip() cleans that edge away", strip(at_start).strip() == "Para B starts here.", repr(strip(at_start).strip()))
+    at_end = "Para A ends here. [Figure: Setup]"
+    check("a tag at the very end leaves one space at that edge (no outer trim)", strip(at_end) == "Para A ends here. ", repr(strip(at_end)))
+    check("...and the quote path's own extra .strip() cleans that edge away", strip(at_end).strip() == "Para A ends here.", repr(strip(at_end).strip()))
+    on_own_line = "Para A ends here.\n\n[Figure: Setup]\n\nPara B starts here."
+    check("a tag on its own line (the real shape inside sanitized section text) still joins cleanly with one space", strip(on_own_line) == "Para A ends here. Para B starts here.", repr(strip(on_own_line)))
+    two_in_a_row = "Para A ends here.\n[Figure: One]\n[Figure: Two]\nPara B starts here."
+    check("two adjacent figures collapse to the same single join, nothing left between them", strip(two_in_a_row) == "Para A ends here. Para B starts here.", repr(strip(two_in_a_row)))
+    case_variant = "Para A. [figure: lowercase caption] Para B."
+    check("matched case-insensitively (a model that lowercases the tag is still caught)", strip(case_variant) == "Para A. Para B.", strip(case_variant))
+
+
 def test_figure_context_note():
     print("\n# _ncert_figure_context_note -- per-request only, never SYSTEM_PROMPT")
     note = server._ncert_figure_context_note
@@ -290,6 +321,46 @@ def test_quote_verification_ignores_raw_markers_and_keeps_figure_attached():
     placeholder_spanning = "Para A talks about diffusion of gases in an open container over time. [Figure: Diffusion setup] Para B talks about the rate."
     check("a placeholder-spanning candidate's word count is tiny (not the marker's real byte length)", len(placeholder_spanning.split()) < 25, len(placeholder_spanning.split()))
     check("that candidate is judged against the sanitized text only -- the raw marker string never enters the comparison", "ncert-figures" not in placeholder_spanning and fig_path not in placeholder_spanning)
+
+
+def test_quote_spanning_figure_marker_display_text_is_cleaned():
+    print("\n# End-to-end: a quote the model copied straight through a figure's own line is SHOWN (verification never weakens), but reads clean -- no leaked tag")
+    section_text = (
+        "Diffusion is the movement of particles from a region of higher concentration to a "
+        "region of lower concentration.\n"
+        "\n"
+        f"[[figure: ncert-figures/{'e' * 32}.webp | Diffusion setup]]\n"
+        "\n"
+        "This process continues until the concentration is uniform throughout the container."
+    )
+    sanitized_text, _ = server._ncert_sanitize_figures_for_ai(section_text)
+    section_for_verify = {"id": 7, "chapter": "Ch 2", "heading": "Diffusion", "text": sanitized_text}
+    # Exactly the real, sanitized text the model was shown -- the two real sentences with the
+    # "[Figure: ...]" placeholder sitting between them, verbatim, same as a model that quoted
+    # straight through the figure line instead of stopping before it.
+    spanning_candidate = (
+        "Diffusion is the movement of particles from a region of higher concentration to a "
+        "region of lower concentration. [Figure: Diffusion setup] This process continues until "
+        "the concentration is uniform throughout the container."
+    )
+    check(
+        "sanity check on the fixture itself: the spanning candidate really is an exact substring of the sanitized text",
+        server._normalize_ncert_quote_text(spanning_candidate) in server._normalize_ncert_quote_text(sanitized_text),
+    )
+    quotes_shown, quotes_dropped = server._verify_ncert_quotes(f'"{spanning_candidate}"', [section_for_verify])
+    check("the quote is shown, not dropped -- it matched the real words exactly, same as any other verbatim quote", len(quotes_shown) == 1, (quotes_shown, quotes_dropped))
+    shown_quote = quotes_shown[0]["quote"] if quotes_shown else ""
+    check("no \"[Figure\" placeholder text leaks into the displayed quote", "[Figure" not in shown_quote, shown_quote)
+    check("no raw \"[[figure\" marker text leaks either (defensive)", "[[figure" not in shown_quote.lower(), shown_quote)
+    check(
+        "the two real sentences are joined by exactly one space, reading as one clean passage",
+        shown_quote == (
+            "Diffusion is the movement of particles from a region of higher concentration to a "
+            "region of lower concentration. This process continues until the concentration is "
+            "uniform throughout the container."
+        ),
+        shown_quote,
+    )
 
 
 def test_sections_feature_is_a_no_op_when_flag_is_off():
@@ -442,17 +513,60 @@ def test_figure_image_host_allowed_by_csp():
             check(f"{source}: img-src allows {host}", host in img_src, img_src)
 
 
+def _extract_balanced_block(text, start_brace_index):
+    """Same small helper as test_chat_footer_source_line.py's own -- given the index of a '{',
+    returns the substring up to and including its matching '}'."""
+    depth = 0
+    for i in range(start_brace_index, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start_brace_index:i + 1]
+    raise AssertionError("unbalanced braces")
+
+
+def test_image_lightbox_close_label_i18n_coverage():
+    print("\n# i18n.js: chat.imageLightboxClose (the figure overlay's close button) exists for every language chat.pdfPanelClose does")
+    import re
+    base = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(base, "i18n.js"), encoding="utf-8") as f:
+        js = f.read()
+    chat_key_match = re.search(r"\bchat:\s*\{", js)
+    check("i18n.js has a top-level 'chat:' section", bool(chat_key_match))
+    chat_block = _extract_balanced_block(js, chat_key_match.end() - 1)
+    lang_matches = list(re.finditer(r"\b([a-z]{2}):\s*\{", chat_block))
+    checked_langs = []
+    for m in lang_matches:
+        lang = m.group(1)
+        lang_block = _extract_balanced_block(chat_block, m.end() - 1)
+        if "pdfPanelClose:" not in lang_block:
+            continue  # not a chat-UI-bearing language block
+        checked_langs.append(lang)
+        check(f"chat.{lang} has imageLightboxClose", "imageLightboxClose:" in lang_block, lang_block[:80])
+    check("at least one language was actually checked (en/hi both carry pdfPanelClose today)", len(checked_langs) >= 2, checked_langs)
+    # chat.html's overlay itself reads the key via t('chat', 'imageLightboxClose'), never a
+    # hardcoded string -- see showImageLightbox's own aria-label line.
+    with open(os.path.join(base, "chat.html"), encoding="utf-8") as f:
+        chat_html = f.read()
+    check("chat.html's close button reads the key through t(), not a hardcoded 'Close'", "t('chat', 'imageLightboxClose')" in chat_html, "aria-label" in chat_html)
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     test_sanitize_figures_for_ai()
+    test_strip_figure_tag_leak()
     test_figure_context_note()
     test_paragraphs_and_figures_parsing()
     test_figures_for_span_above_and_below()
     test_figures_for_quote_locates_within_full_section_text()
     test_dedupe_card_figures_shown_once()
     test_quote_verification_ignores_raw_markers_and_keeps_figure_attached()
+    test_quote_spanning_figure_marker_display_text_is_cleaned()
     test_sections_feature_is_a_no_op_when_flag_is_off()
     test_figure_image_host_allowed_by_csp()
+    test_image_lightbox_close_label_i18n_coverage()
     server.ADMIN_PASSWORD = ADMIN_KEY
     server.CONTRACTOR_PDF_KEY = CONTRACTOR_KEY
     fake = FakeSupabase()
