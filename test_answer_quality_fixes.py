@@ -388,6 +388,32 @@ def test_sanitize_stream_normal_chunks_cleaned_live():
     check("emoji stripped even when split from its surrounding text", "\U0001F4A7" not in joined, joined)
 
 
+def test_sanitize_strips_leaked_ncert_figure_tag_from_answer_body():
+    print("\n# G: a leaked NCERT \"[Figure: ...]\" placeholder in the MODEL'S OWN PROSE (not a verified quote -- see test_ncert_figures.py for that path) is stripped the same way")
+    cleaned, _ = server._sanitize_text_scan("As shown in [Figure: Root structure] the roots grow downward.", None)
+    check("the placeholder is removed, two sides joined by one space", cleaned == "As shown in the roots grow downward.", cleaned)
+    cleaned2, _ = server._sanitize_text_scan(
+        "Water moves up the xylem. [[figure: ncert-figures/a.webp | Xylem]] stays after this sentence.", None
+    )
+    check("the raw, pre-sanitize \"[[figure: ...]]\" form is stripped too, defensively", "[[figure" not in cleaned2.lower(), cleaned2)
+    check("em dash/emoji stripping still runs alongside the figure-tag strip (one backstop, not a replacement)", "—" not in server._sanitize_text_scan("before — [Figure: x] after", None)[0])
+
+
+def test_sanitize_preserves_figure_bracket_text_inside_code_or_math():
+    print("\n# G: a literal \"[Figure: ...]\" bracket inside a fenced code block or math span is left alone, same protection as em dash/emoji")
+    cleaned, _ = server._sanitize_text_scan("before\n```\nlabel = [Figure: x]\n```\nafter [Figure: y] done", None)
+    check("the bracket text inside the fence is untouched", "label = [Figure: x]" in cleaned, cleaned)
+    check("the one outside the fence is still stripped", "after done" in cleaned, cleaned)
+
+
+def test_sanitize_stream_strips_figure_tag_live():
+    print("\n# G: a leaked figure tag is stripped from the live /chat stream too, not just the one-shot cache-store path")
+    out = asyncio.run(_collect_sanitized(["Roots grow down. ", "[Figure: Root diagram] ", "This helps anchor the plant."]))
+    joined = "".join(out)
+    check("no leaked tag reaches the student mid-stream", "[Figure" not in joined, joined)
+    check("the surrounding sentences still read as clean prose", "Roots grow down." in joined and "This helps anchor the plant." in joined, joined)
+
+
 # ---------------------------------------------------------------- H
 
 def test_options_rule_covers_special_shapes():
@@ -449,6 +475,9 @@ if __name__ == "__main__":
     test_sanitize_stream_survives_split_fence_marker()
     test_sanitize_stream_survives_split_display_math_marker()
     test_sanitize_stream_normal_chunks_cleaned_live()
+    test_sanitize_strips_leaked_ncert_figure_tag_from_answer_body()
+    test_sanitize_preserves_figure_bracket_text_inside_code_or_math()
+    test_sanitize_stream_strips_figure_tag_live()
     test_options_rule_covers_special_shapes()
     test_output_capped_marker_shape()
     test_output_capped_marker_yielded_when_capped()
