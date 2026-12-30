@@ -8432,6 +8432,31 @@ let selectedImages = [];
           return bubble;
         }
 
+        // A dropped/cut-off stream that DID manage to save some real partial text before it
+        // failed (see streamAIResponse's own saveUnfinishedAnswer) -- shown with the SAME "This
+        // answer didn't finish." notice + Retry a gap-only unanswered question already gets
+        // (buildUnansweredAiRow), but with the partial text itself still visible above it,
+        // instead of silently discarding whatever the student already saw stream in. Same
+        // .bubble-text wrapper as every other 'ai' shape here, no metaHtml/diagram/PYQ buttons,
+        // no normal actions row -- there is no complete answer here for any of those to act on.
+        if (msgObj && msgObj.unfinished) {
+          bubble.innerHTML = '<div class="bubble-text">' + parseWithMath(text) + '</div>';
+          contentWrapper.appendChild(bubble);
+          if (!SHARE_MODE) {
+            const notice = document.createElement('div');
+            notice.className = 'unanswered-notice';
+            notice.innerHTML = `
+              <span class="unanswered-notice-text">${t('chat', 'answerDidntFinish')}</span>
+              <button type="button" class="unanswered-retry-btn" onclick="retryMessage(this)">${t('chat', 'retry')}</button>
+            `;
+            contentWrapper.appendChild(notice);
+          }
+          if (avatar) row.appendChild(avatar);
+          row.appendChild(contentWrapper);
+          if (beforeNode) { chatWindow.insertBefore(row, beforeNode); } else { chatWindow.appendChild(row); scrollBottom(); }
+          return bubble;
+        }
+
         // From NCERT quote card for the message's currently active version, if any (see
         // getActiveNcertQuotes) -- suppresses the separate chapter pill below the same way the
         // live render does, and is itself restored here, so a reload never shows the card
@@ -9166,6 +9191,54 @@ function plainTextFromMarkdown(text) {
       if (session && conv && conv.supabaseId) {
         await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', session.user.id);
       }
+    }
+
+    // A dropped/cut-off stream (client disconnect, provider error after some real content, a
+    // deliberate Stop click) that DID manage to produce some real text before failing -- called
+    // from streamAIResponse's own catch block and from its mid-stream server-error-marker check,
+    // so the student never loses what they already watched stream in. Saved as an honest
+    // "unfinished" message (see addMessageRow's own msgObj.unfinished branch for how this
+    // renders, on this reload and every later one) rather than the generic transient error
+    // bubble showErrorBubble shows for a FAILURE WITH NOTHING REAL IN IT, which is never saved at
+    // all.
+    //
+    // Never overwrites a REAL, complete prior answer still sitting at this index: a failed retry
+    // of an already-good answer must leave that answer fully intact (the exact same principle
+    // showErrorBubble's own `if (retryTarget && currentConversation[aiIndex]) return;` guard
+    // already protects for the plain-error case) -- only a brand-new slot, or one that was
+    // already unfinished itself, is ever written here. The new partial text is simply discarded
+    // in that one case, same as showErrorBubble already discards its own error text there.
+    function saveUnfinishedAnswer(aiIndex, partialText, retryTarget) {
+      const existing = currentConversation[aiIndex];
+      if (existing && !existing.unfinished) return;
+      currentConversation[aiIndex] = { role: 'ai', text: partialText, time: new Date().toISOString(), unfinished: true };
+      const row = retryTarget ? retryTarget.row : chatWindow.querySelector(`.message-row.ai[data-msg-index="${aiIndex}"]`);
+      if (!row) {
+        // Nothing ever got far enough to render a row at all (shouldn't happen when
+        // partialText is non-empty, since that text can only exist by having streamed through
+        // the same loop that creates the row -- defensive, never throw over it either way).
+        persistConversationSilently();
+        return;
+      }
+      const bubble = row.querySelector('.message-bubble');
+      if (bubble) bubble.innerHTML = '<div class="bubble-text">' + parseWithMath(partialText) + '</div>';
+      const contentWrapper = row.querySelector('.message-content');
+      if (contentWrapper) {
+        // A retry's own actions row (Copy/Retry/Share/thumbs) belonged to the version this
+        // attempt was trying to replace -- none of those apply to an incomplete fragment.
+        const oldActions = contentWrapper.querySelector('.message-actions');
+        if (oldActions) oldActions.remove();
+        if (!contentWrapper.querySelector('.unanswered-notice')) {
+          const notice = document.createElement('div');
+          notice.className = 'unanswered-notice';
+          notice.innerHTML = `
+            <span class="unanswered-notice-text">${t('chat', 'answerDidntFinish')}</span>
+            <button type="button" class="unanswered-retry-btn" onclick="retryMessage(this)">${t('chat', 'retry')}</button>
+          `;
+          contentWrapper.appendChild(notice);
+        }
+      }
+      persistConversationSilently();
     }
 
     function editMessage(btn) {
@@ -11895,6 +11968,10 @@ function plainTextFromMarkdown(text) {
       sendBtn.disabled = false;
       sfbSync(); // the session feedback strip never stays up while an answer streams
       let replyReceived = false;
+      // Declared here, not where it's first assigned inside the try block below, so the catch
+      // block at the bottom of this function can still read whatever had actually streamed in
+      // before a disconnect/provider failure/Stop -- see saveUnfinishedAnswer.
+      let fullText = '';
       document.getElementById('sendIcon').style.display = 'none';
       document.getElementById('stopIcon').style.display = 'block';
 
@@ -12235,7 +12312,7 @@ function plainTextFromMarkdown(text) {
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
-        let fullText = '';
+        fullText = ''; // re-assigns the function-scoped variable declared above the try block
         let lastRenderTime = 0;
         const RENDER_THROTTLE_MS = 100;
 
@@ -12824,13 +12901,30 @@ function plainTextFromMarkdown(text) {
           refreshUsageBanner();
         } else {
 
-        const { isError: streamIsError, text: streamErrorText } = stripStreamErrorMarker(fullText);
-        if (streamIsError) {
-          // server.py's friendly-error marker (STREAM_ERROR_MARKER) -- this turn failed, so show
-          // the message like a plain AI reply but treat it as a dead end: no metaHtml/diagram/PYQ
-          // buttons, no alternate-method lookup, and never saved to currentConversation/Supabase,
-          // so a reload or retry never replays a stale error as if it were the real answer.
-          textArea.innerHTML = parseWithMath(streamErrorText);
+        // indexOf, not just stripStreamErrorMarker's own leading-prefix check: a provider
+        // failure AFTER the primary already streamed some real answer text lands the SAME
+        // STREAM_ERROR_MARKER chunk further into fullText, not at its very start (server.py's
+        // outer catch-all yields it as one more chunk in the same successful HTTP response,
+        // it's never a separate failed request) -- see stream_response's own "Dropped-answer
+        // billing" comment for why that's a real, reachable shape, not just a fetch exception.
+        const errorMarkerIdx = fullText.indexOf(STREAM_ERROR_MARKER);
+        if (errorMarkerIdx === 0) {
+          // server.py's friendly-error marker (STREAM_ERROR_MARKER) -- this turn failed before
+          // producing anything real at all, so show the message like a plain AI reply but treat
+          // it as a dead end: no metaHtml/diagram/PYQ buttons, no alternate-method lookup, and
+          // never saved to currentConversation/Supabase, so a reload or retry never replays a
+          // stale error as if it were the real answer.
+          textArea.innerHTML = parseWithMath(fullText.slice(STREAM_ERROR_MARKER.length));
+          refreshUsageBanner();
+        } else if (errorMarkerIdx > 0) {
+          // Real content DID stream before the error -- same "keep what the student already
+          // saw" treatment as streamAIResponse's own catch block, not the dead-end case above.
+          const partialText = fullText.slice(0, errorMarkerIdx).trim();
+          if (partialText) {
+            saveUnfinishedAnswer(aiIndex, partialText, retryTarget);
+          } else {
+            textArea.innerHTML = parseWithMath(fullText.slice(errorMarkerIdx + STREAM_ERROR_MARKER.length));
+          }
           refreshUsageBanner();
         } else {
 
@@ -12900,7 +12994,11 @@ function plainTextFromMarkdown(text) {
           // separate currentConversation entry (which is what used to make retry look like a
           // stacked duplicate instead of a version of the original answer).
           aiMsg = currentConversation[aiIndex];
-          if (aiMsg) {
+          // !aiMsg.unfinished excludes a saveUnfinishedAnswer fragment from ever being treated
+          // as a real prior version -- it's debris from a failed attempt, not something worth
+          // letting the student switch back to via the version-nav arrows, so this retry starts
+          // fresh in the `else` branch below exactly the way a brand-new message would.
+          if (aiMsg && !aiMsg.unfinished) {
             ensureVersions(aiMsg);
             aiMsg.versions.push(newVersion);
             aiMsg.activeVersionIndex = aiMsg.versions.length - 1;
@@ -12994,7 +13092,16 @@ function plainTextFromMarkdown(text) {
 
       } catch (error) {
         removeTypingRow();
-        if (error.name !== 'AbortError') {
+        // Whatever real text had already streamed in before this failure (a disconnect, a
+        // provider error after some chunks, or a deliberate Stop click -- AbortError included,
+        // same reasoning Claude.ai's own Stop follows: it keeps what was written, it never
+        // discards it) is worth keeping either way. stripStreamErrorMarker also covers the one
+        // case where the very thing that arrived right before the exception was itself a
+        // server-side friendly-error chunk with nothing real before it.
+        const partialText = stripStreamErrorMarker(fullText || '').text.trim();
+        if (partialText) {
+          saveUnfinishedAnswer(aiIndex, partialText, retryTarget);
+        } else if (error.name !== 'AbortError') {
           showErrorBubble(t('chat', 'genericErrorRetry'), aiIndex, retryTarget);
         }
       }
@@ -16126,12 +16233,28 @@ function plainTextFromMarkdown(text) {
       renderShareFooterBar(data, session);
     }
 
+    // A student who signed up by email with no profile fields ever set (no user_metadata at
+    // all, or an empty one) used to crash this page: `user.user_metadata.full_name` assumed
+    // user_metadata itself always exists, which Supabase does not guarantee -- confirmed on a
+    // real staging account created this way ("Cannot read properties of undefined (reading
+    // 'full_name')"). Falls back to the part of the email before the @ (a more presentable
+    // "name" than the raw address) when there's no full_name, then the phone number, then the
+    // word "Student" -- same fallback order both call sites below already used, just safe, with
+    // the email branch a little more presentable.
+    function safeDisplayName(user) {
+      if (!user) return 'Student';
+      const fullName = user.user_metadata && user.user_metadata.full_name;
+      if (fullName) return fullName;
+      if (user.email) return user.email.split('@')[0] || user.email;
+      return user.phone || 'Student';
+    }
+
     async function initShareMode(session) {
       document.body.classList.add('share-mode');
       if (session) {
         const user = session.user;
         if (window.__sentrySetUser) window.__sentrySetUser(user.id);
-        const name = user.user_metadata.full_name || user.email || user.phone || 'Student';
+        const name = safeDisplayName(user);
         document.querySelector('.profile-name').textContent = name;
         document.querySelector('.profile-avatar').textContent = name[0].toUpperCase();
         document.querySelector('.profile-plan').textContent = 'Free';
@@ -16212,7 +16335,7 @@ function plainTextFromMarkdown(text) {
         startChatSync(user.id);
         syncSettingsFromServer(session);
         scheduleShareListPrefetch();
-        const name = user.user_metadata.full_name || user.email || user.phone || 'Student';
+        const name = safeDisplayName(user);
         const initial = name[0].toUpperCase();
         document.querySelector('.profile-name').textContent = name;
         // Phone-only accounts (OTP login, no email on file) have no user.email at all -- leave

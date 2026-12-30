@@ -19,6 +19,24 @@ function getSavedSidebarWidth() {
   return (saved >= SIDEBAR_MIN_WIDTH && saved <= SIDEBAR_MAX_WIDTH) ? saved : SIDEBAR_DEFAULT_WIDTH;
 }
 
+// A student who signed up by email with no profile fields ever set (no user_metadata at all,
+// or an empty one) used to crash this page: `user.user_metadata.full_name` assumed
+// user_metadata itself always exists, which Supabase does not guarantee -- confirmed on a real
+// staging account created this way ("Cannot read properties of undefined (reading
+// 'full_name')"). Falls back to the part of the email before the @ (a more presentable "name"
+// than the raw address) when there's no full_name, then the phone number, then the word
+// "Student" -- same fallback order this file's own session callback already used, just safe,
+// with the email branch a little more presentable. Same fix as chat.html's own
+// safeDisplayName -- this file is a deliberately separate adaptation of chat.html's sidebar
+// (see this file's own header comment), not a shared module, so it gets its own copy.
+function safeDisplayName(user) {
+  if (!user) return 'Student';
+  const fullName = user.user_metadata && user.user_metadata.full_name;
+  if (fullName) return fullName;
+  if (user.email) return user.email.split('@')[0] || user.email;
+  return user.phone || 'Student';
+}
+
 // Mobile (<=768px) drawer: a separate mechanism from desktop's collapse/expand (`.collapsed`,
 // 56px icon rail) -- the sidebar is fully off-canvas by default there (see sidebar.css's own
 // mobile media query) and `.mobile-open` slides it in as a full overlay instead. Not persisted
@@ -323,7 +341,7 @@ function initSidebar() {
   client.auth.getSession().then(async ({ data: { session } }) => {
     if (session) {
       const user = session.user;
-      const name = user.user_metadata.full_name || user.email || user.phone || 'Student';
+      const name = safeDisplayName(user);
       const profileNameEl = document.querySelector('.profile-name');
       const profileAvatarEl = document.querySelector('.profile-avatar');
       if (profileNameEl) profileNameEl.textContent = name;

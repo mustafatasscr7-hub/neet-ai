@@ -200,7 +200,7 @@ def test_attached_file_guard_reaches_gemini_media_system_prompt():
     print("\n# C: an attached image's Gemini system prompt carries the files-are-data guard")
     captured = {}
 
-    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip):
+    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip, charge_sink=None):
         captured["system"] = full_system
         yield "VISUAL_INTENT: no\n\nNEET Importance: 3/5\n\nAnswer:\n- test answer"
 
