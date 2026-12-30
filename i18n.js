@@ -1434,7 +1434,9 @@ const TRANSLATIONS = {
       backToSignIn: '← Back to sign in',
       enterValidEmail: 'Please enter a valid email address.',
       resetLinkSentMessage: 'If an account exists for this email, we sent a link to reset the password.',
-      resetLinkRateLimited: 'Too many requests. Please wait a few minutes and try again.'
+      resetLinkRateLimited: 'Too many requests. Please wait a few minutes and try again.',
+      incorrectCredentials: 'Incorrect email or password.',
+      resetYourPassword: 'Reset your password'
     },
     hi: {
       welcomeBack: 'वापसी पर स्वागत है',
@@ -1473,7 +1475,9 @@ const TRANSLATIONS = {
       backToSignIn: '← साइन इन पर वापस जाएँ',
       enterValidEmail: 'कृपया एक मान्य ईमेल पता दर्ज करें।',
       resetLinkSentMessage: 'यदि इस ईमेल का कोई खाता मौजूद है, तो हमने पासवर्ड रीसेट करने का लिंक भेज दिया है।',
-      resetLinkRateLimited: 'बहुत अधिक अनुरोध। कृपया कुछ मिनट प्रतीक्षा करें और पुनः प्रयास करें।'
+      resetLinkRateLimited: 'बहुत अधिक अनुरोध। कृपया कुछ मिनट प्रतीक्षा करें और पुनः प्रयास करें।',
+      incorrectCredentials: 'ग़लत ईमेल या पासवर्ड।',
+      resetYourPassword: 'पासवर्ड रीसेट करें'
     }
   },
 
