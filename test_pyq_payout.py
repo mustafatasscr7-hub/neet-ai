@@ -56,6 +56,24 @@ def test_zero_uploads():
     assert result == {"payable": 0, "amount_usd": 0.0}
 
 
+def test_duplicates_marked_deducts_like_the_others():
+    # "Mark duplicate" (pyq_duplicate_log's active-row count) is the 4th, optional argument --
+    # defaults to 0 so every pre-existing 3-argument call site above is unaffected.
+    result = server._pyq_payable_amount(1000, 50, 30, 0)
+    assert result == {"payable": 920, "amount_usd": 16.56}
+
+    # 1000 uploaded, 50 errors, 30 deducted duplicates, 5 marked duplicates -> 915 payable.
+    result = server._pyq_payable_amount(1000, 50, 30, 5)
+    assert result == {"payable": 915, "amount_usd": 16.47}
+
+    # Can't go negative even if duplicates_marked alone exceeds uploaded.
+    result = server._pyq_payable_amount(5, 0, 0, 10)
+    assert result == {"payable": 0, "amount_usd": 0.0}
+
+    # Omitting it entirely still works (the default), same result as passing 0 explicitly.
+    assert server._pyq_payable_amount(1000, 50, 30) == server._pyq_payable_amount(1000, 50, 30, 0)
+
+
 if __name__ == "__main__":
     test_error_rejection_is_deducted()
     test_duplicate_before_cutoff_is_free()
@@ -63,4 +81,5 @@ if __name__ == "__main__":
     test_duplicate_after_cutoff_is_deducted()
     test_payable_and_amount_rounding()
     test_zero_uploads()
+    test_duplicates_marked_deducts_like_the_others()
     print("OK")

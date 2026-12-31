@@ -16852,9 +16852,147 @@ async def admin_pyq_unreject(body: PyqUnrejectRequest, _: None = Depends(verify_
         pair = {(row.get("subject"), row.get("language"))}
         _invalidate_pyq_dup_caches(pair)
         _spawn_background(_recheck_duplicate_flagged_rows(pair))
+        _spawn_background(_revert_pyq_duplicate_log(row["id"]))
         return {"updated": row}
     except Exception as e:
         print(f"ADMIN PYQ UNREJECT ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+# ---------- Mark duplicate (manual) -- create_pyq_duplicate_log.sql ----------
+# A second, lighter-weight duplicate workflow alongside "Reject (duplicate)" (the Find
+# Duplicates / Contractor Queue Duplicates views' own button, further below): available right on
+# a pending-review card, for the case where an admin spots a duplicate while reviewing normally.
+# Reuses the same reject mechanism as /admin/pyq-reject above (review_status='rejected', kept as
+# proof, never hard-deleted) with a fixed, distinct reason -- PYQ_MANUAL_DUP_REASON -- so the
+# payout math below (_pyq_reject_breakdown/admin_contractor_tally) can tell the two apart and
+# never double-count a row under both the old "Duplicate" reject bucket and this one's own
+# pyq_duplicate_log-backed "Duplicates (marked)" column.
+PYQ_MANUAL_DUP_REASON = "duplicate (manual)"
+
+async def _pyq_duplicate_log_active(pyq_id: str) -> bool:
+    """Whether an active (not reverted) pyq_duplicate_log row already exists for this question --
+    the idempotency check before _log_pyq_duplicate_mark inserts a new one. False (not an error,
+    same as every other best-effort read of this log) if the table doesn't exist yet."""
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq_duplicate_log", headers=ADMIN_HEADERS,
+            params={"pyq_id": f"eq.{pyq_id}", "reverted_at": "is.null", "select": "id", "limit": 1}
+        )
+        if resp.status_code >= 400:
+            return False
+        return bool(resp.json())
+    except Exception:
+        return False
+
+async def _log_pyq_duplicate_mark(pyq_id: str, uploader_name: Optional[str], marked_by: str):
+    """One pyq_duplicate_log row per question marked duplicate from a pending-review card.
+    Best-effort, like _log_pyq_delete: a failed insert (including the table not existing yet,
+    before create_pyq_duplicate_log.sql is run) is swallowed here and only printed -- logging
+    must never be what blocks or surfaces an error for a reject that otherwise succeeded. Checks
+    for an existing active row first so marking the same question twice (a double click, or
+    re-marking a row a previous call already rejected) never writes a second row; the table's own
+    partial unique index (pyq_id where reverted_at is null) is the backstop if that check and a
+    concurrent call ever race."""
+    try:
+        if await _pyq_duplicate_log_active(pyq_id):
+            return
+        resp = await async_client.post(
+            f"{SUPABASE_URL}/rest/v1/pyq_duplicate_log",
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+            json={"pyq_id": pyq_id, "uploader": uploader_name, "marked_by": marked_by}
+        )
+        if resp.status_code >= 400:
+            print(f"PYQ DUPLICATE LOG FAILED (pyq_id={pyq_id}): {resp.status_code} {resp.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"PYQ DUPLICATE LOG FAILED (pyq_id={pyq_id}): {e}", flush=True)
+
+async def _revert_pyq_duplicate_log(pyq_id: str):
+    """Best-effort: sets reverted_at on this question's active duplicate-log row, if any, when
+    it's restored from rejected back to pending (admin_pyq_unreject) -- so the payout table's
+    "Duplicates (marked)" count only ever reflects marks that are still actually in effect. A
+    missing table, or a row with nothing active to revert, are both silently no-ops."""
+    try:
+        resp = await async_client.patch(
+            f"{SUPABASE_URL}/rest/v1/pyq_duplicate_log",
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+            params={"pyq_id": f"eq.{pyq_id}", "reverted_at": "is.null"},
+            json={"reverted_at": datetime.now(timezone.utc).isoformat()}
+        )
+        if resp.status_code >= 400:
+            print(f"PYQ DUPLICATE LOG REVERT FAILED (pyq_id={pyq_id}): {resp.status_code} {resp.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"PYQ DUPLICATE LOG REVERT FAILED (pyq_id={pyq_id}): {e}", flush=True)
+
+async def _pyq_duplicate_log_count(uploader_name: str) -> int:
+    """Count of active (not reverted) pyq_duplicate_log rows for one uploader -- 0 (not an
+    error) if the table hasn't been created yet, same as _pyq_delete_log_count."""
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq_duplicate_log", headers={**ADMIN_HEADERS, "Prefer": "count=exact"},
+            params={"uploader": f"eq.{uploader_name}", "reverted_at": "is.null", "select": "id", "limit": 1}
+        )
+        if resp.status_code >= 400:
+            return 0
+        tail = resp.headers.get("content-range", "").split("/")[-1]
+        return int(tail) if tail.isdigit() else 0
+    except Exception:
+        return 0
+
+class PyqMarkDuplicateRequest(BaseModel):
+    ids: List[str]
+
+@app.post("/admin/pyq-mark-duplicate")
+async def admin_pyq_mark_duplicate(body: PyqMarkDuplicateRequest, request: Request, _: None = Depends(verify_admin)):
+    """"Mark duplicate" on a pending-review card -- a lighter-weight alternative to the Find
+    Duplicates view's "Reject (duplicate)", available right where an admin spots one while
+    reviewing normally. Rejects with the fixed PYQ_MANUAL_DUP_REASON reason (same mechanism as
+    /admin/pyq-reject: kept as proof, never hard-deleted) and logs it to pyq_duplicate_log for
+    the payout table's own "Duplicates (marked)" column. Accepts one or many ids (the UI only
+    ever sends one); an id that's already rejected for any reason is left alone, which is also
+    what makes a repeat call on the same id a no-op -- no separate plan function needed the way
+    /admin/pyq-reject-bulk's duplicate-group safety does."""
+    ids = [i for i in body.ids if i]
+    if not ids or len(ids) > 200 or not all(_UUID_RE.match(i) for i in ids):
+        return {"error": "1-200 valid question ids required"}
+    try:
+        fetch_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+            params={"id": f"in.({','.join(ids)})", "select": "id,review_status,uploader_name,subject,language"},
+        )
+        if fetch_resp.status_code >= 400:
+            return {"error": fetch_resp.text}
+        rows = fetch_resp.json()
+        rows_by_id = {r["id"]: r for r in rows}
+        already_rejected = [i for i in ids if rows_by_id.get(i, {}).get("review_status") == "rejected"]
+        to_mark = [i for i in ids if i in rows_by_id and i not in already_rejected]
+        if not to_mark:
+            return {"updated": [], "already_rejected": already_rejected}
+        fields = {
+            "review_status": "rejected",
+            "reject_reason": PYQ_MANUAL_DUP_REASON,
+            "rejected_at": datetime.now(timezone.utc).isoformat(),
+            "review_note": None,
+            "reviewed": True,
+        }
+        if await _pyq_fix_cycle_columns_exist():
+            fields["resubmitted_at"] = None
+        select_cols = "id,review_status,reject_reason,rejected_at,uploader_name,reviewed,subject,language"
+        updated, err = await _patch_pyq_batched(to_mark, fields, select_cols, "Mark duplicate")
+        _invalidate_processed_pdfs_cache()
+        pairs = {(rows_by_id[r["id"]].get("subject"), rows_by_id[r["id"]].get("language"))
+                 for r in updated if r["id"] in rows_by_id}
+        if pairs:
+            _invalidate_pyq_dup_caches(pairs)
+            _spawn_background(_recheck_duplicate_flagged_rows(pairs))
+        marked_by = _client_ip(request)
+        for r in updated:
+            _spawn_background(_log_pyq_duplicate_mark(r["id"], rows_by_id[r["id"]].get("uploader_name"), marked_by))
+        result = {"updated": updated, "already_rejected": already_rejected}
+        if err:
+            result["error"] = err
+        return result
+    except Exception as e:
+        print(f"ADMIN PYQ MARK DUPLICATE ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
 
 def _pyq_normalize_question_text(text: Optional[str]) -> str:
@@ -16974,24 +17112,38 @@ async def _pyq_reject_breakdown(uploader_name: str, source: str = "pyq") -> dict
     free duplicate (rejected/hidden from students, but not counted against payable). source="pyq"
     (the default, every existing caller) excludes mock-exam rows so a rejected mock question never
     deducts from the PYQ payable total (mock_exam_columns.sql) -- mock pay is a flat per-approved
-    rate, it never needs this breakdown at all."""
+    rate, it never needs this breakdown at all.
+
+    A row rejected via "Mark duplicate" (PYQ_MANUAL_DUP_REASON) also starts with "duplicate", so
+    the ilike.Duplicate* counts below would otherwise double-count it: once here, once in
+    admin_contractor_tally's own pyq_duplicate_log-backed "Duplicates (marked)" column. The two
+    manual_* counts subtract exactly those rows back out, so each stays counted exactly once."""
     cutoff_iso = PYQ_DUP_DEDUCT_FROM.isoformat()
     source_filter = {"source": f"eq.{source}"}
-    rejected_errors, duplicates_deducted, duplicates_free = await asyncio.gather(
+    (rejected_errors, duplicates_deducted_raw, duplicates_free_raw,
+     manual_deducted, manual_free) = await asyncio.gather(
         _pyq_count({"review_status": "eq.rejected", "uploader_name": f"eq.{uploader_name}",
                     "reject_reason": "not.ilike.Duplicate*", **source_filter}),
         _pyq_count({"review_status": "eq.rejected", "uploader_name": f"eq.{uploader_name}",
                     "reject_reason": "ilike.Duplicate*", "created_at": f"gte.{cutoff_iso}", **source_filter}),
         _pyq_count({"review_status": "eq.rejected", "uploader_name": f"eq.{uploader_name}",
                     "reject_reason": "ilike.Duplicate*", "created_at": f"lt.{cutoff_iso}", **source_filter}),
+        _pyq_count({"review_status": "eq.rejected", "uploader_name": f"eq.{uploader_name}",
+                    "reject_reason": f"ilike.{PYQ_MANUAL_DUP_REASON}", "created_at": f"gte.{cutoff_iso}", **source_filter}),
+        _pyq_count({"review_status": "eq.rejected", "uploader_name": f"eq.{uploader_name}",
+                    "reject_reason": f"ilike.{PYQ_MANUAL_DUP_REASON}", "created_at": f"lt.{cutoff_iso}", **source_filter}),
     )
-    return {"rejected_errors": rejected_errors, "duplicates_deducted": duplicates_deducted,
-            "duplicates_free": duplicates_free}
+    return {"rejected_errors": rejected_errors,
+            "duplicates_deducted": max(0, duplicates_deducted_raw - manual_deducted),
+            "duplicates_free": max(0, duplicates_free_raw - manual_free)}
 
-def _pyq_payable_amount(uploaded: int, rejected_errors: int, duplicates_deducted: int) -> dict:
+def _pyq_payable_amount(uploaded: int, rejected_errors: int, duplicates_deducted: int, duplicates_marked: int = 0) -> dict:
     """Shared payable/amount_usd math for both the admin tally and the contractor's own totals --
-    see PYQ_PRICE_USD_PER_Q/PYQ_DUP_DEDUCT_FROM. Free duplicates are not subtracted."""
-    payable = max(0, uploaded - rejected_errors - duplicates_deducted)
+    see PYQ_PRICE_USD_PER_Q/PYQ_DUP_DEDUCT_FROM. Free duplicates are not subtracted.
+    duplicates_marked (pyq_duplicate_log's active-row count, "Mark duplicate" on a pending-review
+    card) is deducted the same way rejected_errors/duplicates_deducted already are -- defaults to
+    0 so every existing 3-argument call site is unaffected."""
+    payable = max(0, uploaded - rejected_errors - duplicates_deducted - duplicates_marked)
     return {"payable": payable, "amount_usd": round(payable * PYQ_PRICE_USD_PER_Q, 2)}
 
 @app.get("/admin/contractor-tally")
@@ -17008,7 +17160,8 @@ async def admin_contractor_tally(_: None = Depends(verify_admin)):
             # separate from the PYQ figures below (mock_exam_columns.sql) -- mock questions are
             # never added to the 5,000 PYQ target and are paid per approved mock question, not
             # per the uploaded-minus-rejected PYQ formula.
-            (uploaded_all, approved, pending, needs_fix, deleted, mock_count, mock_approved), reject_breakdown = await asyncio.gather(
+            (uploaded_all, approved, pending, needs_fix, deleted, mock_count, mock_approved,
+             duplicates_marked), reject_breakdown = await asyncio.gather(
                 asyncio.gather(
                     _pyq_uploaded_total(name),
                     _pyq_count({"review_status": "eq.approved", "uploader_name": f"eq.{name}", "source": "eq.pyq"}),
@@ -17017,6 +17170,7 @@ async def admin_contractor_tally(_: None = Depends(verify_admin)):
                     _pyq_delete_log_count(name),
                     _pyq_count({"uploader_name": f"eq.{name}", "source": "eq.mock"}),
                     _pyq_count({"uploader_name": f"eq.{name}", "source": "eq.mock", "review_status": "eq.approved"}),
+                    _pyq_duplicate_log_count(name),
                 ),
                 _pyq_reject_breakdown(name),
             )
@@ -17028,9 +17182,10 @@ async def admin_contractor_tally(_: None = Depends(verify_admin)):
             return {
                 "uploader_name": name, "uploaded": uploaded, "approved": approved,
                 "pending": pending, "needs_fix": needs_fix, **reject_breakdown,
+                "duplicates_marked": duplicates_marked,
                 "deleted": deleted, "mock_count": mock_count,
                 **_pyq_payable_amount(uploaded, reject_breakdown["rejected_errors"],
-                                       reject_breakdown["duplicates_deducted"]),
+                                       reject_breakdown["duplicates_deducted"], duplicates_marked),
                 "target": PYQ_PAYOUT_TARGET,
                 "mock_approved": mock_approved,
                 "mock_amount_usd": round(mock_approved * PYQ_PRICE_USD_PER_Q, 2),

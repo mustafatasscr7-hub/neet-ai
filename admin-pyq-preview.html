@@ -957,6 +957,7 @@
     const PYQ_REJECT_REASONS = ['Unfixable formatting', 'Wrong or missing options', 'Garbled text', 'Other'];
     let dupRejectOpenIds = new Set(); // duplicate-view cards with the "Reject (duplicate)" note box open
     let dupRejectDrafts = {}; // id -> unsent note text, kept across re-renders
+    let markDupOpenIds = new Set(); // pending-review cards with the "Mark duplicate" confirm box open
 
     // Cross-check panel opened by clicking a card's "Duplicate" pill (/admin/pyq-matches) --
     // card id -> { loading, error, matches: [...], total_matches }. Separate from the
@@ -3178,6 +3179,66 @@
       applyReviewResult([result.updated]);
     }
 
+    // ---------------- Mark duplicate (manual) -- pending-review card ----------------
+    // Lighter-weight alternative to "Reject (duplicate)" below: available right on a normal
+    // pending-review card, for a duplicate an admin spots while reviewing rather than in the
+    // Find Duplicates / Contractor Queue Duplicates views. Hits its own endpoint
+    // (/admin/pyq-mark-duplicate), which rejects with a fixed reason and logs it separately
+    // (pyq_duplicate_log) for the payout table's "Duplicates (marked)" column.
+    function openMarkDup(id) {
+      markDupOpenIds.add(id);
+      renderResults();
+    }
+
+    function closeMarkDup(id) {
+      markDupOpenIds.delete(id);
+      renderResults();
+    }
+
+    async function postMarkDuplicate(id) {
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-mark-duplicate`, {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ ids: [id] })
+        });
+        if (res.status === 401) return { error: 'unauthorized' };
+        if (!res.ok) return { error: await describeHttpError(res) };
+        const data = await res.json();
+        return data.error ? { error: data.error } : { updated: data.updated || [] };
+      } catch (e) {
+        return { error: 'Could not reach server.' };
+      }
+    }
+
+    async function sendMarkDuplicate(id, btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Marking...';
+      const result = await postMarkDuplicate(id);
+      if (result.error === 'unauthorized') return logout();
+      if (result.error) {
+        alert('Mark duplicate failed: ' + result.error);
+        btnEl.disabled = false;
+        btnEl.textContent = 'Confirm';
+        return;
+      }
+      markDupOpenIds.delete(id);
+      if (result.updated.length) applyReviewResult(result.updated);
+      else renderResults();
+    }
+
+    function markDupBoxHtml(q) {
+      if (!markDupOpenIds.has(q.id)) return '';
+      return `
+        <div class="q-note-box">
+          <div style="font-size:12px;color:#999;margin-bottom:4px;">Mark as duplicate? This also rejects it (kept as proof, hidden from students).</div>
+          <div class="q-note-actions">
+            <button type="button" class="q-reject-btn" onclick="sendMarkDuplicate('${q.id}', this)">Confirm</button>
+            <button type="button" class="q-edit-btn" style="margin-left:0" onclick="closeMarkDup('${q.id}')">Cancel</button>
+          </div>
+        </div>`;
+    }
+
     // ---------------- Reject (duplicate) -- Find Duplicates + Contractor Queue Duplicates ----------------
     // Fixed reason ("Duplicate"), optional note, no preset chooser -- reuses the same
     // /admin/pyq-reject endpoint and the same review_status='rejected' + reject_reason record
@@ -3465,7 +3526,7 @@
     // status tiles showed these only while Contractor Queue mode was active, so they live
     // here now instead of being shown twice.
     function contractorTallyRowHtml(r) {
-      const warn = (r.rejected_errors > 0 || r.duplicates_deducted > 0) ? ' style="color:#ef4444;"' : '';
+      const warn = (r.rejected_errors > 0 || r.duplicates_deducted > 0 || r.duplicates_marked > 0) ? ' style="color:#ef4444;"' : '';
       const cc = contractorCountsCache || {};
       const isContractor = r.uploader_name === CONTRACTOR_UPLOADER_NAME;
       return `<tr>
@@ -3477,6 +3538,7 @@
         <td>${r.pending}</td>
         <td${warn}>${r.rejected_errors}</td>
         <td${warn}>${r.duplicates_deducted}</td>
+        <td${warn}>${r.duplicates_marked ?? 0}</td>
         <td>${r.duplicates_free}</td>
         <td>${r.deleted}</td>
         <td class="payable">${r.payable} / ${r.target}</td>
@@ -3510,6 +3572,7 @@
             <th>Approved</th><th>Pending</th>
             <th title="Errors (deducted)">Errors</th>
             <th title="Duplicates (deducted, from 1 Nov)">Duplicates (deducted)</th>
+            <th title="Marked duplicate from a pending-review card (deducted) -- pyq_duplicate_log">Duplicates (marked)</th>
             <th title="Duplicates before 1 Nov (free)">Duplicates (free, pre-Nov)</th>
             <th>Deleted</th><th>Payable</th>
             <th title="Separate from the PYQ payable -- mock-exam questions never count toward the PYQ target">Mock pay</th>
@@ -5130,13 +5193,15 @@
             ${reviewActions && q.review_status === 'rejected' ? `<button class="q-approve-btn" onclick="reviewApprove('${q.id}', this)">Approve</button>` : ''}
             ${reviewActions && q.review_status === 'rejected' ? `<button class="q-approve-btn" onclick="restoreQuestion('${q.id}', this)">Restore</button>` : ''}
             ${reviewActions && q.review_status === 'approved' && q.auto_approved ? `<button class="q-edit-btn" onclick="unapproveQuestion('${q.id}', this)">Unapprove</button>` : ''}
-            ${reviewActions && q.review_status && !noteOpenIds.has(q.id) && !rejectOpenIds.has(q.id) ? `<button class="q-fix-btn" onclick="openNeedsFix('${q.id}')">${(q.review_status === 'rejected' || q.resubmitted_at) ? 'Send back for fix' : 'Needs fix'}</button>` : ''}
-            ${reviewActions && q.review_status !== 'rejected' && !noteOpenIds.has(q.id) && !rejectOpenIds.has(q.id) ? `<button class="q-reject-btn" onclick="openReject('${q.id}')">Reject (error)</button>` : ''}
+            ${reviewActions && q.review_status && !noteOpenIds.has(q.id) && !rejectOpenIds.has(q.id) && !markDupOpenIds.has(q.id) ? `<button class="q-fix-btn" onclick="openNeedsFix('${q.id}')">${(q.review_status === 'rejected' || q.resubmitted_at) ? 'Send back for fix' : 'Needs fix'}</button>` : ''}
+            ${reviewActions && q.review_status !== 'rejected' && !noteOpenIds.has(q.id) && !rejectOpenIds.has(q.id) && !markDupOpenIds.has(q.id) ? `<button class="q-reject-btn" onclick="openReject('${q.id}')">Reject (error)</button>` : ''}
+            ${reviewActions && q.review_status !== 'rejected' && !noteOpenIds.has(q.id) && !rejectOpenIds.has(q.id) && !markDupOpenIds.has(q.id) ? `<button class="q-reject-btn" onclick="openMarkDup('${q.id}')">Mark duplicate</button>` : ''}
             ${dupSelect && q.review_status !== 'rejected' && !dupRejectOpenIds.has(q.id) ? `<button class="q-reject-btn" onclick="openDupReject('${q.id}')">Reject (duplicate)</button>` : ''}
             ${minimalActions || q.review_status === 'rejected' ? '' : `<button class="q-delete-btn" onclick="deleteQuestion('${q.id}', this)">Delete</button>`}
           </div>
           ${reviewActions ? needsFixBoxHtml(q) : ''}
           ${reviewActions ? rejectBoxHtml(q) : ''}
+          ${reviewActions ? markDupBoxHtml(q) : ''}
           ${dupSelect ? dupRejectBoxHtml(q) : ''}
           ${minimalActions ? '' : dupMatchPanelHtml(q.id)}
         </div>`;
