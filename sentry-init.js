@@ -21,6 +21,28 @@
   var DSN = "https://7092525c27d5abde0daaed70a71bc553@o4512124002762752.ingest.de.sentry.io/4512624702586960";
   var API_ORIGIN = "https://neet-ai-production.up.railway.app";
 
+  // Which deploy this page is actually being served from -- the frontend's real-user hosts
+  // first, the two staging hosts next, everything else (other Vercel preview URLs, localhost,
+  // file://) as "preview" so it never gets mixed into either real bucket. Decided once at load
+  // time from the page's own host, independent of which backend API_ORIGIN above happens to
+  // point at.
+  function detectEnvironment() {
+    var host = (window.location && window.location.hostname || "").toLowerCase();
+    if (host === "neet-ai-jet.vercel.app" || host === "neet-ai.com" || host === "www.neet-ai.com") return "production";
+    if (host === "neet-ai-staging.vercel.app" || host === "dev.neet-ai.com") return "staging";
+    return "preview";
+  }
+
+  // Collapses a path segment that's just an id (a UUID, or a plain numeric id) down to ":id" so
+  // /shares/<uuid>/invites and /feedback/<uuid> group as "the same endpoint" regardless of which
+  // row they happened to fail on -- used for the API-failure title/fingerprint below, never for
+  // the raw "endpoint" tag (which keeps the real path so a specific failing request is still
+  // searchable).
+  var ID_SEGMENT_RE = /\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?=\/|$)|\/\d+(?=\/|$)/g;
+  function normalizeEndpoint(endpoint) {
+    return String(endpoint == null ? "" : endpoint).replace(ID_SEGMENT_RE, "/:id");
+  }
+
   // Any field with one of these names is dropped outright wherever it shows up in extra/context/
   // breadcrumb data -- these are exactly the shapes a doubt, an answer or a login field take
   // across this app's own payloads, so no actual chat/account content ever reaches an event even
@@ -86,7 +108,7 @@
     try {
       Sentry.init({
         dsn: DSN,
-        environment: "production",
+        environment: detectEnvironment(),
         release: RELEASE || undefined,
         sendDefaultPii: false,
         tracesSampleRate: 0.05,
@@ -190,17 +212,44 @@
     try { Sentry.captureException(new Error("Sentry test exception (manual trigger via window.__sentryTest())")); } catch (e) {}
   };
 
+  // Read-only access to the two pure helpers above, for automated testing only -- nothing in the
+  // real UI uses this (same convention as admin-pyq-preview.html's own window.__test).
+  window.__sentryTestHelpers = { detectEnvironment: detectEnvironment, normalizeEndpoint: normalizeEndpoint };
+
   // Failed API call: status + endpoint path only, never the response body or the request that
   // caused it. Fired by the fetch wrapper below for every non-2xx response from the API origin,
   // so no page needs its own call site for this.
+  //
+  // 401 (an expired/invalid session -- the app's own refresh/redirect-to-login flow already
+  // handles this, it's expected traffic, not a bug) and 429 (a rate limit, also expected -- the
+  // caller either already shows the student a friendly message or backs off silently) are never
+  // worth an event: capturing every one would bury real failures (5xx, 413, ...) under routine
+  // noise. Still breadcrumbed, so a real error moments later still shows what led up to it.
+  //
+  // Every other status gets a message with a readable title and an explicit fingerprint, both
+  // built from the endpoint with any id segment collapsed to ":id" -- without this, every event
+  // grouped under the SDK's own internal "Gt.withScope" (there is no useful call-site name once
+  // minified) regardless of which endpoint or status actually failed, merging unrelated problems
+  // into one unreadable issue.
   window.__sentryCaptureApiError = function (endpoint, status) {
     if (!HAS_SENTRY) return;
+    if (status === 401 || status === 429) {
+      try {
+        Sentry.addBreadcrumb({
+          category: "api", level: "info", message: "API call skipped (status " + status + ")",
+          data: { endpoint: normalizeEndpoint(endpoint), status: String(status) },
+        });
+      } catch (e) {}
+      return;
+    }
     try {
+      var normalized = normalizeEndpoint(endpoint);
       Sentry.withScope(function (scope) {
         scope.setTag("endpoint", endpoint);
         scope.setTag("status", String(status));
         scope.setLevel("warning");
-        Sentry.captureMessage("API call failed: " + endpoint);
+        scope.setFingerprint(["api-call-failed", normalized, String(status)]);
+        Sentry.captureMessage("API call failed: " + normalized + " " + status);
       });
     } catch (e) {}
   };

@@ -1470,8 +1470,14 @@
        pasted-in picture", same family as .chat-img-unavailable below. */
     .ncert-figure-group { margin: 8px 0; display: flex; flex-direction: column; gap: 8px; }
     .ncert-figure-block { background: #fff; border: 1px solid rgba(0,0,0,0.08); border-radius: 10px; padding: 8px; }
-    .ncert-figure-img { display: block; width: 100%; height: auto; border-radius: 6px; cursor: zoom-in; }
-    .ncert-figure-caption { margin-top: 5px; font-size: 11.5px; color: #6b6b6b; line-height: 1.4; }
+    /* Natural size, never upscaled -- width/height left auto (no 100%/fixed box) so a small
+       stored image never stretches past its own real pixel size, only ever capped down on
+       whichever axis would otherwise overflow the card or run too tall. Same shape as the
+       existing answer-diagram image (buildDiagramImage's max-width:100%/max-height, no explicit
+       width/height) -- this is that same "Claude's own look" applied to a figure's own box. */
+    .ncert-figure-img { display: block; width: auto; height: auto; max-width: 100%; max-height: 280px; object-fit: contain; margin: 0 auto; border-radius: 6px; cursor: zoom-in; }
+    @media (max-width: 620px) { .ncert-figure-img { max-height: 220px; } }
+    .ncert-figure-caption { margin-top: 5px; font-size: 11.5px; color: #6b6b6b; line-height: 1.4; text-align: center; }
     /* Same shape as .chat-img-unavailable (a student's own attachment gone missing) -- here the
        figure's own caption fills the box instead of a generic "not available" string, since it's
        always known up front and is more useful than nothing. */
@@ -2165,6 +2171,14 @@
        case), a single flex child centers identically with or without these, so this is a no-op
        change for every retry that isn't reading a PDF/image. */
     .inline-regen-spinner { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 16px 0; }
+    /* buildUnansweredAiRow's own calm line + Retry for a reopened chat whose last question never
+       got an answer -- no spinner, no avatar, same minimal text-button look as the PDF upload
+       chip's own Retry (.chat-pdf-chip-retry) rather than a new visual language. */
+    .unanswered-notice { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 2px 0 4px; }
+    .unanswered-notice-text { font-size: 13px; color: rgba(255,255,255,0.45); }
+    .unanswered-retry-btn { background: transparent; border: none; color: #4f8ef7; font-size: 13px; font-weight: 600; padding: 0; cursor: pointer; }
+    .unanswered-retry-btn:hover { text-decoration: underline; }
+    body.light-mode .unanswered-notice-text { color: rgba(0,0,0,0.45) !important; }
     .version-nav { display: flex; align-items: center; gap: 2px; color: #777; user-select: none; }
     .version-nav-btn { background: transparent; border: none; color: #777; cursor: pointer; width: 18px; height: 18px; display: flex; align-items: center; justify-content: center; border-radius: 4px; font-size: 13px; line-height: 1; padding: 0; transition: background 0.15s ease, color 0.15s ease; }
     .version-nav-btn:hover:not(:disabled) { background: #1a1a1a; color: #ccc; }
@@ -3057,6 +3071,17 @@
     let conversations = [];
     let currentConversation = [];
     let currentId = null;
+    // Bumped every time chatWindow's "what's currently shown" state actually changes -- a new
+    // empty chat, a different chat opened, the open chat deleted elsewhere, or a reload/bfcache
+    // resync (see showWelcome/loadConversation/loadConversationFromSupabase, the only three
+    // places that do). Anything async that still wants to touch chatWindow for a PARTICULAR view
+    // once it resumes after an await (a stream in flight, the remote-update poll) snapshots this
+    // at the moment it starts and compares again right before writing to the DOM; a mismatch
+    // means the view has since moved on, so it skips the write instead of rendering stale content
+    // into whatever's on screen now -- the actual bug behind "welcome screen + an old answer both
+    // visible at once" (New Chat clicked mid-stream, or clicked while a slow remote-update fetch
+    // for the chat just left was still in flight).
+    let chatViewToken = 0;
     // Long-chat load perf (2026-11-01): a saved chat's full `messages` array already sits in
     // memory (fetched in bulk for the whole sidebar at login -- there's no per-chat paged
     // endpoint to call), but building a DOM row for every single one of possibly thousands of
@@ -3079,6 +3104,11 @@
     let pendingSidebarSave = null;
     let isLoggedIn = false;
     let userPlan = 'free'; // kept in sync by refreshUsageBanner() whenever it re-fetches user_plan
+    // The plan's end date (IST calendar date, "YYYY-MM-DD"), from GET /plan/status -- kept in
+    // sync alongside userPlan by the same refreshUsageBanner() call. null until that first fetch
+    // resolves (guest, or before the first load completes), or when the plan has no end date.
+    // Used only for Settings > Plan's "Active until <date>" line.
+    let planExpiresOn = null;
     // The plan's real PDF attachment limits (max_mb/max_pages), from server.py's own PDF_LIMITS --
     // never hardcoded here. Kept in sync by refreshUsageBanner() alongside userPlan; null until its
     // first real fetch resolves, so addPdfFile's own check below simply skips the plan-limit check
@@ -3782,6 +3812,30 @@ let selectedImages = [];
       return t('chat', 'fileLimitNoticeSize').replace('{size}', localizeNum(maxMb));
     }
 
+    // ---------------- /chat 413 message ----------------
+    // Picks the one friendly, translated message for a /chat 413 that isn't the PDF-plan-limit
+    // case (streamAIResponse handles that one separately, via pdfLimitNoticeLine above, since it
+    // also has to undo the optimistic user row). Distinguished by which fields the backend's own
+    // detail object actually carries -- see server.py's validate_doubt_length/validate_pdf_limits
+    // (the "unreadable" branch)/validate_image_limits/_send_413, each of which raises this same
+    // status with a different detail shape. Checked in this order since request_too_large and the
+    // PDF-plan-limit case both carry max_mb.
+    function chat413ErrorMessage(detail) {
+      detail = detail || {};
+      if (detail.max_chars !== undefined) {
+        return t('chat', 'doubtTooLong')
+          .replace('{length}', localizeNum(detail.length ?? ''))
+          .replace('{max}', localizeNum(detail.max_chars ?? ''));
+      }
+      // detail.message is the server's own (English-only) text -- shown directly here once, but
+      // never translated for a Hindi-language student. A dedicated, translated key instead, same
+      // as every other case here.
+      if (detail.unreadable) return t('chat', 'pdfUnreadable');
+      if (detail.max_images !== undefined) return t('chat', 'imageLimitReached').replace('{max}', localizeNum(detail.max_images ?? ''));
+      if (detail.request_too_large) return t('chat', 'fileTooLarge').replace('{size}', localizeNum(detail.max_file_mb ?? detail.max_mb ?? ''));
+      return t('chat', 'genericErrorRetry');
+    }
+
     // Short, specific reason line for the error chip (see kickOffPdfUpload/buildPdfCardEl) --
     // same "always exactly one reason, named plainly" spirit as pdfLimitNoticeLine just above.
     // 'network' is the one reason common enough to deserve its own localized string (a dropped
@@ -3994,8 +4048,12 @@ let selectedImages = [];
       const path = fig && fig.path ? String(fig.path) : '';
       if (!path) return '';
       const safeCaption = escapeHtml(fig.caption ? String(fig.caption) : '');
+      // this.alt (not a second string literal baked into the onclick attribute) is what the
+      // overlay gets as its caption -- the browser hands back the already-entity-decoded plain
+      // text, so a caption containing a quote/apostrophe (common in biology terms) can never
+      // break out of the onclick attribute the way concatenating it into the JS source here would.
       return `<div class="ncert-figure-block">` +
-        `<img class="ncert-figure-img" data-ncert-figure-path="${escapeHtml(path)}" alt="${safeCaption}" loading="lazy" onclick="if(this.src) showImageLightbox(this.src)">` +
+        `<img class="ncert-figure-img" data-ncert-figure-path="${escapeHtml(path)}" alt="${safeCaption}" loading="lazy" onclick="if(this.src) showImageLightbox(this.src, this.alt)">` +
         (safeCaption ? `<div class="ncert-figure-caption">${safeCaption}</div>` : '') +
         `</div>`;
     }
@@ -6679,6 +6737,7 @@ let selectedImages = [];
               saveBtn.disabled = false;
               return;
             }
+            invalidateContextCache(session.access_token);
             saveBtn.textContent = 'Saved';
             saveBtn.style.borderColor = '#4ade80';
             saveBtn.style.color = '#4ade80';
@@ -7027,11 +7086,15 @@ let selectedImages = [];
       document.addEventListener('keydown', _diagramModalEscHandler);
     }
 
-    // Lightbox for a student's own submitted image attachment (as opposed to showDiagramModal
-    // above, which is for matched NCERT diagrams and carries a title/report-button/caption this
-    // doesn't need). Deliberately minimal -- just the image, full-size, with all three standard
-    // close paths. Escape only closes while this specific lightbox is open: the listener is
-    // added on open and removed on close rather than left as a permanent global handler.
+    // Full-size overlay -- today only reached by tapping/clicking an NCERT figure (a student's
+    // own submitted image attachment now opens the pdf side panel instead, see openImagePanel).
+    // Deliberately minimal -- the image, an optional caption underneath (passed in, never read
+    // off the DOM -- see renderNcertFigureHtml's own comment on why that's the safe way to carry
+    // a caption through an inline onclick), and a close button -- with all three standard close
+    // paths (button tap, Escape, backdrop tap/click) working identically on touch and mouse,
+    // since every one of them is a plain 'click'/'keydown' listener, nothing hover-dependent.
+    // Escape only closes while this specific lightbox is open: the listener is added on open and
+    // removed on close rather than left as a permanent global handler.
     function _imageLightboxEscHandler(e) {
       if (e.key === 'Escape') closeImageLightbox();
     }
@@ -7042,23 +7105,31 @@ let selectedImages = [];
       document.removeEventListener('keydown', _imageLightboxEscHandler);
     }
 
-    function showImageLightbox(src) {
+    function showImageLightbox(src, caption) {
       closeImageLightbox();
 
       const modal = document.createElement('div');
       modal.id = 'image-lightbox';
-      modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.85);z-index:1100;display:flex;align-items:center;justify-content:center;cursor:zoom-out;';
+      modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.85);z-index:1100;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;cursor:zoom-out;padding:16px;box-sizing:border-box;';
       modal.onclick = function(e) { if (e.target === modal) closeImageLightbox(); };
 
       const img = document.createElement('img');
       img.src = src;
-      img.style.cssText = 'max-width:90vw;max-height:88vh;border-radius:10px;box-shadow:0 8px 40px rgba(0,0,0,0.5);cursor:default;';
+      img.style.cssText = `max-width:90vw;max-height:${caption ? '78vh' : '88vh'};border-radius:10px;box-shadow:0 8px 40px rgba(0,0,0,0.5);cursor:default;`;
       img.onclick = function(e) { e.stopPropagation(); };
       modal.appendChild(img);
 
+      if (caption) {
+        const captionEl = document.createElement('div');
+        captionEl.textContent = caption;
+        captionEl.style.cssText = 'color:#ccc;font-size:13px;text-align:center;max-width:90vw;cursor:default;';
+        captionEl.onclick = function(e) { e.stopPropagation(); };
+        modal.appendChild(captionEl);
+      }
+
       const closeBtn = document.createElement('button');
       closeBtn.textContent = '✕';
-      closeBtn.setAttribute('aria-label', 'Close');
+      closeBtn.setAttribute('aria-label', t('chat', 'imageLightboxClose'));
       closeBtn.style.cssText = 'position:fixed;top:20px;right:24px;background:rgba(30,30,46,0.85);border:none;color:#fff;font-size:20px;width:40px;height:40px;border-radius:50%;cursor:pointer;display:flex;align-items:center;justify-content:center;z-index:1101;';
       closeBtn.onclick = closeImageLightbox;
       modal.appendChild(closeBtn);
@@ -8203,10 +8274,11 @@ let selectedImages = [];
       return actions;
     }
 
-    // Actions row for a transient failed-request bubble (see showErrorBubble) and for the
-    // "last message has no answer yet" reload case (see renderMessageRange) -- Retry only, never
-    // Copy/thumbs/Share/version-nav, since there is no real answer underneath either to act on.
-    // Matches Claude.ai's own failed-message treatment: one error state, one way out.
+    // Actions row for a transient failed-request bubble (see showErrorBubble) -- Retry only,
+    // never Copy/thumbs/Share/version-nav, since there is no real answer underneath to act on.
+    // Matches Claude.ai's own failed-message treatment: one error state, one way out. (A reopened
+    // chat whose last question never got an answer gets its own, friendlier treatment instead --
+    // see buildUnansweredAiRow below -- this stays scoped to a genuine request failure.)
     function buildRetryOnlyActionsDiv(timeStr) {
       const actions = document.createElement('div');
       actions.className = 'message-actions';
@@ -8217,6 +8289,39 @@ let selectedImages = [];
         </button>
       `;
       return actions;
+    }
+
+    // "This answer didn't finish." -- built for a reopened chat (renderMessageRange) or a
+    // freshly-clicked Retry on the student's own last message (retryUserMessage) when the
+    // question that follows was never answered: a dropped stream, a closed tab mid-request. No
+    // avatar, no spinner, no Copy/thumbs/Share/time -- there's no real answer here for any of
+    // those to act on, just a calm line and one clear way out, closer to Claude.ai's own
+    // unfinished-response treatment than the old bare empty-bubble-plus-icon row this replaces.
+    // Still builds a real (empty, never shown) .message-bubble.ai inside the row: Retry's own
+    // performAnswerRetry/ensureAiRow write into row.querySelector('.message-bubble') once clicked,
+    // exactly like retrying a real answer -- see performAnswerRetry's own removal of
+    // .unanswered-notice right where it starts dimming that same bubble.
+    function buildUnansweredAiRow(aiIndex) {
+      const row = document.createElement('div');
+      row.className = 'message-row ai';
+      row.dataset.msgIndex = aiIndex;
+      const contentWrapper = document.createElement('div');
+      contentWrapper.className = 'message-content ai';
+      contentWrapper.style.flexDirection = 'column';
+      const bubble = document.createElement('div');
+      bubble.className = 'message-bubble ai';
+      bubble.innerHTML = '<div class="bubble-text"></div>';
+      const notice = document.createElement('div');
+      notice.className = 'unanswered-notice';
+      notice.innerHTML = `
+        <span class="unanswered-notice-text">${t('chat', 'answerDidntFinish')}</span>
+        <button type="button" class="unanswered-retry-btn" onclick="retryMessage(this)">${t('chat', 'retry')}</button>
+      `;
+      contentWrapper.appendChild(bubble);
+      contentWrapper.appendChild(notice);
+      row.appendChild(contentWrapper);
+      chatWindow.appendChild(row);
+      return row;
     }
 
     // Single entry point for every "this /chat attempt failed" UI state (a non-2xx response, a
@@ -8355,6 +8460,31 @@ let selectedImages = [];
           bubble.innerHTML = '<div class="bubble-text"></div>';
           renderClarifyUI(bubble, bubble.querySelector('.bubble-text'), clarifyInfo, userQuestion || '');
           contentWrapper.appendChild(bubble);
+          if (avatar) row.appendChild(avatar);
+          row.appendChild(contentWrapper);
+          if (beforeNode) { chatWindow.insertBefore(row, beforeNode); } else { chatWindow.appendChild(row); scrollBottom(); }
+          return bubble;
+        }
+
+        // A dropped/cut-off stream that DID manage to save some real partial text before it
+        // failed (see streamAIResponse's own saveUnfinishedAnswer) -- shown with the SAME "This
+        // answer didn't finish." notice + Retry a gap-only unanswered question already gets
+        // (buildUnansweredAiRow), but with the partial text itself still visible above it,
+        // instead of silently discarding whatever the student already saw stream in. Same
+        // .bubble-text wrapper as every other 'ai' shape here, no metaHtml/diagram/PYQ buttons,
+        // no normal actions row -- there is no complete answer here for any of those to act on.
+        if (msgObj && msgObj.unfinished) {
+          bubble.innerHTML = '<div class="bubble-text">' + parseWithMath(text) + '</div>';
+          contentWrapper.appendChild(bubble);
+          if (!SHARE_MODE) {
+            const notice = document.createElement('div');
+            notice.className = 'unanswered-notice';
+            notice.innerHTML = `
+              <span class="unanswered-notice-text">${t('chat', 'answerDidntFinish')}</span>
+              <button type="button" class="unanswered-retry-btn" onclick="retryMessage(this)">${t('chat', 'retry')}</button>
+            `;
+            contentWrapper.appendChild(notice);
+          }
           if (avatar) row.appendChild(avatar);
           row.appendChild(contentWrapper);
           if (beforeNode) { chatWindow.insertBefore(row, beforeNode); } else { chatWindow.appendChild(row); scrollBottom(); }
@@ -8937,9 +9067,9 @@ function plainTextFromMarkdown(text) {
     // keyed off the user row instead of the answer row. If this user message is the newest one and
     // has no answer yet (nothing was ever attempted, or the only attempt failed and left no
     // currentConversation entry -- see showErrorBubble's "never writes to currentConversation" for
-    // why), there is no existing ai row to find: synthesize the same empty Retry-only row
-    // renderMessageRange already builds for a reload that ended on an unanswered user message, then
-    // regenerate into that, which is equivalent to a fresh generate.
+    // why), there is no existing ai row to find: synthesize the same "didn't finish" row
+    // (buildUnansweredAiRow) renderMessageRange already builds for a reload that ended on an
+    // unanswered user message, then regenerate into that, which is equivalent to a fresh generate.
     async function retryUserMessage(btn) {
       if (isStreaming || retryInProgress) return;
       const row = btn.closest('.message-row');
@@ -8950,10 +9080,7 @@ function plainTextFromMarkdown(text) {
       try {
         let aiRow = chatWindow.querySelector(`.message-row.ai[data-msg-index="${aiIndex}"]`);
         if (!aiRow) {
-          const bubble = addMessageRow('ai', '', undefined, aiIndex);
-          aiRow = bubble.closest('.message-row');
-          const oldActions = aiRow.querySelector('.message-actions');
-          if (oldActions) oldActions.replaceWith(buildRetryOnlyActionsDiv(''));
+          aiRow = buildUnansweredAiRow(aiIndex);
         }
         await performAnswerRetry(aiRow, aiIndex);
       } finally {
@@ -8981,6 +9108,15 @@ function plainTextFromMarkdown(text) {
       // real network re-fetch after a reload) so there's immediate feedback either way.
       const bubble = row.querySelector('.message-bubble');
       bubble.classList.add('regenerating');
+      // buildUnansweredAiRow's "This answer didn't finish." notice only applies to a question
+      // that's never been answered -- the moment this retry starts, that stops being true, so it
+      // comes off right here, before streamAIResponse adds its own inline spinner to this same
+      // bubble. Left in place, the notice + its own Retry button would sit on screen next to that
+      // spinner -- two conflicting "what's happening" signals at once, which is the exact look
+      // this whole feature exists to avoid. A no-op for a real answer's retry, which never has
+      // this element.
+      const unansweredNotice = row.querySelector('.unanswered-notice');
+      if (unansweredNotice) unansweredNotice.remove();
 
       // Previously dropped .images/.pdf entirely -- userMsg only ever carries a Storage URL,
       // never the bytes a real vision call needs, so a naive resend here would silently fall
@@ -9089,6 +9225,54 @@ function plainTextFromMarkdown(text) {
       if (session && conv && conv.supabaseId) {
         await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', session.user.id);
       }
+    }
+
+    // A dropped/cut-off stream (client disconnect, provider error after some real content, a
+    // deliberate Stop click) that DID manage to produce some real text before failing -- called
+    // from streamAIResponse's own catch block and from its mid-stream server-error-marker check,
+    // so the student never loses what they already watched stream in. Saved as an honest
+    // "unfinished" message (see addMessageRow's own msgObj.unfinished branch for how this
+    // renders, on this reload and every later one) rather than the generic transient error
+    // bubble showErrorBubble shows for a FAILURE WITH NOTHING REAL IN IT, which is never saved at
+    // all.
+    //
+    // Never overwrites a REAL, complete prior answer still sitting at this index: a failed retry
+    // of an already-good answer must leave that answer fully intact (the exact same principle
+    // showErrorBubble's own `if (retryTarget && currentConversation[aiIndex]) return;` guard
+    // already protects for the plain-error case) -- only a brand-new slot, or one that was
+    // already unfinished itself, is ever written here. The new partial text is simply discarded
+    // in that one case, same as showErrorBubble already discards its own error text there.
+    function saveUnfinishedAnswer(aiIndex, partialText, retryTarget) {
+      const existing = currentConversation[aiIndex];
+      if (existing && !existing.unfinished) return;
+      currentConversation[aiIndex] = { role: 'ai', text: partialText, time: new Date().toISOString(), unfinished: true };
+      const row = retryTarget ? retryTarget.row : chatWindow.querySelector(`.message-row.ai[data-msg-index="${aiIndex}"]`);
+      if (!row) {
+        // Nothing ever got far enough to render a row at all (shouldn't happen when
+        // partialText is non-empty, since that text can only exist by having streamed through
+        // the same loop that creates the row -- defensive, never throw over it either way).
+        persistConversationSilently();
+        return;
+      }
+      const bubble = row.querySelector('.message-bubble');
+      if (bubble) bubble.innerHTML = '<div class="bubble-text">' + parseWithMath(partialText) + '</div>';
+      const contentWrapper = row.querySelector('.message-content');
+      if (contentWrapper) {
+        // A retry's own actions row (Copy/Retry/Share/thumbs) belonged to the version this
+        // attempt was trying to replace -- none of those apply to an incomplete fragment.
+        const oldActions = contentWrapper.querySelector('.message-actions');
+        if (oldActions) oldActions.remove();
+        if (!contentWrapper.querySelector('.unanswered-notice')) {
+          const notice = document.createElement('div');
+          notice.className = 'unanswered-notice';
+          notice.innerHTML = `
+            <span class="unanswered-notice-text">${t('chat', 'answerDidntFinish')}</span>
+            <button type="button" class="unanswered-retry-btn" onclick="retryMessage(this)">${t('chat', 'retry')}</button>
+          `;
+          contentWrapper.appendChild(notice);
+        }
+      }
+      persistConversationSilently();
     }
 
     function editMessage(btn) {
@@ -10986,18 +11170,18 @@ function plainTextFromMarkdown(text) {
       // A /chat failure is never saved to currentConversation (see showErrorBubble) -- if the
       // page gets reloaded (or a different chat opened and back) right after one, or after a tab
       // closed mid-request, the student's own question is the last thing actually persisted, with
-      // no answer ever written. Previously this just rendered as a bare, dead-looking user bubble
-      // with no indication anything needs to happen; Claude's own chat offers Retry here instead.
-      // Guarded to the tail-render call only (beforeNode null, ending at the real array end) --
-      // loadOlderMessages prepends older history with a real anchor and never reaches this message.
-      // Never in SHARE_MODE: a shared snapshot has no live chat behind it for its (possibly
-      // anonymous) viewer to retry, same reasoning as every other action this view already hides.
+      // no answer ever written. Shows the calm "This answer didn't finish." notice + Retry
+      // (buildUnansweredAiRow) instead of leaving a bare, dead-looking user bubble with no
+      // indication anything needs to happen, or (the previous version of this fix) an empty AI
+      // bubble with just a lone Retry icon and no explanation -- no spinner either way, since
+      // nothing is actually generating right now. Guarded to the tail-render call only
+      // (beforeNode null, ending at the real array end) -- loadOlderMessages prepends older
+      // history with a real anchor and never reaches this message. Never in SHARE_MODE: a shared
+      // snapshot has no live chat behind it for its (possibly anonymous) viewer to retry, same
+      // reasoning as every other action this view already hides.
       if (!SHARE_MODE && !beforeNode && endIndexExclusive === messages.length && messages.length > 0 &&
           messages[messages.length - 1].role === 'user') {
-        const bubble = addMessageRow('ai', '', undefined, messages.length);
-        const row = bubble.closest('.message-row');
-        const oldActions = row.querySelector('.message-actions');
-        if (oldActions) oldActions.replaceWith(buildRetryOnlyActionsDiv(''));
+        buildUnansweredAiRow(messages.length);
       }
     }
 
@@ -11026,6 +11210,7 @@ function plainTextFromMarkdown(text) {
     }
 
     function loadConversationFromSupabase(chat) {
+      chatViewToken++;
       closeSharePopover();
       chatWindow.innerHTML = '';
       inputArea.style.display = 'block';
@@ -11046,6 +11231,7 @@ function plainTextFromMarkdown(text) {
     function loadConversation(id) {
       const conv = conversations.find(c => c.id === id || c.supabaseId === id);
       if (!conv) return;
+      chatViewToken++;
       closeSharePopover();
       chatWindow.innerHTML = '';
       resetFilesHeaderBtnForChat();
@@ -11064,6 +11250,7 @@ function plainTextFromMarkdown(text) {
     }
 
     function showWelcome() {
+      chatViewToken++;
       closeSharePopover();
       chatWindow.innerHTML = '';
       oldestRenderedIndex = null;
@@ -11109,6 +11296,25 @@ function plainTextFromMarkdown(text) {
       lastSeenOpenChatUpdatedAt = null;
       document.querySelectorAll('.history-item').forEach(i => i.classList.remove('active'));
       showWelcome();
+    });
+
+    // Safari (and some other browsers) can restore this whole page from the back-forward cache
+    // on Back/Forward instead of reloading it -- JS execution resumes exactly where it was
+    // frozen, including whatever chatWindow happened to show at that instant and any fetch that
+    // was still in flight (see requestViewToken's own comment on streamAIResponse/
+    // applyRemoteMessagesUpdate for why a response landing after the resume is already safely
+    // ignored). This re-asserts the view chat state (currentId/currentConversation, both still
+    // intact across the freeze) actually calls for, and bumps chatViewToken again so anything
+    // still pending from before the freeze is treated as stale rather than trusted.
+    window.addEventListener('pageshow', function(e) {
+      if (!e.persisted || SHARE_MODE) return;
+      if (currentId && conversations.some(c => c.id === currentId || c.supabaseId === currentId)) {
+        loadConversation(currentId);
+      } else {
+        currentConversation = [];
+        currentId = null;
+        showWelcome();
+      }
     });
 
     document.getElementById('longChatNudgeNewChat').addEventListener('click', function(e) {
@@ -11301,6 +11507,18 @@ function plainTextFromMarkdown(text) {
       if (upgradePlanItem) upgradePlanItem.style.display = isMax ? 'none' : 'flex';
     }
 
+    // dateStr is a "YYYY-MM-DD" IST calendar date from GET /plan/status (expires_on) -- parsed at
+    // noon UTC, same "won't roll to the adjacent day" guard formatTodoDueDate's own "T00:00:00"
+    // parse relies on for a local timezone close to UTC; noon gives this one slack in every real
+    // timezone, which a bare local-midnight parse would need for a timezone west of UTC. Used
+    // only by Settings > Plan's "Active until <date>" line.
+    function formatPlanDate(dateStr) {
+      const d = new Date(dateStr + 'T12:00:00Z');
+      if (isNaN(d.getTime())) return dateStr;
+      const locale = getLang() === 'hi' ? 'hi-IN' : 'en-IN';
+      return localizeNum(d.toLocaleDateString(locale, { day: 'numeric', month: 'short', year: 'numeric' }));
+    }
+
     // In-memory only, deliberately not localStorage/sessionStorage -- "dismissible per session"
     // per spec means it stays hidden for the rest of THIS page load once closed, but must come
     // back on the next real page load (a fresh reload re-runs this whole script from scratch,
@@ -11330,6 +11548,7 @@ function plainTextFromMarkdown(text) {
         // No account, so no RLS-scoped row to read directly -- ask the server, which knows the
         // real connecting IP (the only identity a guest has here). A guest can never be pro.
         userPlan = 'free';
+        planExpiresOn = null;
         applyProUIState();
         try {
           const res = await fetch(`${API_BASE}/guest-usage-status`);
@@ -11342,8 +11561,21 @@ function plainTextFromMarkdown(text) {
         return;
       }
 
-      const { data: planRow } = await client.from('user_plan').select('plan').eq('user_id', session.user.id).single();
-      userPlan = (planRow && planRow.plan) || 'free';
+      // GET /plan/status replaces a direct `user_plan` read: it returns the EFFECTIVE plan (a
+      // paid plan past its plan_expires_at comes back "free" here, computed server-side so this
+      // client never reimplements the IST end-of-day boundary), plus expires_on for Settings >
+      // Plan's "Active until <date>" line -- one read of the same row either way.
+      try {
+        const planRes = await fetch(`${API_BASE}/plan/status`, {
+          headers: { 'Authorization': `Bearer ${session.access_token}` }
+        });
+        const planData = await planRes.json();
+        userPlan = planData.plan || 'free';
+        planExpiresOn = planData.expires_on || null;
+      } catch (e) {
+        userPlan = 'free';
+        planExpiresOn = null;
+      }
       applyProUIState();
       if (userPlan === 'pro' || userPlan === 'max') {
         // Real, enforced, midnight-IST-anchored cap for both -- reuses /usage/summary (already
@@ -11781,10 +12013,20 @@ function plainTextFromMarkdown(text) {
       // still searches on the actual topic rather than the wrapper instruction around it.
       const pyqSearchText = options.pyqSearchText || questionText;
       const retryTarget = options.retryTarget || null;
+      // Snapshotted once, synchronously, before this request's first await -- everything below
+      // reads/writes THESE, never the live currentConversation/currentId/chatViewToken globals,
+      // so a request that outlives its own chat view (New Chat clicked mid-stream, or the student
+      // switches to a different chat while this one is still generating) keeps saving the answer
+      // into the conversation it actually belongs to instead of corrupting whatever is live by
+      // the time it finishes -- and requestViewToken (checked in ensureAiRow) is what keeps a
+      // stale answer from ever rendering into chatWindow once it no longer reflects that view.
+      const requestConversation = currentConversation;
+      const requestChatId = currentId;
+      const requestViewToken = chatViewToken;
       // Declared up here (not down where it's first used inside the try block below) so the
       // catch block at the bottom of this function can reach it too, for the same reason the
       // !response.ok branch needs it -- see the addMessageRow(..., aiIndex) comment down there.
-      const aiIndex = retryTarget ? retryTarget.aiIndex : currentConversation.length;
+      const aiIndex = retryTarget ? retryTarget.aiIndex : requestConversation.length;
       isStreaming = true;
       // sendMessage() disables sendBtn for its own pre-stream upload window (see sendInProgress)
       // -- once real streaming actually starts, the button becomes the Stop control and must be
@@ -11792,6 +12034,10 @@ function plainTextFromMarkdown(text) {
       sendBtn.disabled = false;
       sfbSync(); // the session feedback strip never stays up while an answer streams
       let replyReceived = false;
+      // Declared here, not where it's first assigned inside the try block below, so the catch
+      // block at the bottom of this function can still read whatever had actually streamed in
+      // before a disconnect/provider failure/Stop -- see saveUnfinishedAnswer.
+      let fullText = '';
       document.getElementById('sendIcon').style.display = 'none';
       document.getElementById('stopIcon').style.display = 'block';
 
@@ -11871,7 +12117,7 @@ function plainTextFromMarkdown(text) {
         // window this turn, and what the current running summary already is.
         //
         // historyLen = number of messages strictly before the question being asked right now --
-        // works identically for both a fresh send (aiIndex is currentConversation.length, AFTER
+        // works identically for both a fresh send (aiIndex is requestConversation.length, AFTER
         // the new user message has already been pushed, so the question sits at aiIndex-1) and a
         // retry (aiIndex is the EXISTING ai message's index, with its own question at aiIndex-1
         // too) -- same formula, no separate branches needed.
@@ -11882,25 +12128,25 @@ function plainTextFromMarkdown(text) {
         // [historyLen-6, historyLen-5] -- only meaningful once historyLen>=6 (k>=3), matching
         // exactly when the server's own _TEXT_HISTORY_MAX_TURNS window first starts dropping
         // anything.
-        const droppedQ = historyLen >= 6 ? (currentConversation[historyLen - 6]?.text || '') : '';
-        const droppedA = historyLen >= 6 ? (currentConversation[historyLen - 5]?.text || '') : '';
+        const droppedQ = historyLen >= 6 ? (requestConversation[historyLen - 6]?.text || '') : '';
+        const droppedA = historyLen >= 6 ? (requestConversation[historyLen - 5]?.text || '') : '';
         // Most recent ai message (before the current question) that already carries an updated
         // summary -- scanning backward stops at the first hit, normally within a couple of
         // messages. Empty string if the window has never overflowed yet in this conversation.
         let runningSummary = '';
         for (let idx = historyLen - 1; idx >= 0; idx--) {
-          const m = currentConversation[idx];
+          const m = requestConversation[idx];
           if (m && m.role === 'ai' && m.runningSummary) { runningSummary = m.runningSummary; break; }
         }
         // Every PDF still active anywhere in this chat, not just the last couple of exchanges the
         // sliding `history` above carries -- see server.py's ChatPdfHistoryEntry for why a PDF
         // attached several exchanges back must still reach the model on every later turn, not
-        // just the 4-message window. currentConversation[historyLen] is THIS turn's own question
+        // just the 4-message window. requestConversation[historyLen] is THIS turn's own question
         // (true for a fresh send, a Retry and an Edit alike -- see streamAIResponse's own
         // aiIndex/historyLen comment above), excluded here since its own PDF, if any, travels
         // separately via options.pdf/pdf_name/pdf_ref below, as raw bytes.
-        const currentTurnMsg = currentConversation[historyLen];
-        const pdfHistory = currentConversation
+        const currentTurnMsg = requestConversation[historyLen];
+        const pdfHistory = requestConversation
           .filter((m, i) => i !== historyLen && m.role === 'user' && !!m.pdf)
           .map(m => ({
             ref: m.pdf, name: m.pdfName || '',
@@ -11917,7 +12163,7 @@ function plainTextFromMarkdown(text) {
         // PDFs had this history mechanism. m.images holds this turn's own fresh references (an
         // array, since several images per message are already supported) once persistence
         // resolves -- see sendMessage's own comment on userMsgObj.images.
-        const imageHistory = currentConversation
+        const imageHistory = requestConversation
           .filter((m, i) => i !== historyLen && m.role === 'user' && m.images && m.images.length)
           .flatMap(m => m.images.map(ref => ({ ref })));
         const requestBody = {
@@ -11927,7 +12173,7 @@ function plainTextFromMarkdown(text) {
           // and the image/PDF path was already capped identically via _MEDIA_HISTORY_MAX_TURNS),
           // so this is purely to avoid sending an ever-growing, mostly-discarded payload over the
           // wire as a session gets longer -- not a second source of truth for the actual limit.
-          history: currentConversation.slice(0, -1).slice(-4),
+          history: requestConversation.slice(0, -1).slice(-4),
           answer_style: localStorage.getItem('answerStyle') || 'detailed',
           // Only a real display name, never the phone/email/'Student' fallback .profile-name
           // itself shows when none is set -- the server also guards against this independently
@@ -12022,30 +12268,7 @@ function plainTextFromMarkdown(text) {
               if (!retryTarget) revertOptimisticUserMessage(aiIndex - 1, options.pendingRevertText);
               showFileLimitNotice([pdfLimitNoticeLine(!!detail.exceeds_size, !!detail.exceeds_pages, detail.max_mb, detail.max_pages)]);
             } else {
-              // The remaining things that can still share this status code, distinguished by
-              // which fields the backend's own detail object actually carries (checked in this
-              // order since request_too_large and the PDF-plan-limit case above both carry
-              // max_mb):
-              //   1. a too-long doubt (max_chars)
-              //   2. a corrupted/password-protected PDF fitz couldn't even open (unreadable) --
-              //      previously fell through to the plan-limit case and showed a garbled
-              //      "exceeds your plan's limit ( MB /  pages)" instead of the real reason
-              //   3. the raw request-body cap itself, hit before any plan check ever ran
-              //      (request_too_large) -- previously the same garbled message as above, since a
-              //      bare string detail has no .max_mb/.max_pages to read
-              let msg;
-              if (detail.max_chars !== undefined) {
-                msg = t('chat', 'doubtTooLong')
-                  .replace('{length}', localizeNum(detail.length ?? ''))
-                  .replace('{max}', localizeNum(detail.max_chars ?? ''));
-              } else if (detail.unreadable) {
-                msg = detail.message || t('chat', 'genericErrorRetry');
-              } else if (detail.request_too_large) {
-                msg = t('chat', 'fileTooLarge').replace('{size}', localizeNum(detail.max_file_mb ?? detail.max_mb ?? ''));
-              } else {
-                msg = t('chat', 'genericErrorRetry');
-              }
-              showErrorBubble(msg, aiIndex, retryTarget);
+              showErrorBubble(chat413ErrorMessage(detail), aiIndex, retryTarget);
             }
           } else {
             showErrorBubble(t('chat', 'genericErrorRetry'), aiIndex, retryTarget);
@@ -12125,14 +12348,20 @@ function plainTextFromMarkdown(text) {
           aiRow.className = 'message-row ai';
           aiRow.dataset.msgIndex = aiIndex;
           aiRow.innerHTML = '<div class="avatar ai"><img src="/assets/logo.svg" alt="NEET-AI" width="32" height="32" /></div><div class="message-content ai"><div class="message-bubble ai"><div class="bubble-text"></div></div></div>';
-          chatWindow.appendChild(aiRow);
+          // Only actually joins the visible chatWindow while requestViewToken is still current --
+          // a stale stream (view moved on to New Chat, a different chat, delete, etc. -- see
+          // requestViewToken's own comment above) still gets a real aiRow/bubble/textArea here so
+          // every render call below keeps working exactly as before, it just never appears on
+          // screen: the fix for a leftover answer rendering into the welcome screen (or into
+          // whatever chat replaced this one).
+          if (requestViewToken === chatViewToken) chatWindow.appendChild(aiRow);
           bubble = aiRow.querySelector('.message-bubble.ai');
           textArea = aiRow.querySelector('.bubble-text');
         }
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
-        let fullText = '';
+        fullText = ''; // re-assigns the function-scoped variable declared above the try block
         let lastRenderTime = 0;
         const RENDER_THROTTLE_MS = 100;
 
@@ -12203,17 +12432,17 @@ function plainTextFromMarkdown(text) {
         // OUTPUT_CAPPED_MARKER_PREFIX) -- same out-of-band trailer mechanism as RSUM/NCSEC/
         // PDFINFO above, but with no payload: its mere presence in the buffer is the whole
         // signal. Used only to show a muted notice in the rendered bubble; never added to
-        // fullText, so it never reaches what actually gets saved to currentConversation/Supabase.
+        // fullText, so it never reaches what actually gets saved to requestConversation/Supabase.
         function decodeOutputCappedMarker() {
           return /\u0000CAPPED\u0000/.test(runningSummaryMarkerBuffer);
         }
-        // Writes a refreshed uri/expiry onto every message in currentConversation whose own .pdf
+        // Writes a refreshed uri/expiry onto every message in requestConversation whose own .pdf
         // ref matches -- mutates the SAME objects the next client.from('chats').update(...) call
         // already persists verbatim, so this needs no save of its own; it just has to run before
         // that call, which every branch below already does (right after this is decoded).
         function applyPdfFileInfoUpdates(fileInfo) {
           if (!fileInfo) return;
-          for (const msg of currentConversation) {
+          for (const msg of requestConversation) {
             const info = msg && msg.pdf && fileInfo[msg.pdf];
             if (info) { msg.pdfGeminiUri = info.uri || undefined; msg.pdfGeminiExpiry = info.expiry || undefined; }
           }
@@ -12533,7 +12762,7 @@ function plainTextFromMarkdown(text) {
         const newNcertSectionsQuotes = inRunningSummaryMarker ? decodeNcertSectionsMarker() : null;
         const answerWasCapped = inRunningSummaryMarker ? decodeOutputCappedMarker() : false;
         // Applied here, before any of the persistence branches below -- every one of them ends
-        // in a client.from('chats').update({ messages: currentConversation }) that must already
+        // in a client.from('chats').update({ messages: requestConversation }) that must already
         // see these refreshed uri/expiry values on whichever message(s) they belong to.
         if (inRunningSummaryMarker) applyPdfFileInfoUpdates(decodePdfFileInfoMarker());
         removeTypingRow(); // safety net -- covers a done-with-no-value edge case (empty response)
@@ -12552,11 +12781,11 @@ function plainTextFromMarkdown(text) {
             // slot outright rather than appending to versions -- and since clarify turns never
             // get an actions row, any stale Retry/version-nav row from the answer it replaced
             // must go with it (nothing left that's retriable in place here).
-            currentConversation[aiIndex] = { role: 'ai', text: fullText, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined };
+            requestConversation[aiIndex] = { role: 'ai', text: fullText, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined };
             const oldActions = aiRow.querySelector('.message-actions');
             if (oldActions) oldActions.remove();
           } else {
-            currentConversation.push({ role: 'ai', text: fullText, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined });
+            requestConversation.push({ role: 'ai', text: fullText, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined });
           }
 
           if (pendingSidebarSave) {
@@ -12564,12 +12793,12 @@ function plainTextFromMarkdown(text) {
             pendingSidebarSave = null;
           }
 
-          const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
-          if (conv) conv.messages = currentConversation;
+          const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
+          if (conv) conv.messages = requestConversation;
 
           const { data: { session: sessionAfter } } = await client.auth.getSession();
           if (sessionAfter && conv && conv.supabaseId) {
-            await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
+            await client.from('chats').update({ messages: requestConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
           }
           refreshUsageBanner();
         } else if (isPlannerTask || isPlannerUpgrade) {
@@ -12594,16 +12823,16 @@ function plainTextFromMarkdown(text) {
           textArea.innerHTML = parseWithMath(reply);
 
           const hasCard = isPlannerTask && !!title; // fails safe to a plain reply if TITLE was somehow empty/missing
-          const msgIndex = retryTarget ? aiIndex : currentConversation.length;
+          const msgIndex = retryTarget ? aiIndex : requestConversation.length;
           const aiMsg = { role: 'ai', text: reply, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined };
           if (hasCard) aiMsg.plannerCard = { title, due, status: 'pending' };
           if (isPlannerUpgrade) aiMsg.plannerUpgrade = true;
           if (retryTarget) {
-            currentConversation[aiIndex] = aiMsg;
+            requestConversation[aiIndex] = aiMsg;
             const oldActions = aiRow.querySelector('.message-actions');
             if (oldActions) oldActions.remove();
           } else {
-            currentConversation.push(aiMsg);
+            requestConversation.push(aiMsg);
           }
 
           if (hasCard) renderPlannerTaskCard(bubble, textArea, msgIndex, title, due, 'pending');
@@ -12614,12 +12843,12 @@ function plainTextFromMarkdown(text) {
             pendingSidebarSave = null;
           }
 
-          const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
-          if (conv) conv.messages = currentConversation;
+          const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
+          if (conv) conv.messages = requestConversation;
 
           const { data: { session: sessionAfter } } = await client.auth.getSession();
           if (sessionAfter && conv && conv.supabaseId) {
-            await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
+            await client.from('chats').update({ messages: requestConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
           }
           refreshUsageBanner();
         } else if (isPlannerAutoAdd) {
@@ -12632,7 +12861,7 @@ function plainTextFromMarkdown(text) {
           const dueMatch = fullText.match(/^\s*DUE:\s*(.*)$/im);
           const title = titleMatch ? titleMatch[1].trim() : '';
           const due = dueMatch ? (dueMatch[1].trim() || null) : null;
-          const msgIndex = retryTarget ? aiIndex : currentConversation.length;
+          const msgIndex = retryTarget ? aiIndex : requestConversation.length;
           let aiMsg;
           if (!title) {
             const fallback = t('chat', 'emptyReplyFallback');
@@ -12655,11 +12884,11 @@ function plainTextFromMarkdown(text) {
             }
           }
           if (retryTarget) {
-            currentConversation[aiIndex] = aiMsg;
+            requestConversation[aiIndex] = aiMsg;
             const oldActions = aiRow.querySelector('.message-actions');
             if (oldActions) oldActions.remove();
           } else {
-            currentConversation.push(aiMsg);
+            requestConversation.push(aiMsg);
           }
 
           if (pendingSidebarSave) {
@@ -12667,12 +12896,12 @@ function plainTextFromMarkdown(text) {
             pendingSidebarSave = null;
           }
 
-          const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
-          if (conv) conv.messages = currentConversation;
+          const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
+          if (conv) conv.messages = requestConversation;
 
           const { data: { session: sessionAfter } } = await client.auth.getSession();
           if (sessionAfter && conv && conv.supabaseId) {
-            await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
+            await client.from('chats').update({ messages: requestConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
           }
           refreshUsageBanner();
         } else if (isPlannerMulti) {
@@ -12693,15 +12922,15 @@ function plainTextFromMarkdown(text) {
           textArea.innerHTML = parseWithMath(reply);
 
           const hasCard = tasks.length > 0;
-          const msgIndex = retryTarget ? aiIndex : currentConversation.length;
+          const msgIndex = retryTarget ? aiIndex : requestConversation.length;
           const aiMsg = { role: 'ai', text: reply, time: new Date().toISOString(), runningSummary: newRunningSummary || undefined };
           if (hasCard) aiMsg.plannerMulti = { tasks, truncated };
           if (retryTarget) {
-            currentConversation[aiIndex] = aiMsg;
+            requestConversation[aiIndex] = aiMsg;
             const oldActions = aiRow.querySelector('.message-actions');
             if (oldActions) oldActions.remove();
           } else {
-            currentConversation.push(aiMsg);
+            requestConversation.push(aiMsg);
           }
 
           if (hasCard) renderPlannerMultiCard(textArea, tasks, msgIndex);
@@ -12711,23 +12940,40 @@ function plainTextFromMarkdown(text) {
             pendingSidebarSave = null;
           }
 
-          const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
-          if (conv) conv.messages = currentConversation;
+          const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
+          if (conv) conv.messages = requestConversation;
 
           const { data: { session: sessionAfter } } = await client.auth.getSession();
           if (sessionAfter && conv && conv.supabaseId) {
-            await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
+            await client.from('chats').update({ messages: requestConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
           }
           refreshUsageBanner();
         } else {
 
-        const { isError: streamIsError, text: streamErrorText } = stripStreamErrorMarker(fullText);
-        if (streamIsError) {
-          // server.py's friendly-error marker (STREAM_ERROR_MARKER) -- this turn failed, so show
-          // the message like a plain AI reply but treat it as a dead end: no metaHtml/diagram/PYQ
-          // buttons, no alternate-method lookup, and never saved to currentConversation/Supabase,
-          // so a reload or retry never replays a stale error as if it were the real answer.
-          textArea.innerHTML = parseWithMath(streamErrorText);
+        // indexOf, not just stripStreamErrorMarker's own leading-prefix check: a provider
+        // failure AFTER the primary already streamed some real answer text lands the SAME
+        // STREAM_ERROR_MARKER chunk further into fullText, not at its very start (server.py's
+        // outer catch-all yields it as one more chunk in the same successful HTTP response,
+        // it's never a separate failed request) -- see stream_response's own "Dropped-answer
+        // billing" comment for why that's a real, reachable shape, not just a fetch exception.
+        const errorMarkerIdx = fullText.indexOf(STREAM_ERROR_MARKER);
+        if (errorMarkerIdx === 0) {
+          // server.py's friendly-error marker (STREAM_ERROR_MARKER) -- this turn failed before
+          // producing anything real at all, so show the message like a plain AI reply but treat
+          // it as a dead end: no metaHtml/diagram/PYQ buttons, no alternate-method lookup, and
+          // never saved to requestConversation/Supabase, so a reload or retry never replays a
+          // stale error as if it were the real answer.
+          textArea.innerHTML = parseWithMath(fullText.slice(STREAM_ERROR_MARKER.length));
+          refreshUsageBanner();
+        } else if (errorMarkerIdx > 0) {
+          // Real content DID stream before the error -- same "keep what the student already
+          // saw" treatment as streamAIResponse's own catch block, not the dead-end case above.
+          const partialText = fullText.slice(0, errorMarkerIdx).trim();
+          if (partialText) {
+            saveUnfinishedAnswer(aiIndex, partialText, retryTarget);
+          } else {
+            textArea.innerHTML = parseWithMath(fullText.slice(errorMarkerIdx + STREAM_ERROR_MARKER.length));
+          }
           refreshUsageBanner();
         } else {
 
@@ -12737,7 +12983,7 @@ function plainTextFromMarkdown(text) {
         // off-topic input) -- fullText ends up genuinely empty after all the stripping above,
         // which would otherwise render as a silent, blank bubble despite the request having
         // technically succeeded. Replacing fullText itself (not just what's shown this one time)
-        // means the fallback is also what gets saved to currentConversation/Supabase, so a
+        // means the fallback is also what gets saved to requestConversation/Supabase, so a
         // reload shows the same honest fallback instead of blank again -- consistent with every
         // other render path rather than a render-time-only patch.
         if (!fullText.trim()) {
@@ -12794,10 +13040,14 @@ function plainTextFromMarkdown(text) {
         let aiMsg;
         if (retryTarget) {
           // Same message, new version -- append to its history rather than pushing a second,
-          // separate currentConversation entry (which is what used to make retry look like a
+          // separate requestConversation entry (which is what used to make retry look like a
           // stacked duplicate instead of a version of the original answer).
-          aiMsg = currentConversation[aiIndex];
-          if (aiMsg) {
+          aiMsg = requestConversation[aiIndex];
+          // !aiMsg.unfinished excludes a saveUnfinishedAnswer fragment from ever being treated
+          // as a real prior version -- it's debris from a failed attempt, not something worth
+          // letting the student switch back to via the version-nav arrows, so this retry starts
+          // fresh in the `else` branch below exactly the way a brand-new message would.
+          if (aiMsg && !aiMsg.unfinished) {
             ensureVersions(aiMsg);
             aiMsg.versions.push(newVersion);
             aiMsg.activeVersionIndex = aiMsg.versions.length - 1;
@@ -12812,7 +13062,7 @@ function plainTextFromMarkdown(text) {
             // of what the first attempt was.
             aiMsg.fileSummary = isFileSummary || undefined;
           } else {
-            // currentConversation[aiIndex] was never actually written -- happens when retrying a
+            // requestConversation[aiIndex] was never actually written -- happens when retrying a
             // response that failed/errored before it got recorded (its row still exists and is
             // now retriable, see the addMessageRow(..., aiIndex) fix above, but there's no real
             // prior version to append to). ensureVersions(undefined) used to throw here, silently
@@ -12821,7 +13071,7 @@ function plainTextFromMarkdown(text) {
             // successfully. Starting fresh as the first version is exactly what the non-retry
             // branch below already does for a brand-new message -- there's nothing to version.
             aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString(), fileSummary: isFileSummary || undefined };
-            currentConversation[aiIndex] = aiMsg;
+            requestConversation[aiIndex] = aiMsg;
           }
           // The existing actions row (copy/retry/share/version-nav) already lives in
           // .message-content from this row's original generation -- replace it in place with
@@ -12836,7 +13086,7 @@ function plainTextFromMarkdown(text) {
           oldActions.replaceWith(buildActionsDiv('ai', keepTimeStr, aiMsg));
         } else {
           aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString(), fileSummary: isFileSummary || undefined };
-          currentConversation.push(aiMsg);
+          requestConversation.push(aiMsg);
           aiRow.querySelector('.message-content').appendChild(buildActionsDiv('ai', aiTimeStr, aiMsg));
         }
 
@@ -12868,7 +13118,7 @@ function plainTextFromMarkdown(text) {
         if (newRunningSummary) aiMsg.runningSummary = newRunningSummary;
 
         // Wait for the sidebar save (title generation + the initial insert that assigns
-        // conv.supabaseId and the real currentId) to actually finish before relying on either --
+        // conv.supabaseId and the real requestChatId) to actually finish before relying on either --
         // see pendingSidebarSave's own comment for why this doesn't just await it eagerly instead
         // and why skipping this wait is a real, confirmed bug (an answer finishing faster than
         // title generation silently dropped the entire AI message, not just its diagram).
@@ -12877,12 +13127,12 @@ function plainTextFromMarkdown(text) {
           pendingSidebarSave = null;
         }
 
-        const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
-        if (conv) conv.messages = currentConversation;
+        const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
+        if (conv) conv.messages = requestConversation;
 
         const { data: { session: sessionAfter } } = await client.auth.getSession();
         if (sessionAfter && conv && conv.supabaseId) {
-          await client.from('chats').update({ messages: currentConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
+          await client.from('chats').update({ messages: requestConversation }).eq('id', conv.supabaseId).eq('user_id', sessionAfter.user.id);
         }
         refreshUsageBanner();
         }
@@ -12891,7 +13141,16 @@ function plainTextFromMarkdown(text) {
 
       } catch (error) {
         removeTypingRow();
-        if (error.name !== 'AbortError') {
+        // Whatever real text had already streamed in before this failure (a disconnect, a
+        // provider error after some chunks, or a deliberate Stop click -- AbortError included,
+        // same reasoning Claude.ai's own Stop follows: it keeps what was written, it never
+        // discards it) is worth keeping either way. stripStreamErrorMarker also covers the one
+        // case where the very thing that arrived right before the exception was itself a
+        // server-side friendly-error chunk with nothing real before it.
+        const partialText = stripStreamErrorMarker(fullText || '').text.trim();
+        if (partialText) {
+          saveUnfinishedAnswer(aiIndex, partialText, retryTarget);
+        } else if (error.name !== 'AbortError') {
           showErrorBubble(t('chat', 'genericErrorRetry'), aiIndex, retryTarget);
         }
       }
@@ -13022,24 +13281,33 @@ function plainTextFromMarkdown(text) {
     // rendered and this is a harmless no-op (just re-confirms the baseline).
     async function applyRemoteMessagesUpdate() {
       if (!currentId) return;
+      // Snapshotted before the first await, same reasoning as streamAIResponse's own
+      // requestConversation/requestChatId/requestViewToken -- re-checked against the live
+      // chatViewToken after each await below, so a response that arrives after the student has
+      // already left this chat (New Chat, a different chat, delete -- anything that bumps the
+      // token) is ignored instead of rendering into/overwriting whatever replaced it.
+      const requestChatId = currentId;
+      const requestViewToken = chatViewToken;
       try {
         const { data: { session } } = await client.auth.getSession();
         if (!session) return;
+        if (chatViewToken !== requestViewToken) return;
         const { data: row, error } = await client.from('chats').select('messages, title, updated_at')
-          .eq('id', currentId).eq('user_id', session.user.id).single();
+          .eq('id', requestChatId).eq('user_id', session.user.id).single();
         if (error || !row) return;
+        if (chatViewToken !== requestViewToken) return;
         const freshMessages = row.messages || [];
         if (freshMessages.length > currentConversation.length) {
           renderMessageRange(freshMessages, currentConversation.length, freshMessages.length, null);
           if (!userScrolled) scrollBottom();
         }
         currentConversation = freshMessages;
-        const conv = conversations.find(c => c.id === currentId || c.supabaseId === currentId);
+        const conv = conversations.find(c => c.id === requestChatId || c.supabaseId === requestChatId);
         if (conv) {
           conv.messages = freshMessages;
           if (row.title && row.title !== conv.title) {
             conv.title = row.title;
-            const span = document.querySelector('#conv-' + currentId + ' .item-title');
+            const span = document.querySelector('#conv-' + requestChatId + ' .item-title');
             if (span) span.textContent = displayableTitle(row.title);
             updateHeaderTitle(row.title);
           }
@@ -13360,6 +13628,16 @@ function plainTextFromMarkdown(text) {
     let shareListLastFetchedAt = 0;
     let shareListFetchPromise = null;
     const SHARE_CACHE_REFRESH_MIN_MS = 8000; // collapses hover+focus+chat-switch firing close together into one request
+    // Set on a failed GET /shares (a 429 above all, but any non-ok status) -- blocks the next
+    // attempt until this time, growing on repeated failures and reset on the next success. Fixes
+    // a real incident (Sentry: one account hit /shares' 429 nineteen times over ~13 minutes):
+    // shareListLastFetchedAt above only ever moves on SUCCESS, so a failure before the first
+    // success left shareListEverLoaded false forever, and the "already fresh enough" throttle
+    // (which only applies once shareListEverLoaded is true) never engaged -- every hover/focus/
+    // chat-switch in between kept firing a brand new request with no backoff at all.
+    let shareListRetryNotBeforeMs = 0;
+    let shareListBackoffMs = 0;
+    const SHARE_LIST_MAX_BACKOFF_MS = 5 * 60 * 1000;
 
     function getShareCacheEntry(chatId) {
       return chatId ? shareStatusCache.get(chatId) || null : null;
@@ -13390,23 +13668,43 @@ function plainTextFromMarkdown(text) {
       shareListLastFetchedAt = Date.now();
     }
 
-    // Deduplicated and throttled: concurrent callers (hover, focus, a chat switch, all firing
-    // close together) share one in-flight request, and a request that just succeeded is good
-    // enough for SHARE_CACHE_REFRESH_MIN_MS rather than firing another immediately. The very
-    // first call always goes through regardless of `force` -- shareListEverLoaded is false then,
-    // which is exactly the one case nothing has ever been fetched to be "fresh enough" yet.
+    // Deduplicated, throttled, and backed off on failure: concurrent callers (hover, focus, a
+    // chat switch, all firing close together) share one in-flight request; a request that just
+    // succeeded is good enough for SHARE_CACHE_REFRESH_MIN_MS rather than firing another
+    // immediately; and a request that just FAILED (a 429 above all) is never retried before
+    // shareListRetryNotBeforeMs, not even by `force` -- a server-imposed backoff must win over
+    // "but this caller really wants fresh data right now". The very first call always goes
+    // through regardless of `force` -- shareListEverLoaded is false then, which is exactly the
+    // one case nothing has ever been fetched to be "fresh enough" yet.
     async function refreshShareList(force) {
       if (shareListFetchPromise) return shareListFetchPromise;
+      if (Date.now() < shareListRetryNotBeforeMs) return;
       if (!force && shareListEverLoaded && Date.now() - shareListLastFetchedAt < SHARE_CACHE_REFRESH_MIN_MS) return;
       const { data: { session } } = await client.auth.getSession();
       if (!session) return;
       shareListFetchPromise = (async () => {
         try {
           const res = await fetch(`${API_BASE}/shares`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
-          if (!res.ok) return;
+          if (!res.ok) {
+            // Honor Retry-After if the server ever sends one; otherwise back off on our own,
+            // doubling on each consecutive failure (capped) so repeated 429s can't turn into a
+            // tight retry loop even under sustained hover/focus/chat-switch activity.
+            const retryAfterSec = parseInt(res.headers.get('Retry-After') || '', 10);
+            shareListBackoffMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? retryAfterSec * 1000
+              : Math.min(Math.max(shareListBackoffMs * 2, SHARE_CACHE_REFRESH_MIN_MS * 2), SHARE_LIST_MAX_BACKOFF_MS);
+            shareListRetryNotBeforeMs = Date.now() + shareListBackoffMs;
+            return;
+          }
           const data = await res.json().catch(() => ({}));
           applyShareListToCache(data.shares || []);
-        } catch (e) { if (window.__sentryCaptureHandled) window.__sentryCaptureHandled(e, 'share_list'); /* best effort -- the cache just stays whatever it already was */ }
+          shareListBackoffMs = 0;
+          shareListRetryNotBeforeMs = 0;
+        } catch (e) {
+          shareListBackoffMs = Math.min(Math.max(shareListBackoffMs * 2, SHARE_CACHE_REFRESH_MIN_MS * 2), SHARE_LIST_MAX_BACKOFF_MS);
+          shareListRetryNotBeforeMs = Date.now() + shareListBackoffMs;
+          if (window.__sentryCaptureHandled) window.__sentryCaptureHandled(e, 'share_list'); /* best effort -- the cache just stays whatever it already was */
+        }
         finally { shareListFetchPromise = null; }
       })();
       return shareListFetchPromise;
@@ -15675,9 +15973,16 @@ function plainTextFromMarkdown(text) {
       if (!session) return;
       try {
         const res = await fetch(`${API_BASE}/shares`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
+        if (document.getElementById('sharedLinksContainer') !== container) return; // settings tab changed mid-fetch
+        if (!res.ok) {
+          // A failed load (a 429 above all) used to fall through to "No shared chats yet" --
+          // true-looking but wrong, since it never actually confirmed that. Same friendly,
+          // never-scary wording the Share popover itself already uses for this.
+          container.innerHTML = `<div style="font-size:13px;color:#555;padding:16px 0;">${escapeHtml(shareDialogErrorText(res.status))}</div>`;
+          return;
+        }
         const data = await res.json().catch(() => ({}));
         const shares = data.shares || [];
-        if (document.getElementById('sharedLinksContainer') !== container) return; // settings tab changed mid-fetch
 
         if (shares.length === 0) {
           container.innerHTML = `<div style="font-size:13px;color:#555;padding:16px 0;">No shared chats yet</div>`;
@@ -16023,12 +16328,28 @@ function plainTextFromMarkdown(text) {
       renderShareFooterBar(data, session);
     }
 
+    // A student who signed up by email with no profile fields ever set (no user_metadata at
+    // all, or an empty one) used to crash this page: `user.user_metadata.full_name` assumed
+    // user_metadata itself always exists, which Supabase does not guarantee -- confirmed on a
+    // real staging account created this way ("Cannot read properties of undefined (reading
+    // 'full_name')"). Falls back to the part of the email before the @ (a more presentable
+    // "name" than the raw address) when there's no full_name, then the phone number, then the
+    // word "Student" -- same fallback order both call sites below already used, just safe, with
+    // the email branch a little more presentable.
+    function safeDisplayName(user) {
+      if (!user) return 'Student';
+      const fullName = user.user_metadata && user.user_metadata.full_name;
+      if (fullName) return fullName;
+      if (user.email) return user.email.split('@')[0] || user.email;
+      return user.phone || 'Student';
+    }
+
     async function initShareMode(session) {
       document.body.classList.add('share-mode');
       if (session) {
         const user = session.user;
         if (window.__sentrySetUser) window.__sentrySetUser(user.id);
-        const name = user.user_metadata.full_name || user.email || user.phone || 'Student';
+        const name = safeDisplayName(user);
         document.querySelector('.profile-name').textContent = name;
         document.querySelector('.profile-avatar').textContent = name[0].toUpperCase();
         document.querySelector('.profile-plan').textContent = 'Free';
@@ -16109,7 +16430,7 @@ function plainTextFromMarkdown(text) {
         startChatSync(user.id);
         syncSettingsFromServer(session);
         scheduleShareListPrefetch();
-        const name = user.user_metadata.full_name || user.email || user.phone || 'Student';
+        const name = safeDisplayName(user);
         const initial = name[0].toUpperCase();
         document.querySelector('.profile-name').textContent = name;
         // Phone-only accounts (OTP login, no email on file) have no user.email at all -- leave
@@ -16623,20 +16944,27 @@ function openSettings() {
       } else if (section === 'plan') {
         const pro = isPro();
         const isMax = userPlan === 'max';
+        // Plain text, not data-i18n -- this line needs the student's own end date substituted
+        // in, which data-i18n's plain key->textContent swap can't do. No end date (null
+        // planExpiresOn) shows nothing extra here, same as a plan that's never had one.
+        const activeUntilHtml = (pro && planExpiresOn)
+          ? `<div style="font-size:12px;color:#555;margin-bottom:20px;">${escapeHtml(t('chat', 'planActiveUntil').replace('{date}', formatPlanDate(planExpiresOn)))}</div>`
+          : '';
         content.innerHTML = `
           <h2 style="font-size:18px;font-weight:700;color:#fff;margin-bottom:24px;" data-i18n="chat.settingsPlan">Plan</h2>
           <div style="background:#111;border:1px solid #1e1e1e;border-radius:12px;padding:24px;margin-bottom:16px;">
             <div style="font-size:13px;color:#555;margin-bottom:4px;" data-i18n="chat.currentPlan">Current Plan</div>
             ${isMax ? `
             <div style="font-size:22px;font-weight:700;color:#fff;margin-bottom:8px;" data-i18n="chat.maxPlan">Max Plan</div>
-            <div style="font-size:13px;color:#666;margin-bottom:20px;" data-i18n="chat.maxPlanDesc">Truly unlimited · Every feature</div>
+            <div style="font-size:13px;color:#666;margin-bottom:${activeUntilHtml ? '4px' : '20px'};" data-i18n="chat.maxPlanDesc">Truly unlimited · Every feature</div>
             ` : pro ? `
             <div style="font-size:22px;font-weight:700;color:#fff;margin-bottom:8px;" data-i18n="chat.proPlan">Pro Plan</div>
-            <div style="font-size:13px;color:#666;margin-bottom:20px;" data-i18n="chat.proPlanDesc">Generous daily usage · All 3 subjects unlocked</div>
+            <div style="font-size:13px;color:#666;margin-bottom:${activeUntilHtml ? '4px' : '20px'};" data-i18n="chat.proPlanDesc">Generous daily usage · All 3 subjects unlocked</div>
             ` : `
             <div style="font-size:22px;font-weight:700;color:#fff;margin-bottom:8px;" data-i18n="chat.free">Free</div>
             <div style="font-size:13px;color:#666;margin-bottom:20px;" data-i18n="chat.freePlanDesc">Limited daily doubts · Basic access</div>
             `}
+            ${activeUntilHtml}
             <button onclick="window.open('/pricing.html','_blank')" style="background:${pro ? 'transparent' : '#4f8ef7'};border:${pro ? '1px solid #2a2a2a' : 'none'};color:${pro ? '#ececec' : 'white'};padding:10px 24px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;font-family:Inter,sans-serif;" data-i18n="${isMax ? 'chat.viewPlans' : pro ? 'chat.upgradeToMaxShort' : 'chat.upgradeToProShort'}">${isMax ? 'View Plans' : pro ? 'Upgrade to Max' : 'Upgrade to Pro'}</button>
           </div>
           ${isMax ? '' : '<div style="font-size:12px;color:#333;text-align:center;" data-i18n="chat.razorpayNote">Payments powered by Razorpay · Launching soon</div>'}
@@ -17034,7 +17362,9 @@ function openSettings() {
         showEmailLinkPanel();
         return;
       }
-      const { error } = await client.auth.resetPasswordForEmail(session.user.email);
+      const { error } = await client.auth.resetPasswordForEmail(session.user.email, {
+        redirectTo: window.location.origin + '/reset-password.html'
+      });
       if (error) { alert('Error: ' + error.message); return; }
       alert('Password reset email sent!');
     }

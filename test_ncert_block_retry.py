@@ -245,14 +245,19 @@ class FakePostClient:
 
 def test_log_event_includes_retry_fields():
     print("\n8. _log_ncert_sections_event logs retried/retry_latency_ms in the chunk")
+    # _log_ncert_sections_event now enqueues (see server.py's _analytics_enqueue/batching
+    # comment) instead of POSTing immediately -- flushing is what actually sends the bulk-insert
+    # POST, whose body is a LIST of rows (even for just one).
     saved = server.async_client
+    server._analytics_queue.clear()
     fake = FakePostClient()
     server.async_client = fake
     try:
         asyncio.run(server._log_ncert_sections_event("en", [1], [], [], 120, 540, retried=True, retry_latency_ms=310))
+        asyncio.run(server._analytics_flush_once())
     finally:
         server.async_client = saved
-    chunk = fake.captured["chunks"][0]
+    chunk = fake.captured[0]["chunks"][0]
     check("version tagged sections", chunk["version"] == "sections", chunk)
     check("retried=True logged", chunk["retried"] is True, chunk)
     check("retry_latency_ms logged", chunk["retry_latency_ms"] == 310, chunk)
@@ -260,9 +265,10 @@ def test_log_event_includes_retry_fields():
     server.async_client = fake2
     try:
         asyncio.run(server._log_ncert_sections_event("en", [1], [{"quote": "x" * 10, "citation": "c"}], [], 100, 200))
+        asyncio.run(server._analytics_flush_once())
     finally:
         server.async_client = saved
-    chunk2 = fake2.captured["chunks"][0]
+    chunk2 = fake2.captured[0]["chunks"][0]
     check("retried defaults to False", chunk2["retried"] is False, chunk2)
     check("retry_latency_ms defaults to 0", chunk2["retry_latency_ms"] == 0, chunk2)
 

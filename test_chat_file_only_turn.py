@@ -118,7 +118,7 @@ def test_file_only_turn_prompt_shape():
     print("\n# B: a fresh PDF with no text gets the describe-and-ask instruction, never the MCQ answer-first rule")
     captured = {}
 
-    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip):
+    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip, charge_sink=None):
         captured["system"] = full_system
         captured["user_message"] = user_message
         yield f"{server.FILE_SUMMARY_MARKER}\n\nThis is a 27-page NEET practice PDF with many repeated MCQs.\nWhat would you like to do?"
@@ -149,7 +149,7 @@ def test_file_only_turn_never_cached():
     print("\n# C: a file-only-turn reply never reaches _answer_cache_store")
     store_calls = []
 
-    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip):
+    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip, charge_sink=None):
         yield f"{server.FILE_SUMMARY_MARKER}\n\nA short practice set.\nWhat would you like to do?"
 
     async def fake_store(cache_key, answer, language, answer_style):
@@ -181,7 +181,7 @@ def test_file_only_turn_skips_ncert_search():
         search_calls.append(a)
         return [], [], 0.0, {}
 
-    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip):
+    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip, charge_sink=None):
         yield f"{server.FILE_SUMMARY_MARKER}\n\nA short practice set.\nWhat would you like to do?"
 
     saved = patch_server(
@@ -205,7 +205,7 @@ def test_normal_media_turn_with_text_unaffected():
     print("\n# E: a normal PDF turn WITH a real question is completely unaffected")
     captured = {}
 
-    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip):
+    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip, charge_sink=None):
         captured["system"] = full_system
         yield "VISUAL_INTENT: no\n\nNEET Importance: 3/5\n\n**Correct option: A) Mitochondria**\n- explanation"
 
@@ -232,7 +232,7 @@ def test_pdf_question_handling_context_present_on_ordinary_pdf_turn():
     print("\n# F: the quote-the-question / batch-solve instruction reaches an ordinary PDF turn's system prompt")
     captured = {}
 
-    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip):
+    async def fake_gemini_media(media_parts, doubt_type, media_files, full_system, user_message, user_id, ip, charge_sink=None):
         captured["system"] = full_system
         yield "VISUAL_INTENT: no\n\nNEET Importance: 3/5\n\n**Correct option: A) Mitochondria**\n- explanation"
 

@@ -200,16 +200,206 @@ def test_math_only_options_reconstructed_in_order():
               "0.14" not in q9_texts[3] and "inductance" not in q9_texts[3], detail=f"{q9_texts[3]!r}")
 
 
+def _span(text, size, x, y):
+    return {"text": text, "size": size, "origin": (x, y)}
+
+
+def test_subscript_notation_preserved_alongside_superscript():
+    """Part of the 2026-12-31 PDF-extraction regression investigation: _reconstruct_line_text
+    only ever detected a RAISED small span (superscript) and silently flattened a LOWERED one
+    (subscript) with no trace it was ever subscripted -- confirmed via get_text("dict") on a
+    synthetic test page (see the PDF-extraction regression report). Builds the span dicts
+    directly (the exact shape fitz's get_text("dict") returns) rather than via a real PDF, so
+    this doesn't depend on any particular PyMuPDF text-layout behavior -- just the function's own
+    size/position thresholds."""
+    print("\n=== Subscripts preserved alongside superscripts in _reconstruct_line_text ===")
+    line = {"spans": [
+        _span("R", 10, 0, 100),
+        _span("0", 8, 5, 103),       # subscript: smaller, LOWER on the page (larger y)
+        _span(" and ", 10, 8, 100),
+        _span("10", 10, 20, 100),
+        _span("24", 8, 28, 96),      # superscript: smaller, RAISED (smaller y)
+    ]}
+    out = ppv._reconstruct_line_text(line)
+    check("subscript wrapped in _{...}", "R_{0}" in out, detail=out)
+    check("superscript still wrapped in ^{...} (not broken by the new subscript branch)", "10^{24}" in out, detail=out)
+    check("exact combined output", out == "R_{0} and 10^{24}", detail=out)
+
+    print("=== A direct super-to-sub transition (no normal text between) closes/reopens cleanly ===")
+    line2 = {"spans": [
+        _span("x", 10, 0, 100),
+        _span("2", 8, 5, 96),   # superscript
+        _span("3", 8, 8, 103),  # subscript, immediately after, no normal-size span between
+        _span("y", 10, 12, 100),
+    ]}
+    out2 = ppv._reconstruct_line_text(line2)
+    check("super-then-sub transition produces x^{2}_{3}y", out2 == "x^{2}_{3}y", detail=out2)
+
+
+def test_looks_like_solution_leak():
+    """Part of the same fix: a worked-solution/explanation/answer-key paragraph must never be
+    treated as its own question."""
+    print("\n=== _looks_like_solution_leak: solution/explanation text recognized, real questions are not ===")
+    for leak in [
+        "Solution: R_P(t) = 2R_0(1/2)^{t/20}, so after 40 s the two samples are equal.",
+        "Explanation: this follows directly from the definition of activity.",
+        "Sol. Using the formula for time period, T = 2*pi*sqrt(L/g).",
+        "Hint: consider conservation of angular momentum.",
+        "Answer key: 1-b, 2-c, 3-a, 4-d",
+    ]:
+        check(f"flagged as a solution leak: {leak[:40]!r}...", ppv._looks_like_solution_leak(leak))
+    for real in [
+        "Which of the following best explains Newton's third law?",
+        "The solution of a weak acid has a pH of 5. What is its dissociation constant?",
+        "A particle moves such that its position is given by x = 2t^2. Find its velocity at t=2.",
+    ]:
+        check(f"NOT flagged, a real question: {real[:40]!r}...", not ppv._looks_like_solution_leak(real))
+
+
+def _base_question(**overrides):
+    q = {
+        "question": "Which of the following is a derived SI unit?",
+        "option_a": "Metre", "option_b": "Newton", "option_c": "Kelvin", "option_d": "Mole",
+        "question_type": "mcq", "has_diagram": False, "year": None, "source_tag": None,
+    }
+    q.update(overrides)
+    return q
+
+
+def test_solution_text_never_becomes_a_question_via_parse_extraction_json():
+    """End-to-end through _parse_extraction_json (the function both extraction paths share),
+    not just the standalone regex -- a worked-solution paragraph that the model mistakenly
+    extracted as a 'question' must come back flagged, never as an ordinary-looking row."""
+    print("\n=== A worked-solution paragraph extracted as a 'question' is flagged, not silently saved ===")
+    solution_leak = _base_question(
+        question="Solution: R_P(t) = 2R_0(1/2)^{t/20} and R_Q(t) = R_0(1/2)^{t/10}, so after 40 s P and Q are equal.",
+    )
+    import json
+    out = ppv._parse_extraction_json(json.dumps([solution_leak]), page_num=1)
+    check("exactly one question came back (not dropped, just flagged)", len(out) == 1)
+    check("needs_review is True", out[0].get("needs_review") is True)
+    check("review_reason mentions a worked solution", "worked solution" in (out[0].get("review_reason") or "").lower())
+
+
+def test_fewer_than_two_options_flagged_as_fragment():
+    print("\n=== A question with fewer than 2 non-empty options is flagged as a fragment ===")
+    fragment = _base_question(option_a="", option_b="", option_c="40 s", option_d="")
+    import json
+    out = ppv._parse_extraction_json(json.dumps([fragment]), page_num=2)
+    check("needs_review is True", out[0].get("needs_review") is True)
+    check("review_reason mentions fewer than 2 options", "fewer than 2 options" in (out[0].get("review_reason") or "").lower())
+
+
+def test_answer_pointing_to_empty_option_is_cleared():
+    print("\n=== An answer letter pointing at an empty option is cleared and the row is flagged ===")
+    bad_answer = _base_question(option_c="", correct_answer="c")
+    import json
+    out = ppv._parse_extraction_json(json.dumps([bad_answer]), page_num=3)
+    check("correct_answer was cleared", out[0].get("correct_answer") == "")
+    check("needs_review is True", out[0].get("needs_review") is True)
+    check("review_reason explains the answer was cleared", "cleared" in (out[0].get("review_reason") or "").lower())
+
+
+def test_clean_question_unflagged_regression_guard():
+    """A normal, complete MCQ with 4 distinct options and a valid (or blank) answer must still
+    come back completely unflagged -- the new validity gates must never false-positive on good
+    data, the exact kind of regression this whole investigation is about avoiding."""
+    print("\n=== A normal, complete question is left completely untouched ===")
+    clean = _base_question()
+    import json
+    out = ppv._parse_extraction_json(json.dumps([clean]), page_num=4)
+    # _parse_extraction_json's raw output only ever SETS needs_review when a gate actually fires
+    # (scan_pdf_bytes's own per-question dict is what normalizes a never-set key to False via
+    # bool(q.get("needs_review", False))) -- so an unflagged question's key is simply absent here,
+    # not explicitly False. A falsy check matches that real contract instead of over-asserting one.
+    check("needs_review is falsy (not flagged)", not out[0].get("needs_review"))
+    check("review_reason is not set", not out[0].get("review_reason"))
+    check("question text is unchanged", out[0]["question"] == clean["question"])
+    check("all 4 options are unchanged", all(out[0][f"option_{l}"] == clean[f"option_{l}"] for l in "abcd"))
+
+
+def test_vision_fallback_triggers_for_a_needs_review_page_and_replaces_its_result():
+    """Part of the 2026-12-31 fix (STEP 2.5): a page whose text-layer extraction produced a
+    needs_review-flagged question is retried via the vision fallback, and a clean vision result
+    replaces it (tagged model_read=True) -- a page with no such flag is left alone, with no extra
+    (paid) call. Everything that would need a real PDF or a real model call is monkeypatched --
+    this tests scan_pdf_bytes's own ORCHESTRATION logic, not the real extraction or model."""
+    print("\n=== scan_pdf_bytes's vision fallback replaces a needs_review page's result, leaves clean pages alone ===")
+    import unittest.mock as mock
+
+    fake_pages = [
+        {"text": "1. A clean question that extracts fine on its own, no issues here at all.\n1. opt one\n2. opt two\n3. opt three\n4. opt four"},
+        {"text": "2. A question that extracted with a missing option, this text is long enough.\n1. opt one\n2. opt two"},
+    ]
+    text_results = {
+        1: [_base_question(question="A clean question that extracts fine on its own, no issues here at all.")],
+        2: [_base_question(question="A question that extracted with a missing option, this text is long enough.",
+                            option_c="", needs_review=True, review_reason="Option(s) C came back empty.")],
+    }
+    # model_read=True here mirrors what the REAL extract_questions_from_page_image sets on every
+    # question it returns (mocked out below, so that tagging has to be supplied by hand).
+    vision_result = ([_base_question(question="A question that extracted with a missing option, this text is long enough.", model_read=True)], 0.0012)
+
+    def fake_extract_text(text, page_num, subject="Biology", model=None):
+        return text_results[page_num]
+
+    with mock.patch.object(ppv, "extract_pages_text_and_diagrams", return_value=fake_pages), \
+         mock.patch.object(ppv, "extract_questions_from_text", side_effect=fake_extract_text), \
+         mock.patch.object(ppv, "_render_page_image_bytes", return_value=b"fake-jpeg-bytes"), \
+         mock.patch.object(ppv, "extract_questions_from_page_image", return_value=vision_result) as mock_vision:
+        result = ppv.scan_pdf_bytes(b"dummy-pdf-bytes", "Physics")
+
+    check("exactly one vision call was made (only the flagged page, not the clean one)", mock_vision.call_count == 1)
+    check("2 questions came back total", len(result["questions"]) == 2)
+    page2_q = next(q for q in result["questions"] if q["source_page"] == 2)
+    check("the page-2 question is no longer flagged after the vision retry", page2_q["needs_review"] is False, detail=page2_q)
+    check("option_c was recovered by the vision retry", page2_q["option_c"] != "")
+    check("model_read is True for the vision-retried question", page2_q["model_read"] is True)
+    page1_q = next(q for q in result["questions"] if q["source_page"] == 1)
+    check("the clean page-1 question is untouched (model_read False)", page1_q["model_read"] is False)
+    check("the result reports the vision-fallback cost", result.get("cost") == {"pages_called": 1, "usd": 0.0012}, detail=result.get("cost"))
+
+
+def test_vision_fallback_disabled_env_flag_skips_the_retry():
+    """PYQ_PAGE_VISION_FALLBACK_ENABLED=false must fully disable the retry -- the flagged page
+    stays flagged with its original (text-based) result, and the vision path is never called."""
+    print("\n=== PYQ_PAGE_VISION_FALLBACK_ENABLED=false skips the vision retry entirely ===")
+    import unittest.mock as mock
+
+    fake_pages = [{"text": "2. A question that extracted with a missing option, this text is long enough.\n1. opt one\n2. opt two"}]
+    flagged_q = _base_question(question="A question that extracted with a missing option, this text is long enough.",
+                                option_c="", needs_review=True, review_reason="Option(s) C came back empty.")
+
+    with mock.patch.object(ppv, "extract_pages_text_and_diagrams", return_value=fake_pages), \
+         mock.patch.object(ppv, "extract_questions_from_text", return_value=[flagged_q]), \
+         mock.patch.object(ppv, "PYQ_PAGE_VISION_FALLBACK_ENABLED", False), \
+         mock.patch.object(ppv, "extract_questions_from_page_image") as mock_vision:
+        result = ppv.scan_pdf_bytes(b"dummy-pdf-bytes", "Physics")
+
+    check("the vision path was never called", mock_vision.call_count == 0)
+    check("the page-1 question is still flagged (no retry happened)", result["questions"][0]["needs_review"] is True)
+    check("no cost is reported", "cost" not in result)
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    if not os.path.exists(EMI_PDF_PATH):
-        print(f"SKIPPED: {EMI_PDF_PATH} not found -- these tests need the real PDF fixture.")
-        sys.exit(0)
 
-    test_q2_disc_question_math_preserved_in_stem()
-    test_find_missing_raw_tokens_catches_the_original_bug_shape()
-    test_numbered_options_1_to_4_reconstructed_not_dropped()
-    test_math_only_options_reconstructed_in_order()
+    test_subscript_notation_preserved_alongside_superscript()
+    test_looks_like_solution_leak()
+    test_solution_text_never_becomes_a_question_via_parse_extraction_json()
+    test_fewer_than_two_options_flagged_as_fragment()
+    test_answer_pointing_to_empty_option_is_cleared()
+    test_clean_question_unflagged_regression_guard()
+    test_vision_fallback_triggers_for_a_needs_review_page_and_replaces_its_result()
+    test_vision_fallback_disabled_env_flag_skips_the_retry()
+
+    if not os.path.exists(EMI_PDF_PATH):
+        print(f"\nSKIPPED the EMI-PDF-fixture tests: {EMI_PDF_PATH} not found.")
+    else:
+        test_q2_disc_question_math_preserved_in_stem()
+        test_find_missing_raw_tokens_catches_the_original_bug_shape()
+        test_numbered_options_1_to_4_reconstructed_not_dropped()
+        test_math_only_options_reconstructed_in_order()
 
     print(f"\nTOTAL: {len(_passed)} passed, {len(_failed)} failed")
     sys.exit(1 if _failed else 0)

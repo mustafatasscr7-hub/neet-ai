@@ -146,11 +146,25 @@ class Harness:
         async def fake_mistakes(user_id):
             return h.mistakes
 
+        # answer_cache_log/ncert_retrieval_log logging now goes through _spawn_background too
+        # (they used to be a bare, un-intercepted asyncio.create_task, which this Harness never
+        # saw at all) -- let them actually run, so h.cache_events() still reflects the real write
+        # exactly as it did before that change, and they never show up in h.spawned (same as
+        # when they bypassed this interception entirely). Everything else spawned here
+        # (background regeneration, etc.) is still just recorded/swallowed without running.
+        _RUN_FOR_REAL = {"_log_answer_cache_event", "_log_ncert_retrieval", "_log_ncert_sections_event"}
+
+        def fake_spawn(coro):
+            if getattr(getattr(coro, "cr_code", None), "co_name", None) in _RUN_FOR_REAL:
+                return asyncio.ensure_future(coro)
+            h.spawned.append(coro)
+            return None
+
         server.async_client = self.client
         server._stream_qwen = fake_qwen
         server._stream_deepseek = fake_deepseek
         server.check_max_usage_tier = fake_none
-        server._spawn_background = lambda coro: h.spawned.append(coro)
+        server._spawn_background = fake_spawn
         server.search_ncert = fake_search
         server._diagram_exists_for = fake_false
         server.fetch_student_mistake_rows = fake_mistakes
@@ -167,7 +181,10 @@ class Harness:
         return [c.model for c in self.calls]
 
     def cache_events(self):
-        return [(p.json["event"], p.json["reason"]) for p in self.client.posts_to("answer_cache_log")]
+        # Each post's .json is now a LIST of rows (the batched flush's bulk-insert body) -- flatten
+        # over every post and every row in it, so a single flush covering several events (e.g.
+        # "miss" then "stored" for the same request) still yields one tuple per real event.
+        return [(row["event"], row["reason"]) for p in self.client.posts_to("answer_cache_log") for row in p.json]
 
 
 async def _drain(gen):
@@ -175,6 +192,13 @@ async def _drain(gen):
     pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
+    # answer_cache_log/ncert_retrieval_log now go through the batched analytics queue (see
+    # server.py's _analytics_enqueue) instead of POSTing immediately -- the _spawn_background
+    # tasks gathered above only enqueue; draining the queue here is what actually sends the
+    # bulk-insert POST(s), so h.cache_events()/posts_to("ncert_retrieval_log") below still see
+    # the real write, same as they did before batching existed.
+    while server._analytics_queue:
+        await server._analytics_flush_once()
     return out
 
 
@@ -257,14 +281,15 @@ def test_cache_flow():
               and posts[0].params.get("on_conflict") == "question_hash")
         check("key = _answer_cache_key(text, language, style)", row.get("question_hash") == server._answer_cache_key("What is osmosis?", "en", "detailed"))
         check("logged: miss then stored", h.cache_events() == [("miss", None), ("stored", None)], str(h.cache_events()))
-        log = h.client.posts_to("answer_cache_log")[0].json
-        check("log row has no user id or text", "user_id" not in log and "text" not in log and log["is_guest"] is False and log["prompt_version"])
+        # Both rows (miss, stored) flush together as one bulk POST -- its .json is a list of both.
+        logs = h.client.posts_to("answer_cache_log")[0].json
+        check("log rows have no user id or text", all("user_id" not in row and "text" not in row and row["is_guest"] is False and row["prompt_version"] for row in logs), logs)
 
     hit_row = {"answer": "cached osmosis answer", "alternate_method": None}
     with Harness(get_rows={"answer_cache": [hit_row]}) as h:
         out = chat("What is osmosis?", personalize=False)
         check("hit: cached answer served, no model call, no store", out == "cached osmosis answer" and not h.calls and not h.client.posts_to("answer_cache"))
-        check("hit logged, as a guest", h.cache_events() == [("hit", None)] and h.client.posts_to("answer_cache_log")[0].json["is_guest"] is True)
+        check("hit logged, as a guest", h.cache_events() == [("hit", None)] and h.client.posts_to("answer_cache_log")[0].json[0]["is_guest"] is True)
 
     history = [{"role": "user", "text": "what is krebs cycle"}, {"role": "ai", "text": "VISUAL_INTENT: no\n...\nWant the steps?"}]
     with Harness(deepseek_outputs=[GOOD], get_rows={"answer_cache": [hit_row]}) as h:

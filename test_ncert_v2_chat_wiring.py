@@ -216,6 +216,13 @@ def _run_stream_response_with_v2(v2_rows, question="What is Ohm's law?"):
         return None
 
     def fake_spawn(coro):
+        # _log_ncert_retrieval now goes through _spawn_background too (it used to be a bare,
+        # un-intercepted asyncio.create_task, which this Harness never saw at all) -- let it
+        # actually run (drain()'s own sleep(0) below gives it the tick it needs), so this file's
+        # own posts_to("ncert_retrieval_log") checks still see the real write.
+        if getattr(getattr(coro, "cr_code", None), "co_name", None) == "_log_ncert_retrieval":
+            asyncio.ensure_future(coro)
+            return
         coro.close()
 
     async def fake_diagram(text):
@@ -232,6 +239,11 @@ def _run_stream_response_with_v2(v2_rows, question="What is Ohm's law?"):
         async def drain():
             out = "".join([c async for c in server.stream_response(question, personalize=False, skip_cache=True)])
             await asyncio.sleep(0)
+            # ncert_retrieval_log now goes through the batched analytics queue instead of
+            # POSTing immediately -- draining it here is what actually sends the bulk-insert
+            # POST, so this file's own posts_to("ncert_retrieval_log") checks still see it.
+            while server._analytics_queue:
+                await server._analytics_flush_once()
             return out
         asyncio.run(drain())
     finally:
@@ -248,14 +260,14 @@ def test_end_to_end_log_carries_version():
     client = _run_stream_response_with_v2([v2_row])
     log = client.posts_to("ncert_retrieval_log")
     check("one log row written", len(log) == 1, log)
-    chunks = log[0][1]["chunks"] if log else None
+    chunks = log[0][1][0]["chunks"] if log else None
     check("v2 success is tagged version v2 in the log", chunks and chunks[0].get("version") == "v2", chunks)
 
     client2 = _run_stream_response_with_v2([])  # v2 has nothing -> real fallback to search_ncert
     log2 = client2.posts_to("ncert_retrieval_log")
     check("fallback-to-v1 case still logs (as 'none', nothing in ncert_content either)",
-          len(log2) == 1 and log2[0][1]["outcome"] == "none", log2)
-    check("no chunks to tag a version onto when nothing was retrieved at all", log2[0][1]["chunks"] == [], log2)
+          len(log2) == 1 and log2[0][1][0]["outcome"] == "none", log2)
+    check("no chunks to tag a version onto when nothing was retrieved at all", log2[0][1][0]["chunks"] == [], log2)
 
 
 if __name__ == "__main__":

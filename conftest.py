@@ -30,6 +30,24 @@ os.environ["ADMIN_PASSWORD"] = "test-dummy-admin-password"  # pragma: allowlist 
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _clear_analytics_queue():
+    """server.py's answer_cache_log/ncert_retrieval_log writes share one module-level in-memory
+    queue (_analytics_queue), flushed in batches rather than one POST per row -- see
+    _analytics_enqueue's own comment. That queue is real cross-test shared state: a test that
+    enqueues a row and never flushes it (or whose flush raises before draining) would otherwise
+    leak that row into whichever test runs next in the same pytest session, silently corrupting
+    an unrelated test's own "exactly one row was logged" assertion. Cleared both before and after
+    every test, every file, regardless of whether that file even imports server.py's internals
+    directly -- cheap and import-safe, since conftest.py has already set the dummy env vars
+    server.py's module-level client construction needs by the time any test (or this fixture)
+    runs."""
+    import server
+    server._analytics_queue.clear()
+    yield
+    server._analytics_queue.clear()
+
+
 def assert_no_new_check_failures(failed_list, before_count):
     """Each test_*.py file's own check(label, condition, ...) helper never raises -- it only
     appends to that file's module-level _failed list and prints "FAIL: ...", so python

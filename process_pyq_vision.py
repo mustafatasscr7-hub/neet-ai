@@ -10,6 +10,7 @@ from google import genai
 from google.genai import types as genai_types
 from dotenv import load_dotenv
 import requests as http_requests
+from utils.lazy_client import LazyClient
 
 load_dotenv()
 
@@ -20,7 +21,14 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 # Text-only extraction (extract_questions_from_text, below) runs on Gemini 3.5 Flash-Lite --
 # moved off DeepSeek V4 Flash, which wasn't extracting accurately enough for this task (real
 # comparison on 3 PDF pages, see the migration commit).
-gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+#
+# Wrapped in LazyClient (2026-12-31 cold-startup-time investigation): genai.Client() itself
+# measured ~1.2-1.4s to construct, every call, on top of the ~0.86s this module's own import
+# already cost server.py's cold start (process_pyq_vision is imported by server.py at module
+# level). This path (admin PDF scanning) is rare and never student-facing, so unlike server.py's
+# own provider clients, this is deliberately left un-prewarmed -- deferred all the way to the
+# first actual admin PDF scan on a given worker, not just past import time.
+gemini_client = LazyClient(lambda: genai.Client(api_key=GEMINI_API_KEY))
 
 VISION_MODEL = "claude-haiku-4-5-20251001"
 
@@ -143,6 +151,14 @@ font shows up as a raised "^{{1}}" mid-word) -- if a ^{{...}} span clearly isn't
 mathematical exponent or unit power given the surrounding context, use your own scientific
 judgement to write what the notation most likely actually is instead of outputting it literally.
 
+A number or letter immediately followed by "_{{...}}" (e.g. "R_{{0}}", "T_{{P}}") marks a genuine
+subscript from the original PDF, detected the same way (font size and vertical position), just
+lowered instead of raised. Preserve these as LaTeX subscript notation wrapped in single dollar
+signs too -- e.g. source text "R_{{0}}" should become "$R_{{0}}$". Never strip the _{{...}} markup
+or flatten it back into plain concatenated text (e.g. "R0" with no indication it was ever
+subscripted) -- this matters especially for radioactivity/nuclear-physics content (N, N_{{0}}, R,
+R_{{0}}, A, A_{{0}}), which is almost always written with subscripted quantities.
+
 More generally, whenever you write ANY mathematical notation in the extracted question/option
 text -- subscripts (e.g. mu-naught as $\\mu_{{0}}$), superscripts/exponents, Greek letters used
 as symbols (e.g. $\\varepsilon$, $\\theta$), fractions, or any other LaTeX command -- always wrap
@@ -181,6 +197,13 @@ Do NOT guess or infer a chapter name - that is handled separately. Do NOT attemp
 the correct answer, even if an answer key or answer text appears elsewhere in this text or you
 can solve the question yourself - leave that to a human reviewer.
 
+A worked solution, explanation, or answer-key line that follows a question's own options (e.g.
+text starting "Solution:", "Explanation:", "Sol.", "Hint:", or a paragraph of algebra/working that
+justifies one of the options) is NOT a question of its own, no matter how long or how much it
+looks like one -- never extract it as a separate "question" entry, even a partial or garbled one.
+If you are unsure whether a stretch of text is a genuine new question or the previous question's
+own solution/working, treat it as the solution and leave it out entirely.
+
 If a question is cut off at the top or bottom of this page (incomplete), SKIP it entirely - do not guess missing parts.
 If there are no complete questions in this text (e.g. this is a cover page, instructions, or an answer key), return an empty array.
 
@@ -218,12 +241,25 @@ def looks_garbled_or_empty(text, min_length=MIN_TEXT_LENGTH, min_alnum_ratio=MIN
 def _reconstruct_line_text(line):
     """Joins a line's spans into plain text, wrapping any span that's genuinely superscript-
     formatted (meaningfully smaller font AND raised above the line's own baseline, vs. the
-    line's own dominant-size spans) in ^{...}. get_text("blocks")/plain get_text("text") only
-    return character content with no font-size/position info, so a real exponent like "10"
-    followed by a raised, smaller "24" span gets silently concatenated into the wrong number
-    "1024" with no trace two separate spans were ever superscripted -- confirmed via
-    get_text("dict") on a real NEET PDF (QP_2019.pdf p1: normal-text spans share one origin y
-    at font size 10.08, the exponent digit span sits ~4pt higher at size 7.44, ~74% as tall)."""
+    line's own dominant-size spans) in ^{...}, or subscript-formatted (same size cutoff, but
+    LOWERED below the baseline instead of raised) in _{...}. get_text("blocks")/plain
+    get_text("text") only return character content with no font-size/position info, so a real
+    exponent like "10" followed by a raised, smaller "24" span gets silently concatenated into
+    the wrong number "1024" with no trace two separate spans were ever superscripted -- confirmed
+    via get_text("dict") on a real NEET PDF (QP_2019.pdf p1: normal-text spans share one origin y
+    at font size 10.08, the exponent digit span sits ~4pt higher at size 7.44, ~74% as tall).
+
+    Subscript handling (added 2026-12-31, part of the PDF-extraction regression investigation):
+    the original fix above only ever checked for a RAISED small span, never a LOWERED one, so a
+    subscripted variable (R0, TP, epsilon0 for R_0, T_P, $\\varepsilon_0$) silently flattened to
+    plain same-size-looking text with no trace it was ever subscripted -- confirmed via
+    get_text("dict") on a synthetic test page built for this investigation: a normal-size span's
+    own baseline origin y was 62.55, and its subscript "0" span sat at size 9.13 (same ~83% ratio
+    the superscript case uses) with origin y 64.75 -- LOWER on the page, i.e. the mirror image of
+    the superscript case, not merely "not superscript". Nuclei/radioactivity-chapter content
+    (N, N0, R, R0, lambda, t-half, A, A0) is especially subscript-heavy, so this silent flattening
+    was a real, if previously unflagged, contributor to "numbers and symbols lost" reports on
+    formula-heavy Physics pages."""
     spans = [s for s in line.get("spans", []) if s.get("text")]
     if not spans:
         return ""
@@ -234,20 +270,23 @@ def _reconstruct_line_text(line):
     baseline_y = min(s["origin"][1] for s in spans if s["size"] >= base_size - 0.1)
 
     out = ""
-    in_super = False
+    mode = None  # None | "super" | "sub"
     for s in spans:
         text = s["text"]
         if not text:
             continue
-        is_super = bool(text.strip()) and s["size"] < base_size * 0.85 and s["origin"][1] < baseline_y - 1
-        if is_super and not in_super:
-            out += "^{"
-            in_super = True
-        elif not is_super and in_super:
-            out += "}"
-            in_super = False
+        is_small = bool(text.strip()) and s["size"] < base_size * 0.85
+        is_super = is_small and s["origin"][1] < baseline_y - 1
+        is_sub = is_small and s["origin"][1] > baseline_y + 1
+        new_mode = "super" if is_super else ("sub" if is_sub else None)
+        if new_mode != mode:
+            if mode is not None:
+                out += "}"
+            if new_mode is not None:
+                out += "^{" if new_mode == "super" else "_{"
+            mode = new_mode
         out += text
-    if in_super:
+    if mode is not None:
         out += "}"
     return out
 
@@ -1016,6 +1055,69 @@ def _flag_suspicious_mcq_options(q):
         q["needs_review"] = True
         q["review_reason"] = f"Option(s) {pairs} came back identical -- extraction may have scrambled this question's options, please review manually."
 
+# A worked-solution/explanation/answer-key paragraph that got extracted as if it were its own
+# question's stem always opens with one of these label words -- a real question stem never does
+# (even an assertion-reason question's own stem starts "Assertion (A):"/"Reason (R):", neither of
+# which this matches). Deliberately anchored at the start and requires the punctuation right after
+# the word, so an ordinary question that happens to use "explain"/"solution" mid-sentence (e.g.
+# "Which of the following best explains...") is never caught by this.
+_SOLUTION_LEAK_RE = re.compile(
+    r'^\s*(solution|explanation|soln?|hint|working|answer\s*key|ans)\s*[:.\-]\s',
+    re.IGNORECASE,
+)
+
+def _looks_like_solution_leak(stem):
+    return bool(_SOLUTION_LEAK_RE.match(stem or ""))
+
+def _non_empty_option_count(q):
+    return sum(
+        1 for label in ("a", "b", "c", "d")
+        if isinstance(q.get(f"option_{label}"), str) and q.get(f"option_{label}").strip()
+    )
+
+def _flag_invalid_question_shape(q):
+    """Part of the 2026-12-31 PDF-extraction regression fix: a "question" with no real stem, a
+    stem that's actually a worked solution/explanation/answer-key line (see
+    _looks_like_solution_leak), or fewer than 2 non-empty options is almost certainly a fragment
+    the model mistakenly split out on its own -- a worked-solution paragraph attached to the
+    PREVIOUS question, or a piece of an answer-key table -- not a genuine new question. Flags it
+    instead of ever letting it save as an ordinary-looking row; never silently drops it, so the
+    reviewer can still see, fix, or remove it. Returns after the first match so this doesn't
+    overwrite its own reason, and _parse_extraction_json skips the (narrower) duplicate/empty-
+    option check below when this already flagged the row."""
+    stem = q.get("question")
+    stem = stem.strip() if isinstance(stem, str) else ""
+    if not stem:
+        q["needs_review"] = True
+        q["review_reason"] = "No question text was extracted here -- this is likely a stray fragment, not a real question."
+        return
+    if _looks_like_solution_leak(stem):
+        q["needs_review"] = True
+        q["review_reason"] = "This reads like a worked solution, explanation, or answer-key line, not a question -- please check and remove it if so."
+        return
+    if q.get("question_type") == "mcq" and _non_empty_option_count(q) < 2:
+        q["needs_review"] = True
+        q["review_reason"] = "Fewer than 2 options were extracted for this question -- likely a fragment, not a complete question."
+
+def _clear_answer_pointing_to_empty_option(q):
+    """Part of the same fix: correct_answer is never guessed by this pipeline today (always ""),
+    but a future caller (or a manually-added row) could set it -- so this is defensive, not
+    dead code. If the answer letter points at an option field that's empty, the answer can't
+    possibly be right; clear it and flag the row rather than ever leaving a confidently-looking
+    but meaningless answer in place."""
+    ans = q.get("correct_answer")
+    ans = ans.strip().lower() if isinstance(ans, str) else ""
+    if ans not in ("a", "b", "c", "d"):
+        return
+    opt_val = q.get(f"option_{ans}")
+    if isinstance(opt_val, str) and opt_val.strip():
+        return
+    q["correct_answer"] = ""
+    note = f"The answer was marked '{ans.upper()}' but option {ans.upper()} is empty -- the answer has been cleared, please check manually."
+    existing = q.get("review_reason")
+    q["needs_review"] = True
+    q["review_reason"] = f"{existing} {note}" if existing else note
+
 # Catches content silently LOST during reconstruction (as opposed to _flag_suspicious_mcq_options,
 # which catches options merged/scrambled into each other -- a different failure shape). Confirmed
 # live: the EMI PDF's Q2 ("a uniform magnetic field of induction 1/pi (Wb/m2) ... axis makes an
@@ -1127,7 +1229,10 @@ def _parse_extraction_json(text, page_num):
         # doesn't run on option_a-d too.
         if isinstance(q.get("question"), str):
             q["question"] = format_numbered_substatements(q["question"])
-        _flag_suspicious_mcq_options(q)
+        _flag_invalid_question_shape(q)
+        _clear_answer_pointing_to_empty_option(q)
+        if not q.get("needs_review"):
+            _flag_suspicious_mcq_options(q)
     return questions
 
 def extract_questions_from_text(page_text, page_num, subject="Biology", model=TEXT_MODEL):
@@ -1145,6 +1250,62 @@ def extract_questions_from_text(page_text, page_num, subject="Biology", model=TE
             text = text[4:]
 
     return _parse_extraction_json(text, page_num)
+
+# ---------------- Vision fallback for text-layer pages that fail the quality check ----------------
+# Part of the 2026-12-31 PDF-extraction regression fix (STEP 2.5): for a "standard"/"3col_book"
+# page whose text-layer extraction already tripped one of scan_pdf_bytes's own existing safety
+# nets (question markers present but 0 extracted, or a question flagged needs_review), re-read
+# that ONE page as an image instead of trusting PyMuPDF's text layer, which can't represent a
+# badly-encoded or formula-mangled font faithfully at all no matter how the text is reconstructed.
+# Deliberately NOT a new paid call on every page -- see scan_pdf_bytes's own call site below for
+# exactly which pages qualify, and PYQ_PAGE_VISION_FALLBACK_MAX_PAGES for the per-PDF cap.
+PYQ_PAGE_VISION_FALLBACK_ENABLED = os.getenv("PYQ_PAGE_VISION_FALLBACK_ENABLED", "true").strip().lower() == "true"
+PYQ_PAGE_VISION_FALLBACK_MAX_PAGES = 10
+# Gemini 3.5 Flash-Lite per-1M-token USD rates -- duplicated rather than imported for the same
+# reason process_pyq_scanned.py's own copy is (that module imports FROM this one, so importing
+# back would be circular); test_pyq_scanned.py already asserts its copy stays equal to this one,
+# which this adds a third identical copy to.
+VISION_FALLBACK_RATE_PER_M = {"input": 0.30, "output": 2.50}
+
+def _render_page_image_bytes(pdf_bytes, page_idx, dpi=200, jpeg_quality=85):
+    """One page -> JPEG bytes for the vision-fallback retry below. dpi/quality mirror
+    process_pyq_scanned.py's own scanned-mode render (same model, same kind of input)."""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        pix = doc[page_idx].get_pixmap(dpi=dpi)
+        return pix.tobytes("jpg", jpg_quality=jpeg_quality)
+    finally:
+        doc.close()
+
+def _vision_fallback_cost_usd(usage_metadata):
+    if not usage_metadata:
+        return 0.0
+    input_tokens = getattr(usage_metadata, "prompt_token_count", 0) or 0
+    output_tokens = getattr(usage_metadata, "candidates_token_count", 0) or 0
+    return (input_tokens * VISION_FALLBACK_RATE_PER_M["input"] + output_tokens * VISION_FALLBACK_RATE_PER_M["output"]) / 1_000_000
+
+def extract_questions_from_page_image(image_bytes, page_num, subject="Biology", model=TEXT_MODEL):
+    """Reuses the SAME client/model as the text-only path (gemini_client, TEXT_MODEL) and the
+    SAME extraction schema (build_extraction_prompt, _parse_extraction_json) -- not a new
+    provider, cost model, or JSON shape to keep separately in sync. Returns (questions, cost_usd)."""
+    response = gemini_client.models.generate_content(
+        model=model,
+        contents=[
+            genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+            build_extraction_prompt(subject),
+        ],
+        config=genai_types.GenerateContentConfig(max_output_tokens=4096),
+    )
+    text = (response.text or "").strip()
+    if text.startswith("```"):
+        text = text.split("```")[1]
+        if text.startswith("json"):
+            text = text[4:]
+    cost_usd = _vision_fallback_cost_usd(getattr(response, "usage_metadata", None))
+    questions = _parse_extraction_json(text, page_num)
+    for q in questions:
+        q["model_read"] = True
+    return questions, cost_usd
 
 def scan_pdf_bytes(pdf_bytes, subject, max_workers=4, progress=None):
     """Callable entry point for the admin review pipeline (server.py's /admin/scan-pdf).
@@ -1212,6 +1373,7 @@ def scan_pdf_bytes(pdf_bytes, subject, max_workers=4, progress=None):
     # 0 < actual < expected -- a page legitimately ending mid-question extracts fewer than its
     # full "N." count (the prompt explicitly tells the model to skip a cut-off question), so a
     # partial shortfall is normal, expected behavior, not a sign of a problem.
+    vision_retry_candidates = []
     for idx, page_text in to_extract.items():
         expected = len(_QUESTION_START_RE.findall(page_text))
         actual = len(results.get(idx, []))
@@ -1220,6 +1382,41 @@ def scan_pdf_bytes(pdf_bytes, subject, max_workers=4, progress=None):
                 "page": idx + 1,
                 "reason": f"Found {expected} question-number markers on this page but extracted 0 questions -- likely an extraction issue, not a genuinely empty page. Worth checking manually."
             })
+            vision_retry_candidates.append(idx)
+        elif any(q.get("needs_review") for q in results.get(idx, [])):
+            # A page that DID extract something, but at least one of its own questions already
+            # failed a quality gate (empty/duplicate options, a solution mistaken for a question,
+            # too few options) -- the same "this page's text layer is probably the real problem"
+            # signal as the expected/actual mismatch above, just discovered per-question instead
+            # of page-wide.
+            vision_retry_candidates.append(idx)
+
+    # STEP 2.5 of the 2026-12-31 PDF-extraction regression fix: re-read each candidate page above
+    # as an image instead of trusting its (already shown to be unreliable) text layer. Capped at
+    # PYQ_PAGE_VISION_FALLBACK_MAX_PAGES and gated by PYQ_PAGE_VISION_FALLBACK_ENABLED so a
+    # pathological PDF (e.g. every page somehow flagged) can't run up an unbounded bill -- this is
+    # explicitly NOT a new call on every page, only for the ones that already failed a check above.
+    # Any failure here (model error, bad image, dummy/missing API key in a test environment) is
+    # swallowed per-page: the original text-based (already flagged) result is simply kept as-is,
+    # exactly as if this whole step didn't exist.
+    vision_fallback_pages = []
+    vision_fallback_cost_usd = 0.0
+    if PYQ_PAGE_VISION_FALLBACK_ENABLED and vision_retry_candidates:
+        for idx in vision_retry_candidates[:PYQ_PAGE_VISION_FALLBACK_MAX_PAGES]:
+            try:
+                image_bytes = _render_page_image_bytes(pdf_bytes, idx)
+                vision_questions, cost_usd = extract_questions_from_page_image(image_bytes, idx + 1, subject=subject)
+            except Exception as e:
+                print(f"    Vision fallback failed for page {idx + 1}, keeping the original flagged result: {e}")
+                continue
+            vision_fallback_cost_usd += cost_usd
+            if vision_questions:
+                results[idx] = vision_questions
+                vision_fallback_pages.append(idx + 1)
+                flagged_pages.append({
+                    "page": idx + 1,
+                    "reason": f"Re-read via Gemini Vision after the text-layer extraction failed a quality check (cost ${cost_usd:.4f}) -- please still double check against the PDF."
+                })
 
     # Safety net for content LOST during reconstruction rather than merged/scrambled (the shape
     # _flag_suspicious_mcq_options already catches) -- e.g. a fraction or unit visible in the raw
@@ -1262,6 +1459,7 @@ def scan_pdf_bytes(pdf_bytes, subject, max_workers=4, progress=None):
                 "source_page": page_num,
                 "needs_review": bool(q.get("needs_review", False)),
                 "review_reason": q.get("review_reason"),
+                "model_read": bool(q.get("model_read", False)),
             })
             # Reuses the existing flagged_pages banner (already wired up in admin-pdf-review.html)
             # rather than adding a new UI element -- a per-question review flag is exactly the
@@ -1274,7 +1472,13 @@ def scan_pdf_bytes(pdf_bytes, subject, max_workers=4, progress=None):
                     "reason": f"“{snippet}...” -- {q.get('review_reason', 'flagged for manual review')}"
                 })
     flagged_pages.sort(key=lambda f: f["page"])
-    return {"questions": questions, "pages_scanned": len(pages), "flagged_pages": flagged_pages}
+    result = {"questions": questions, "pages_scanned": len(pages), "flagged_pages": flagged_pages}
+    if vision_fallback_pages:
+        # Only present when at least one page actually triggered a retry -- admin-pdf-review.html
+        # (and this function's own callers in general) should never need to special-case an
+        # always-zero cost for the overwhelmingly common case where nothing needed it.
+        result["cost"] = {"pages_called": len(vision_fallback_pages), "usd": round(vision_fallback_cost_usd, 4)}
+    return result
 
 def slice_pdf_pages(pdf_bytes, start_page, end_page):
     """start_page/end_page are 1-indexed, inclusive, matching how an admin reads printed

@@ -15,6 +15,27 @@
 -- Safe to run multiple times in the Supabase SQL editor (every CREATE is OR REPLACE / preceded by
 -- a matching DROP IF EXISTS for the table-returning ones, whose column list could otherwise not be
 -- changed in place by a future edit).
+--
+-- Requires alter_provider_usage_log_status.sql to have been run FIRST -- every count(*) ("calls")
+-- below now excludes status <> 'ok' rows (a logged failed/timed-out/exhausted-fallback attempt,
+-- see server.py's log_provider_usage/_stream_with_peak_fallback/_stream_gemini_media), which
+-- would otherwise double-count a request whose primary provider failed before its fallback
+-- succeeded. cost/token sums were never affected (those rows are always logged with 0 of both),
+-- only the raw call counts were. If this file is (re-)run before that column exists, every CREATE
+-- FUNCTION below referencing `status` fails outright (not silently) -- run that migration first.
+--
+-- UPDATE (admin dashboard "Failed" column): admin_spend_by_provider/admin_spend_by_endpoint now
+-- also return, per group, the count of failed attempts (status LIKE 'failed%'), a failure_rate
+-- (failed / (calls+failed) * 100, one decimal, null only when the status column itself is
+-- missing), and the latest failure's time + exception type (the part of its status after
+-- 'failed:'). calls/cost/tokens are unchanged by this -- failed rows are always logged at 0
+-- cost/0 tokens, so they were already invisible to every sum above, only to count(*). Unlike
+-- every other function in this file, these two are now PLPGSQL with an explicit
+-- "exception when undefined_column" handler, not a plain SQL function -- so unlike the rest of
+-- this file, THESE TWO still CREATE and still return calls/cost/tokens even before
+-- alter_provider_usage_log_status.sql has been run, with failed/failure_rate/last_failure_at/
+-- last_failure_type simply null (admin-dashboard.html renders that as "-"). The other four
+-- functions above/below this comment are unchanged and still require that migration first.
 
 
 -- ---------- Spend summary: today / 7d / 30d / this month + a zero-filled 30-day daily series ----------
@@ -38,7 +59,7 @@ begin
            sum(cost) as cost, sum(input_tokens) as input_tokens, sum(output_tokens) as output_tokens,
            sum(cache_hit_tokens) as cache_hit_tokens, count(*) as calls
     from public.provider_usage_log
-    where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 29
+    where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 29 and status = 'ok'
     group by 1
   )
   select jsonb_agg(jsonb_build_object(
@@ -52,22 +73,22 @@ begin
   select jsonb_build_object('cost', coalesce(sum(cost), 0), 'input_tokens', coalesce(sum(input_tokens), 0),
            'output_tokens', coalesce(sum(output_tokens), 0), 'cache_hit_tokens', coalesce(sum(cache_hit_tokens), 0),
            'calls', coalesce(count(*), 0))
-  into v_today from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date = v_ist_today;
+  into v_today from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date = v_ist_today and status = 'ok';
 
   select jsonb_build_object('cost', coalesce(sum(cost), 0), 'input_tokens', coalesce(sum(input_tokens), 0),
            'output_tokens', coalesce(sum(output_tokens), 0), 'cache_hit_tokens', coalesce(sum(cache_hit_tokens), 0),
            'calls', coalesce(count(*), 0))
-  into v_7d from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 6;
+  into v_7d from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 6 and status = 'ok';
 
   select jsonb_build_object('cost', coalesce(sum(cost), 0), 'input_tokens', coalesce(sum(input_tokens), 0),
            'output_tokens', coalesce(sum(output_tokens), 0), 'cache_hit_tokens', coalesce(sum(cache_hit_tokens), 0),
            'calls', coalesce(count(*), 0))
-  into v_30d from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 29;
+  into v_30d from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 29 and status = 'ok';
 
   select jsonb_build_object('cost', coalesce(sum(cost), 0), 'input_tokens', coalesce(sum(input_tokens), 0),
            'output_tokens', coalesce(sum(output_tokens), 0), 'cache_hit_tokens', coalesce(sum(cache_hit_tokens), 0),
            'calls', coalesce(count(*), 0))
-  into v_month from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_month_start;
+  into v_month from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_month_start and status = 'ok';
 
   return jsonb_build_object('today', v_today, 'last_7d', v_7d, 'last_30d', v_30d, 'month', v_month, 'daily', coalesce(v_daily, '[]'::jsonb));
 end $$;
@@ -77,36 +98,115 @@ grant execute on function public.admin_spend_summary() to service_role;
 
 
 -- ---------- Spend by provider (the provider column already encodes the model, e.g.
--- 'deepseek-flash', 'qwen-flash', 'gemini-3.5-flash-lite') since p_since, grouped ----------
+-- 'deepseek-flash', 'qwen-flash', 'gemini-3.5-flash-lite') since p_since, grouped. failed/
+-- failure_rate/last_failure_at/last_failure_type: see the UPDATE note above. ----------
 drop function if exists public.admin_spend_by_provider(timestamptz);
 create function public.admin_spend_by_provider(p_since timestamptz)
 returns table(provider text, calls bigint, input_tokens bigint, output_tokens bigint, cache_hit_tokens bigint,
-              cost numeric, peak_count bigint, output_capped_count bigint)
-language sql security definer set search_path = public, pg_temp as $$
-  select provider, count(*)::bigint, coalesce(sum(input_tokens), 0)::bigint, coalesce(sum(output_tokens), 0)::bigint,
-         coalesce(sum(cache_hit_tokens), 0)::bigint, coalesce(sum(cost), 0)::numeric,
-         coalesce(sum(peak_window::int), 0)::bigint, coalesce(sum(output_capped::int), 0)::bigint
-  from public.provider_usage_log
-  where created_at >= p_since
-  group by provider
-  order by sum(cost) desc;
+              cost numeric, peak_count bigint, output_capped_count bigint,
+              failed bigint, failure_rate numeric, last_failure_at timestamptz, last_failure_type text)
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  begin
+    return query
+    with ok as (
+      select p.provider as prov, count(*)::bigint as calls, coalesce(sum(p.input_tokens), 0)::bigint as input_tokens,
+             coalesce(sum(p.output_tokens), 0)::bigint as output_tokens, coalesce(sum(p.cache_hit_tokens), 0)::bigint as cache_hit_tokens,
+             coalesce(sum(p.cost), 0)::numeric as cost, coalesce(sum(p.peak_window::int), 0)::bigint as peak_count,
+             coalesce(sum(p.output_capped::int), 0)::bigint as output_capped_count
+      from public.provider_usage_log p
+      where p.created_at >= p_since and p.status = 'ok'
+      group by p.provider
+    ),
+    fail as (
+      select p.provider as prov, count(*)::bigint as failed, max(p.created_at) as last_failure_at
+      from public.provider_usage_log p
+      where p.created_at >= p_since and p.status like 'failed%'
+      group by p.provider
+    ),
+    fail_last as (
+      select distinct on (p.provider) p.provider as prov, split_part(p.status, ':', 2) as err_type
+      from public.provider_usage_log p
+      where p.created_at >= p_since and p.status like 'failed%'
+      order by p.provider, p.created_at desc
+    )
+    select coalesce(ok.prov, fail.prov), coalesce(ok.calls, 0), coalesce(ok.input_tokens, 0),
+           coalesce(ok.output_tokens, 0), coalesce(ok.cache_hit_tokens, 0), coalesce(ok.cost, 0),
+           coalesce(ok.peak_count, 0), coalesce(ok.output_capped_count, 0),
+           coalesce(fail.failed, 0),
+           case when coalesce(ok.calls, 0) + coalesce(fail.failed, 0) = 0 then null
+                else round(100.0 * coalesce(fail.failed, 0) / (coalesce(ok.calls, 0) + coalesce(fail.failed, 0)), 1) end,
+           fail.last_failure_at, fail_last.err_type
+    from ok full outer join fail on fail.prov = ok.prov
+            full outer join fail_last on fail_last.prov = coalesce(ok.prov, fail.prov)
+    order by coalesce(ok.cost, 0) desc, coalesce(fail.failed, 0) desc;
+  exception when undefined_column then
+    return query
+    select p.provider, count(*)::bigint, coalesce(sum(p.input_tokens), 0)::bigint, coalesce(sum(p.output_tokens), 0)::bigint,
+           coalesce(sum(p.cache_hit_tokens), 0)::bigint, coalesce(sum(p.cost), 0)::numeric,
+           coalesce(sum(p.peak_window::int), 0)::bigint, coalesce(sum(p.output_capped::int), 0)::bigint,
+           null::bigint, null::numeric, null::timestamptz, null::text
+    from public.provider_usage_log p
+    where p.created_at >= p_since
+    group by p.provider
+    order by sum(p.cost) desc;
+  end;
+end;
 $$;
 
 revoke all on function public.admin_spend_by_provider(timestamptz) from public, anon, authenticated;
 grant execute on function public.admin_spend_by_provider(timestamptz) to service_role;
 
 
--- ---------- Spend by endpoint (/chat, /solve, /title, ...) since p_since, grouped ----------
+-- ---------- Spend by endpoint (/chat, /solve, /title, ...) since p_since, grouped. failed/
+-- failure_rate/last_failure_at/last_failure_type: see the UPDATE note above. ----------
 drop function if exists public.admin_spend_by_endpoint(timestamptz);
 create function public.admin_spend_by_endpoint(p_since timestamptz)
-returns table(endpoint text, calls bigint, input_tokens bigint, output_tokens bigint, cost numeric)
-language sql security definer set search_path = public, pg_temp as $$
-  select endpoint, count(*)::bigint, coalesce(sum(input_tokens), 0)::bigint, coalesce(sum(output_tokens), 0)::bigint,
-         coalesce(sum(cost), 0)::numeric
-  from public.provider_usage_log
-  where created_at >= p_since
-  group by endpoint
-  order by sum(cost) desc;
+returns table(endpoint text, calls bigint, input_tokens bigint, output_tokens bigint, cost numeric,
+              failed bigint, failure_rate numeric, last_failure_at timestamptz, last_failure_type text)
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  begin
+    return query
+    with ok as (
+      select p.endpoint as ep, count(*)::bigint as calls, coalesce(sum(p.input_tokens), 0)::bigint as input_tokens,
+             coalesce(sum(p.output_tokens), 0)::bigint as output_tokens, coalesce(sum(p.cost), 0)::numeric as cost
+      from public.provider_usage_log p
+      where p.created_at >= p_since and p.status = 'ok'
+      group by p.endpoint
+    ),
+    fail as (
+      select p.endpoint as ep, count(*)::bigint as failed, max(p.created_at) as last_failure_at
+      from public.provider_usage_log p
+      where p.created_at >= p_since and p.status like 'failed%'
+      group by p.endpoint
+    ),
+    fail_last as (
+      select distinct on (p.endpoint) p.endpoint as ep, split_part(p.status, ':', 2) as err_type
+      from public.provider_usage_log p
+      where p.created_at >= p_since and p.status like 'failed%'
+      order by p.endpoint, p.created_at desc
+    )
+    select coalesce(ok.ep, fail.ep), coalesce(ok.calls, 0), coalesce(ok.input_tokens, 0),
+           coalesce(ok.output_tokens, 0), coalesce(ok.cost, 0),
+           coalesce(fail.failed, 0),
+           case when coalesce(ok.calls, 0) + coalesce(fail.failed, 0) = 0 then null
+                else round(100.0 * coalesce(fail.failed, 0) / (coalesce(ok.calls, 0) + coalesce(fail.failed, 0)), 1) end,
+           fail.last_failure_at, fail_last.err_type
+    from ok full outer join fail on fail.ep = ok.ep
+            full outer join fail_last on fail_last.ep = coalesce(ok.ep, fail.ep)
+    order by coalesce(ok.cost, 0) desc, coalesce(fail.failed, 0) desc;
+  exception when undefined_column then
+    return query
+    select p.endpoint, count(*)::bigint, coalesce(sum(p.input_tokens), 0)::bigint, coalesce(sum(p.output_tokens), 0)::bigint,
+           coalesce(sum(p.cost), 0)::numeric,
+           null::bigint, null::numeric, null::timestamptz, null::text
+    from public.provider_usage_log p
+    where p.created_at >= p_since
+    group by p.endpoint
+    order by sum(p.cost) desc;
+  end;
+end;
 $$;
 
 revoke all on function public.admin_spend_by_endpoint(timestamptz) from public, anon, authenticated;
@@ -269,7 +369,7 @@ begin
   with agg as (
     select pul.user_id as uid, sum(pul.cost) as total_cost, count(*) as total_calls
     from public.provider_usage_log pul
-    where pul.created_at >= p_since and pul.user_id is not null
+    where pul.created_at >= p_since and pul.user_id is not null and pul.status = 'ok'
     group by pul.user_id
     order by sum(pul.cost) desc
     limit p_limit

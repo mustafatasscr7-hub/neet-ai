@@ -160,6 +160,44 @@
 
     .toggle-text span:hover { text-decoration: underline; }
 
+    /* Quiet by default (muted grey, no underline) -- blue + underline only on hover/focus, or
+       once hint-active marks it after a failed sign-in (see showIncorrectCredentialsError). A
+       real <button>, not a styled <div>, so it's keyboard-focusable and Enter/Space-activatable
+       for free, with no extra JS. display:flex + justify-content:flex-end right-aligns the text
+       (the flex equivalent of text-align, needed here since align-items:center also vertically
+       centers it inside the 36px min-height -- a comfortable touch target on phones even though
+       the visible text stays small/calm). The negative margin pulls that extra box height back
+       toward the password field above and the submit button below, so the taller tap target
+       doesn't visibly widen the gap either side of it. */
+    .forgot-link {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      width: 100%;
+      min-height: 36px;
+      margin: -10px 0;
+      padding: 0 2px;
+      background: transparent;
+      border: none;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      font-family: 'Inter', sans-serif;
+      color: #8a8a94;
+      cursor: pointer;
+      transition: color 0.15s ease;
+    }
+    .forgot-link:hover, .forgot-link:focus-visible, .forgot-link.hint-active { color: #4f8ef7; }
+    .forgot-link:hover, .forgot-link:focus-visible { text-decoration: underline; }
+    .forgot-link:focus-visible { outline: 2px solid #4f8ef7; outline-offset: 2px; }
+
+    /* The inline link embedded in the error message itself (see showIncorrectCredentialsError)
+       -- always blue, same as .toggle-text span, since this is a deliberate call to action
+       right after an error, not a quiet default-state link. */
+    .inline-reset-link { color: #4f8ef7; cursor: pointer; font-weight: 500; text-decoration: none; }
+    .inline-reset-link:hover, .inline-reset-link:focus-visible { text-decoration: underline; }
+    .inline-reset-link:focus-visible { outline: 2px solid #4f8ef7; outline-offset: 2px; border-radius: 3px; }
+
     .error-msg { color: #ef4444; font-size: 13px; text-align: center; display: none; }
     .success-msg { color: #10b981; font-size: 13px; text-align: center; display: none; }
 
@@ -251,6 +289,9 @@
     body.light-mode .resend-link:disabled { color: #b5b5c0 !important; }
     body.light-mode .back-link { color: #7a7a85 !important; }
     body.light-mode .back-link:hover { color: #4f4f58 !important; }
+    body.light-mode .forgot-link { color: #7a7a85 !important; }
+    body.light-mode .forgot-link:hover, body.light-mode .forgot-link:focus-visible, body.light-mode .forgot-link.hint-active { color: #4f8ef7 !important; }
+    body.light-mode .inline-reset-link { color: #4f8ef7 !important; }
 
     /* Smooth fade-in on page load */
     body { animation: pageFadeIn 0.22s ease; }
@@ -301,6 +342,7 @@
 
       <input type="email" class="input-field" id="emailInput" placeholder="Email address" data-i18n-placeholder="login.emailPlaceholder" />
       <input type="password" class="input-field" id="passwordInput" placeholder="Password" data-i18n-placeholder="login.passwordPlaceholder" />
+      <button class="forgot-link" id="forgotPasswordLink" data-i18n="login.forgotPassword">Forgot password?</button>
       <input type="text" class="input-field" id="referralCodeInput" placeholder="Referral code (optional)" data-i18n-placeholder="login.referralCodePlaceholder" style="display:none;text-transform:uppercase;" />
 
       <button class="submit-btn" id="submitBtn">Sign In</button>
@@ -343,6 +385,14 @@
         <button class="resend-link" id="resendOtpBtn" data-i18n="login.resendOtp">Resend OTP</button>
       </div>
       <button class="back-link" id="otpBackBtn" data-i18n="login.back">← Back</button>
+    </div>
+
+    <div id="forgotPasswordView" style="display:none;flex-direction:column;gap:20px;">
+      <div class="otp-sent-to" data-i18n="login.resetSubtitle">Enter your email and we'll send you a link to reset your password.</div>
+      <input type="email" class="input-field" id="resetEmailInput" placeholder="Email address" data-i18n-placeholder="login.emailPlaceholder" />
+
+      <button class="submit-btn" id="sendResetLinkBtn" data-i18n="login.sendResetLink">Send reset link</button>
+      <button class="back-link" id="resetBackBtn" data-i18n="login.backToSignIn">← Back to sign in</button>
     </div>
 
     <div class="error-msg" id="errorMsg"></div>
@@ -401,16 +451,27 @@
       // referral_register's one-time-only enforcement), so hide the field the rest of the time
       // rather than let it sit there implying it does something on the sign-in path.
       document.getElementById('referralCodeInput').style.display = isSignUp ? 'block' : 'none'
+      // Forgot password only makes sense when signing in with a password already set --
+      // hide it on the sign-up side the same way the referral field is hidden on sign-in.
+      // 'flex', not 'block': .forgot-link's own CSS is a flex row (centers the text inside its
+      // 36px tap target and right-aligns it), so 'block' here would collapse that to plain
+      // left-aligned, top-of-box text instead.
+      document.getElementById('forgotPasswordLink').style.display = isSignUp ? 'none' : 'flex'
     }
     updateFormText()
     if (urlReferralCode) document.getElementById('referralCodeInput').value = urlReferralCode
     document.addEventListener('langchange', updateFormText)
+
+    // reset-password.html's expired-link state links back here with ?forgot=1 to reopen the
+    // forgot-password step directly, instead of dropping the student back on plain sign-in.
+    if (new URLSearchParams(window.location.search).get('forgot') === '1') showView('forgotPassword')
 
     // Toggle Sign In / Sign Up
     document.getElementById('toggleLink').addEventListener('click', () => {
       isSignUp = !isSignUp
       updateFormText()
       hideMessages()
+      clearSignInHint()
     })
 
     // Google login
@@ -446,9 +507,23 @@
           showSuccess(t('login','accountCreated'))
         }
       } else {
-        const { error } = await client.auth.signInWithPassword({ email, password })
-        if (error) { showError(t('login','invalidCredentials')) }
-        else { window.location.href = safeRedirectTarget() }
+        // Wrapped in try/catch same as sendResetLink below -- a genuine network failure can
+        // reject rather than resolve with {error} (confirmed against sendResetLink's own real
+        // behavior), and that case must never show the password-reset hint either.
+        try {
+          const { error } = await client.auth.signInWithPassword({ email, password })
+          if (error) {
+            if (isInvalidLoginCredentialsError(error)) showIncorrectCredentialsError()
+            else showError(t('login','invalidCredentials'))
+          } else {
+            // Clears any leftover hint state before navigating away -- the page unloads right
+            // after, so this is mostly defensive (matters only if that redirect is ever delayed).
+            clearSignInHint()
+            window.location.href = safeRedirectTarget()
+          }
+        } catch (e) {
+          showError(t('login','invalidCredentials'))
+        }
       }
     })
 
@@ -466,7 +541,13 @@
       document.getElementById('defaultView').style.display = view === 'default' ? 'flex' : 'none'
       document.getElementById('phoneView').style.display = view === 'phone' ? 'flex' : 'none'
       document.getElementById('otpView').style.display = view === 'otp' ? 'flex' : 'none'
+      document.getElementById('forgotPasswordView').style.display = view === 'forgotPassword' ? 'flex' : 'none'
       hideMessages()
+      // A hint left over from an earlier failed sign-in has no meaning once the student has
+      // navigated to a different view entirely (including the forgot-password step itself,
+      // whichever link opened it) -- never left highlighted on a bare return to sign-in with no
+      // error showing.
+      clearSignInHint()
     }
 
     document.getElementById('phoneBtn').addEventListener('click', () => showView('phone'))
@@ -474,6 +555,128 @@
     document.getElementById('otpBackBtn').addEventListener('click', () => {
       clearInterval(resendTimerInterval)
       showView('phone')
+    })
+
+    // ---------- Forgot password ----------
+    let resetCooldownInterval = null
+
+    // Shared by the quiet link under the password field and the inline "Reset your password"
+    // link a failed sign-in's own error message carries (see showIncorrectCredentialsError) --
+    // both open the same step, prefilled the same way.
+    function openForgotPasswordFromSignIn() {
+      document.getElementById('resetEmailInput').value = document.getElementById('emailInput').value.trim()
+      showView('forgotPassword')
+    }
+    document.getElementById('forgotPasswordLink').addEventListener('click', openForgotPasswordFromSignIn)
+    document.getElementById('resetBackBtn').addEventListener('click', () => {
+      clearInterval(resetCooldownInterval)
+      showView('default')
+    })
+
+    // Supabase's own anti-enumeration design returns this exact same error for a wrong password
+    // AND an email with no account at all -- recognizing this one shape is enough to satisfy
+    // "never reveal which one happened" (this feature must never tell them apart, only show the
+    // hint for either). status !== 400 alone already excludes a network failure (no HTTP
+    // response at all, so no status) and a 429 rate limit; the code/message check narrows it to
+    // this shape specifically, in case some other 400 exists for an unrelated reason. The
+    // message check is a fallback for an SDK version where .code isn't populated.
+    function isInvalidLoginCredentialsError(error) {
+      return !!error && error.status === 400 &&
+        (error.code === 'invalid_credentials' || /invalid login credentials/i.test(error.message || ''))
+    }
+
+    // Removed on any edit to email/password, a switch to sign-up, or a successful sign-in (see
+    // each call site) -- never left highlighted once the failed attempt it was shown for no
+    // longer applies.
+    function clearSignInHint() {
+      document.getElementById('forgotPasswordLink').classList.remove('hint-active')
+    }
+
+    // Error-only (not hideMessages' broader error+success clear): editing the field after a
+    // failed sign-in should drop THIS error/hint, without reaching past it to also hide an
+    // unrelated success message that was never showing at the same time as this one anyway
+    // (showError/showSuccess are already mutually exclusive).
+    function clearSignInError() {
+      document.getElementById('errorMsg').style.display = 'none'
+      clearSignInHint()
+    }
+    document.getElementById('emailInput').addEventListener('input', clearSignInError)
+    document.getElementById('passwordInput').addEventListener('input', clearSignInError)
+
+    // The exact text + inline link requirement 2 asks for, never moving focus off the password
+    // field the student just typed in. Built with createElement/textContent (never innerHTML
+    // from a template string), so nothing in the translated strings can ever be read back as
+    // markup.
+    function showIncorrectCredentialsError() {
+      const el = document.getElementById('errorMsg')
+      el.textContent = ''
+      const textSpan = document.createElement('span')
+      textSpan.textContent = t('login', 'incorrectCredentials') + ' '
+      const link = document.createElement('a')
+      link.href = '#'
+      link.className = 'inline-reset-link'
+      link.textContent = t('login', 'resetYourPassword')
+      link.addEventListener('click', (e) => { e.preventDefault(); openForgotPasswordFromSignIn() })
+      el.appendChild(textSpan)
+      el.appendChild(link)
+      el.style.display = 'block'
+      document.getElementById('successMsg').style.display = 'none'
+      document.getElementById('forgotPasswordLink').classList.add('hint-active')
+    }
+
+    function startResetCooldown() {
+      let seconds = 60
+      const btn = document.getElementById('sendResetLinkBtn')
+      const label = t('login', 'sendResetLink')
+      btn.disabled = true
+      btn.textContent = `${label} (${seconds}s)`
+      clearInterval(resetCooldownInterval)
+      resetCooldownInterval = setInterval(() => {
+        seconds--
+        if (seconds <= 0) {
+          clearInterval(resetCooldownInterval)
+          btn.disabled = false
+          btn.textContent = label
+        } else {
+          btn.textContent = `${label} (${seconds}s)`
+        }
+      }, 1000)
+    }
+
+    async function sendResetLink() {
+      const email = document.getElementById('resetEmailInput').value.trim()
+      if (!email || !email.includes('@')) { showError(t('login', 'enterValidEmail')); return }
+
+      const sendBtn = document.getElementById('sendResetLinkBtn')
+      sendBtn.disabled = true
+
+      // Always ends in the same neutral message, whatever Supabase actually did -- a real
+      // rejection (unknown email, rate limit aside) must never be distinguishable from success,
+      // or this becomes an account-enumeration oracle. Only a rate-limit response gets its own
+      // (still account-silent) message, and re-enables the button instead of starting a cooldown
+      // the user would just be waiting out for nothing.
+      let rateLimited = false
+      try {
+        const { error } = await client.auth.resetPasswordForEmail(email, {
+          redirectTo: window.location.origin + '/reset-password.html'
+        })
+        if (error && error.status === 429) rateLimited = true
+      } catch (e) {
+        // Network/unexpected error -- still show the neutral message below.
+      }
+
+      if (rateLimited) {
+        sendBtn.disabled = false
+        showError(t('login', 'resetLinkRateLimited'))
+        return
+      }
+
+      showSuccess(t('login', 'resetLinkSentMessage'))
+      startResetCooldown()
+    }
+    document.getElementById('sendResetLinkBtn').addEventListener('click', sendResetLink)
+    document.getElementById('resetEmailInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') document.getElementById('sendResetLinkBtn').click()
     })
 
     async function sendOtp() {
