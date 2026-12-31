@@ -6686,8 +6686,9 @@ PYQ_CHAPTER_FALLBACK_LIMIT = 6
 # Columns needed to render a full PYQ card client-side (question, options incl. per-option
 # diagrams, correct answer, difficulty) -- same explicit list already used by
 # /mock-test-questions, kept in sync deliberately rather than select=* (which would also drag
-# each row's embedding vector along for nothing).
-PYQ_CARD_COLUMNS = "id,subject,chapter,year,question,option_a,option_b,option_c,option_d,correct_answer,difficulty,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url"
+# each row's embedding vector along for nothing). question_type is here so is_renderable_mcq
+# (below) can tell an MCQ from a non-MCQ row wherever this constant is used for a select.
+PYQ_CARD_COLUMNS = "id,subject,chapter,year,question,option_a,option_b,option_c,option_d,correct_answer,difficulty,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url,question_type"
 
 # The one filter every student-facing pyq read adds (add_pyq_review_status.sql). is_active is the
 # report/deactivate switch; review_status keeps contractor uploads hidden until an admin approves
@@ -6698,27 +6699,82 @@ PYQ_CARD_COLUMNS = "id,subject,chapter,year,question,option_a,option_b,option_c,
 # pyq_review_gate.py fails if a student path reads pyq without it.
 PYQ_STUDENT_VISIBLE = {"is_active": "eq.true", "review_status": "eq.approved", "language": "eq.en", "source": "eq.pyq"}
 
+# A question an approved/active row should still never reach a student with: an MCQ (question_type
+# missing/blank is treated as "mcq", today's only real value -- see the broken-MCQ audit, 2026-12)
+# with at least one option that has neither text nor its own diagram. Checked in Python, not SQL
+# (the row already came back from Postgres by the time this runs), so it's the one place every
+# student-facing path needs to call before a row reaches a student -- counts, pools and test builds
+# all filter through this (or _filter_renderable_mcqs below) before anything is sized or returned.
+# Non-MCQ types (match_column, assertion_reason, statement_based, ...) are exempt: a blank option on
+# those isn't a data bug.
+def is_renderable_mcq(row: dict) -> bool:
+    qtype = str(row.get("question_type") or "mcq").strip().lower()
+    if qtype != "mcq":
+        return True
+    for letter in ("a", "b", "c", "d"):
+        text = str(row.get(f"option_{letter}") or "").strip()
+        diagram = str(row.get(f"option_{letter}_diagram_url") or "").strip()
+        if not text and not diagram:
+            return False
+    return True
+
+# Logs the "broken MCQ filtered" warning at most once per question id per process -- same
+# module-level dedup-set idiom as _NCERT_FORMULA_KNOWN_BAD_MODELS below, so a chapter with one
+# broken row doesn't spam the log on every single student page load that touches it.
+_BROKEN_MCQ_LOGGED_IDS: set = set()
+
+def _filter_renderable_mcqs(rows: list) -> list:
+    """Drops any row is_renderable_mcq rejects, logging each dropped id once per process. Safe to
+    call on a list that already only has option/diagram/question_type columns partially selected
+    -- a missing key reads as blank/"mcq", the same default the real column would have. Deliberately
+    raises (rather than silently returning []) if `rows` itself isn't a list -- e.g. a PostgREST
+    error body, which is a dict -- so an upstream failure still surfaces as an error response
+    instead of looking like "zero questions available"."""
+    if not isinstance(rows, list):
+        raise TypeError(f"_filter_renderable_mcqs expected a list, got {type(rows).__name__}")
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if is_renderable_mcq(row):
+            out.append(row)
+        else:
+            qid = row.get("id")
+            if qid not in _BROKEN_MCQ_LOGGED_IDS:
+                _BROKEN_MCQ_LOGGED_IDS.add(qid)
+                print(f"broken MCQ filtered: question id={qid}", flush=True)
+    return out
+
 async def _backfill_pyq_chapters(results: list, headers: dict) -> list:
-    """match_pyq (the RPC search_pyq below calls into) doesn't return a chapter column, so this
-    follow-up lookup by id fills it in -- and is also the review gate for the semantic results:
-    the RPC can't be relied on to filter review_status (its live definition isn't visible from
-    here), so any id this lookup doesn't return as student-visible is dropped. A failed lookup
-    drops everything rather than showing rows nobody could check."""
+    """match_pyq (the RPC search_pyq below calls into) doesn't return a chapter column -- nor
+    question_type or the per-option diagram urls -- so this follow-up lookup by id fills all of
+    them in, and is also the review gate for the semantic results: the RPC can't be relied on to
+    filter review_status (its live definition isn't visible from here), so any id this lookup
+    doesn't return as student-visible is dropped. A failed lookup drops everything rather than
+    showing rows nobody could check. The extra columns are what let is_renderable_mcq (called by
+    callers of this function, not here -- see _visible below) correctly judge a semantic-search
+    result row, which otherwise has no diagram-url/question_type info of its own."""
     ids = [r["id"] for r in results if r.get("id")]
     if not ids:
         return []
     resp = await async_client.get(
         f"{SUPABASE_URL}/rest/v1/pyq", headers=headers,
-        params={"id": f"in.({','.join(ids)})", **PYQ_STUDENT_VISIBLE, "select": "id,chapter"}
+        params={"id": f"in.({','.join(ids)})", **PYQ_STUDENT_VISIBLE,
+                "select": "id,chapter,question_type,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url"}
     )
     if resp.status_code != 200:
         print(f"PYQ VISIBILITY LOOKUP FAILED ({resp.status_code}), dropping {len(ids)} results", flush=True)
         return []
-    chapter_by_id = {row["id"]: row.get("chapter") for row in resp.json()}
-    visible = [r for r in results if r.get("id") in chapter_by_id]
+    extra_by_id = {row["id"]: row for row in resp.json()}
+    visible = [r for r in results if r.get("id") in extra_by_id]
     for r in visible:
+        extra = extra_by_id[r["id"]]
         if not r.get("chapter"):
-            r["chapter"] = chapter_by_id[r["id"]]
+            r["chapter"] = extra.get("chapter")
+        r["question_type"] = extra.get("question_type")
+        for letter in ("a", "b", "c", "d"):
+            key = f"option_{letter}_diagram_url"
+            r[key] = extra.get(key)
     return visible
 
 async def search_pyq(query: str, limit: int = 5, chapter: str = ""):
@@ -6771,10 +6827,12 @@ async def search_pyq(query: str, limit: int = 5, chapter: str = ""):
         raw_top_score = rows[0]["similarity"] if rows else None
         return rows, raw_top_score
 
-    # Gate before the limit, so hidden rows that rank highly never use up result slots.
+    # Gate before the limit, so hidden rows (or broken MCQs -- same reasoning) that rank highly
+    # never use up result slots a genuinely renderable row further down could have filled.
     async def _visible(rows, threshold, count):
         above = [r for r in rows if r.get("similarity", 0) >= threshold]
-        return (await _backfill_pyq_chapters(above, headers))[:count]
+        backfilled = await _backfill_pyq_chapters(above, headers)
+        return _filter_renderable_mcqs(backfilled)[:count]
 
     _t_embed0 = time.monotonic() if REPLY_AVAILABILITY_TIMING_LOG else None
     embedding = await _embed(query)
@@ -6855,11 +6913,13 @@ async def search_pyq(query: str, limit: int = 5, chapter: str = ""):
                 "chapter": f"ilike.{chapter}",
                 **PYQ_STUDENT_VISIBLE,
                 "select": PYQ_CARD_COLUMNS,
-                "limit": PYQ_CHAPTER_FALLBACK_LIMIT,
+                # 3x the real limit so filtering out a broken row below still leaves enough of a
+                # pool to fill back up to PYQ_CHAPTER_FALLBACK_LIMIT, sliced after filtering.
+                "limit": PYQ_CHAPTER_FALLBACK_LIMIT * 3,
                 "order": "year.desc",
             },
         )
-        chapter_results = chapter_resp.json() if chapter_resp.status_code == 200 else []
+        chapter_results = _filter_renderable_mcqs(chapter_resp.json())[:PYQ_CHAPTER_FALLBACK_LIMIT] if chapter_resp.status_code == 200 else []
         if chapter_results:
             return chapter_results, "chapter"
 
@@ -14276,7 +14336,7 @@ async def list_diagrams(subject: str = "", class_num: int = 0, _: None = Depends
 # personalised-test.html read off a question object. Includes correct_answer: the legacy endpoints
 # below hand it out (old clients grade on the device); the secure /mock-tests/attempts path strips
 # it via MOCK_TEST_PUBLIC_FIELDS before anything reaches the browser.
-MOCK_QUESTION_COLUMNS = "id,subject,chapter,year,question,option_a,option_b,option_c,option_d,correct_answer,difficulty,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url"
+MOCK_QUESTION_COLUMNS = "id,subject,chapter,year,question,option_a,option_b,option_c,option_d,correct_answer,difficulty,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url,question_type"
 
 async def _sample_random_mock_questions() -> list:
     """Random full mock: 90 Biology + 45 Physics + 45 Chemistry from active pyq rows. Raises if a
@@ -14294,7 +14354,11 @@ async def _sample_random_mock_questions() -> list:
         async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers=headers, params={"subject": "eq.Physics", **PYQ_STUDENT_VISIBLE, "select": MOCK_QUESTION_COLUMNS, "limit": 200}),
         async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers=headers, params={"subject": "eq.Chemistry", **PYQ_STUDENT_VISIBLE, "select": MOCK_QUESTION_COLUMNS, "limit": 200}),
     )
-    bio, phy, che = bio_resp.json(), phy_resp.json(), che_resp.json()
+    # Filtered before sampling, not after -- so a broken row never takes a slot a different,
+    # renderable row from the same 200-row pool could have filled.
+    bio = _filter_renderable_mcqs(bio_resp.json())
+    phy = _filter_renderable_mcqs(phy_resp.json())
+    che = _filter_renderable_mcqs(che_resp.json())
     bio_q = random.sample(bio, min(90, len(bio)))
     phy_q = random.sample(phy, min(45, len(phy)))
     che_q = random.sample(che, min(45, len(che)))
@@ -14467,7 +14531,9 @@ async def get_mock_test_questions_by_id(mock_test_id: int, _: None = Depends(rat
             return {"error": "Mock test not found"}
         if response.status_code >= 400:
             return {"error": response.text}
-        questions = response.json()
+        # A fixed, published, ordered paper -- no pool to refill from, so a broken row just
+        # shrinks the set rather than being backfilled.
+        questions = _filter_renderable_mcqs(response.json())
         return {"questions": questions, "total": len(questions)}
     except Exception as e:
         print(f"MOCK TEST QUESTIONS BY ID ERROR (mock_test_id={mock_test_id}): {e}", flush=True)
@@ -14483,11 +14549,14 @@ async def get_pyq_chapters(subject: str, _: None = Depends(rate_limit(30, 60))):
         # nothing about it required anon access specifically. See the pyq RLS lockdown migration
         # for the full list of readers switched at the same time.
         headers = service_headers()
-        # total: a plain exact count (same query pyqbank.html's own showSubjects/showClasses used
-        # to run directly against Supabase before being routed through this endpoint) -- NOT
-        # derived from summing the chapter counts below, since a row can have is_active=true with
-        # a null chapter (counted here, excluded from every chapter's own bucket) -- summing would
-        # silently undercount by however many such rows exist.
+        # total and the per-chapter counts both now come out of the one paginated loop below,
+        # not a separate quick count=exact HEAD-style query -- counting "total" that way can't
+        # exclude a broken MCQ (is_renderable_mcq is Python-side; Postgres has no column for it),
+        # and a total that includes rows a student can't actually open would contradict the whole
+        # point of this filter. total still counts every renderable row regardless of whether it
+        # has a chapter (a row can have is_active=true with a null chapter, excluded from every
+        # chapter's own bucket below but still counted here) -- summing the chapter buckets would
+        # silently undercount by however many such rows exist, same reasoning as before.
         #
         # await async_client, not the blocking http_requests (sync `requests`) this used to call --
         # found live (2026-09-20) once pyqbank.html started routing its own landing screen through
@@ -14498,24 +14567,18 @@ async def get_pyq_chapters(subject: str, _: None = Depends(rate_limit(30, 60))):
         # behind each other's blocking I/O and the whole page load stalled out past a 30s timeout
         # in real testing. Previously only /admin/pyq-chapters (an admin-only, far lower-traffic
         # tool) called this pattern, which is presumably why it was never caught before.
-        total_resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/pyq",
-            headers={**headers, "Prefer": "count=exact"},
-            params={"subject": f"eq.{subject}", **PYQ_STUDENT_VISIBLE, "select": "id", "limit": 1}
-        )
-        content_range = total_resp.headers.get("content-range", "")
-        tail = content_range.split("/")[-1] if "/" in content_range else ""
-        total = int(tail) if tail.isdigit() else 0
-
+        #
         # A fixed "limit": 2000 here used to silently truncate and undercount once a subject grew
         # past it -- confirmed for real: Biology sits at 2087 active rows and Chemistry at 3385
-        # (Physics, at 512, never showed the bug), so the old single-request version was quietly
+        # (Physics, at 512, never showed the bug), so an earlier single-request version was quietly
         # dropping the last 87 Biology rows and over 1300 Chemistry rows from every chapter's
         # count. Paginated via the Range header instead so this counts the whole table regardless
         # of how large any subject grows.
         counts = {}
+        total = 0
         page_size = 1000
         offset = 0
+        select_cols = "id,chapter,option_a,option_b,option_c,option_d,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url,question_type"
         while True:
             response = await async_client.get(
                 f"{SUPABASE_URL}/rest/v1/pyq",
@@ -14523,14 +14586,14 @@ async def get_pyq_chapters(subject: str, _: None = Depends(rate_limit(30, 60))):
                 params={
                     "subject": f"eq.{subject}",
                     **PYQ_STUDENT_VISIBLE,
-                    "chapter": "not.is.null",
-                    "select": "chapter"
+                    "select": select_cols
                 }
             )
             rows = response.json()
             if not isinstance(rows, list) or not rows:
                 break
-            for r in rows:
+            for r in _filter_renderable_mcqs(rows):
+                total += 1
                 ch = r.get("chapter")
                 if ch and ch.strip():
                     ch = ch.strip()
@@ -14578,27 +14641,28 @@ async def pyq_browse(subject: str, chapter: str, year: int = None, limit: int = 
         if year is not None:
             params["year"] = f"eq.{year}"
         # Paging is opt-in: a caller that never passes limit (savedquestions, tests, chat, the app)
-        # gets the exact same single-shot response as before, byte for byte. Only when limit is
-        # given do we add an explicit order -- without one, Postgres gives no cross-request
-        # ordering guarantee for LIMIT/OFFSET, so two consecutive pages could repeat or skip rows.
-        # id.asc is a stand-in for "today's" order (there was never an explicit ORDER BY to match).
+        # gets the exact same single-shot response as before, byte for byte (now filtered).
         if limit is None:
             response = await async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers=headers, params=params)
             if response.status_code >= 400:
                 return {"error": response.text}
-            return {"questions": response.json()}
-        params["order"] = "id.asc"
-        params["limit"] = limit
-        params["offset"] = offset
-        response = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/pyq", headers={**headers, "Prefer": "count=exact"}, params=params
-        )
+            return {"questions": _filter_renderable_mcqs(response.json())}
+        # Postgres' own LIMIT/OFFSET + count=exact can't know about is_renderable_mcq (it's a
+        # Python-side check, no matching column), so total_count/has_more would silently drift from
+        # what a student can actually open if pagination stayed server-side. Instead this fetches
+        # every matching row once (same unbounded query the no-limit branch above already runs --
+        # chapter-scoped, not the subject-wide scrape the scraping audit was about), filters, then
+        # pages in Python: total_count and has_more are then always exactly the filtered count.
+        response = await async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers=headers, params=params)
         if response.status_code >= 400:
             return {"error": response.text}
-        content_range = response.headers.get("content-range", "")
-        tail = content_range.split("/")[-1] if "/" in content_range else ""
-        total_count = int(tail) if tail.isdigit() else 0
-        questions = response.json()
+        filtered = _filter_renderable_mcqs(response.json())
+        # id.asc is a stand-in for "today's" order (there was never an explicit ORDER BY to match)
+        # -- needed now so repeated calls with increasing offsets see a stable, non-repeating,
+        # non-skipping sequence instead of relying on Postgres' per-request LIMIT/OFFSET ordering.
+        filtered.sort(key=lambda r: r.get("id"))
+        total_count = len(filtered)
+        questions = filtered[offset: offset + limit]
         return {"questions": questions, "total_count": total_count, "has_more": offset + len(questions) < total_count}
     except Exception as e:
         print(f"PYQ BROWSE ERROR (subject={subject}, chapter={chapter}, year={year}, limit={limit}, offset={offset}): {e}", flush=True)
@@ -14653,7 +14717,9 @@ async def _sample_personalised_questions(selections: list, requested_count) -> t
             # gets a chance.
             print(f"PERSONALISED QUESTIONS: pyq fetch failed for subject={sel.subject}: {response.status_code}", flush=True)
             continue
-        pool.extend(response.json())
+        # Filtered before extending the pool, not after -- so `available` (shown to the student)
+        # and the sample drawn from it both already reflect only renderable rows.
+        pool.extend(_filter_renderable_mcqs(response.json()))
     available = len(pool)
     selected = random.sample(pool, min(count, available)) if available else []
     return selected, count, available
@@ -14735,7 +14801,13 @@ async def _catalog_test_questions(subject: str, test_number: int, select: str):
             "select": select
         }
     )
-    return questions_response.json(), rows[0]["title"]
+    # A fixed, curated set -- no pool to refill from, so a broken row just shrinks the count here
+    # rather than being backfilled. Only filtered on success -- an error body here is a dict, not
+    # a row list, same as every other reader of a PostgREST response in this function.
+    questions = questions_response.json()
+    if questions_response.status_code < 400:
+        questions = _filter_renderable_mcqs(questions)
+    return questions, rows[0]["title"]
 
 @app.post("/personalised-catalog-start")
 async def start_personalised_catalog_test(req: PersonalisedCatalogStartRequest, _: None = Depends(rate_limit(20, 60))):
@@ -14779,12 +14851,12 @@ MOCK_TEST_SUBMIT_LIMIT = (30, 600)  # per user: submits (incl. replays) per 10 m
 # pyq/mock_test_questions later can't leak through by default.
 MOCK_TEST_PUBLIC_FIELDS = ("id", "subject", "chapter", "year", "question", "option_a", "option_b", "option_c", "option_d",
                            "difficulty", "diagram_url", "option_a_diagram_url", "option_b_diagram_url",
-                           "option_c_diagram_url", "option_d_diagram_url")
+                           "option_c_diagram_url", "option_d_diagram_url", "question_type")
 # Same per-question shape mockresults.html / personalised-test.html / the app already persist in
 # mock_results.question_details, so scoreboard.html renders server-graded attempts unchanged.
 MOCK_TEST_DETAIL_FIELDS = ("id", "subject", "chapter", "year", "difficulty", "question", "option_a", "option_b",
                            "option_c", "option_d", "correct_answer", "diagram_url", "option_a_diagram_url",
-                           "option_b_diagram_url", "option_c_diagram_url", "option_d_diagram_url")
+                           "option_b_diagram_url", "option_c_diagram_url", "option_d_diagram_url", "question_type")
 MOCK_TEST_SUBJECTS = ("Biology", "Physics", "Chemistry")
 MOCK_TEST_KINDS = {"random": "pyq", "official": "mock_test_questions", "personalised": "pyq", "personalised_catalog": "pyq", "fixed_mock": "pyq"}
 MOCK_TEST_ATTEMPTS_URL = f"{SUPABASE_URL}/rest/v1/mock_test_attempts"
@@ -14969,14 +15041,14 @@ async def mock_test_start(req: MockTestStartRequest, _: None = Depends(rate_limi
                 raise HTTPException(status_code=404, detail="Mock test not found")
             if response.status_code >= 400:
                 raise RuntimeError(f"official questions read failed ({response.status_code})")
-            rows = response.json()
+            rows = _filter_renderable_mcqs(response.json())
         elif req.kind == "fixed_mock":
             response = await _fetch_fixed_mock(mock_name)
             if response is None:
                 raise HTTPException(status_code=404, detail="Mock test not found")
             if response.status_code >= 400:
                 raise RuntimeError(f"fixed mock questions read failed ({response.status_code})")
-            rows = response.json()
+            rows = _filter_renderable_mcqs(response.json())
         elif req.kind == "personalised":
             rows, count, available = await _sample_personalised_questions(req.selections, req.count if req.count is not None else 10)
             extra = {"requested": count, "available": available}
@@ -14991,9 +15063,11 @@ async def mock_test_start(req: MockTestStartRequest, _: None = Depends(rate_limi
     except Exception as e:
         print(f"MOCK TEST START ERROR (kind={req.kind}): {type(e).__name__}", flush=True)
         raise HTTPException(status_code=502, detail="Could not load questions. Please try again.")
+    # Every kind above already filters at its own source; this is a kind-agnostic backstop so a
+    # future kind (or a source that forgets the filter) still can't hand a broken MCQ to a student.
     seen, questions = set(), []
-    for row in rows if isinstance(rows, list) else []:
-        if isinstance(row, dict) and row.get("id") is not None and str(row["id"]) not in seen:
+    for row in _filter_renderable_mcqs(rows if isinstance(rows, list) else []):
+        if row.get("id") is not None and str(row["id"]) not in seen:
             seen.add(str(row["id"]))
             questions.append(row)
     questions = questions[:MOCK_TEST_MAX_QUESTIONS]

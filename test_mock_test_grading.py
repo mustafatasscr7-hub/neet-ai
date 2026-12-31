@@ -48,7 +48,7 @@ RESULT_ROW_KEYS = {"id", "user_id", "score", "correct", "wrong", "skipped", "tot
                    "subject_physics_score", "subject_chemistry_score", "created_at", "source", "mock_test_id", "mock_name", "question_details"}
 DETAIL_KEYS = {"chapter", "correct_answer", "diagram_url", "difficulty", "id", "option_a", "option_a_diagram_url", "option_b",
                "option_b_diagram_url", "option_c", "option_c_diagram_url", "option_d", "option_d_diagram_url", "question",
-               "status", "subject", "userAnswer", "year"}
+               "question_type", "status", "subject", "userAnswer", "year"}
 UUID_TABLES = {"pyq", "mock_results", "mock_test_attempts"}
 
 

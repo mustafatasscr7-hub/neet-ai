@@ -755,6 +755,22 @@
     const { createClient } = supabase;
     const client = createClient(SUPABASE_URL, SUPABASE_KEY);
 
+    // Mirrors server.py's is_renderable_mcq -- kept identical here and in pyqbank.html (the
+    // canonical copy), mocktest.html, savedquestions.html and chat.html. Last line of defence:
+    // the server already filters a broken MCQ (an approved MCQ row with a blank option and no
+    // diagram for it either) out of every student-facing response, but a question that still
+    // somehow reaches this page must never be rendered with an empty option box.
+    function isRenderableMcq(q) {
+      const qtype = String(q.question_type || 'mcq').trim().toLowerCase();
+      if (qtype !== 'mcq') return true;
+      for (const opt of ['a', 'b', 'c', 'd']) {
+        const text = String(q['option_' + opt] || '').trim();
+        const diagram = String(q['option_' + opt + '_diagram_url'] || '').trim();
+        if (!text && !diagram) return false;
+      }
+      return true;
+    }
+
     // ---------- Setup state ----------
     let selectedSubject = null;
     let selectedChapters = new Set();
@@ -884,7 +900,7 @@
           showSetupError('Could not load this test. Try another one.');
           return;
         }
-        questions = data.questions;
+        questions = data.questions.filter(isRenderableMcq);
         selectedSubject = subject;
         selectedChapters = new Set();
         await ensureDifficulties(questions, 'pyq');
@@ -1367,7 +1383,7 @@
           return;
         }
 
-        questions = data.questions;
+        questions = data.questions.filter(isRenderableMcq);
         await ensureDifficulties(questions, 'pyq');
 
         if (data.available < data.requested) {

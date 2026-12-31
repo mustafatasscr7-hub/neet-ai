@@ -2817,6 +2817,22 @@
     const { createClient } = supabase
     const client = createClient(SUPABASE_URL, SUPABASE_KEY)
 
+    // Mirrors server.py's is_renderable_mcq -- kept identical here and in pyqbank.html (the
+    // canonical copy), mocktest.html, personalised-test.html and savedquestions.html. Last line
+    // of defence: the server already filters a broken MCQ (an approved MCQ row with a blank
+    // option and no diagram for it either) out of every search_pyq result, but a question that
+    // still somehow reaches a PYQ card here must never be rendered with an empty option box.
+    function isRenderableMcq(q) {
+      const qtype = String(q.question_type || 'mcq').trim().toLowerCase()
+      if (qtype !== 'mcq') return true
+      for (const opt of ['a', 'b', 'c', 'd']) {
+        const text = String(q['option_' + opt] || '').trim()
+        const diagram = String(q['option_' + opt + '_diagram_url'] || '').trim()
+        if (!text && !diagram) return false
+      }
+      return true
+    }
+
     // Read-only shared-chat view (/share/<id>, rewritten to this same file by vercel.json) --
     // reuses the real app shell/stylesheet/renderer instead of a second copy. Everything that
     // needs to behave differently in this mode checks this one flag rather than forking any
@@ -6507,6 +6523,14 @@ let selectedImages = [];
     async function showPYQModal(questions, matchType = 'exact') {
       const existing = document.getElementById('pyq-modal');
       if (existing) existing.remove();
+
+      // Last line of defence (mirrors server.py's is_renderable_mcq, kept identical here and in
+      // pyqbank.html -- the canonical copy --, mocktest.html, personalised-test.html and
+      // savedquestions.html): the server already filters a broken MCQ out of every search_pyq
+      // result, but a question that still somehow reaches this modal must never be rendered with
+      // an empty option box. Filtered before the dominant-subject detection below, not after, so
+      // the subject tabs/counts are based on what's actually shown.
+      questions = questions.filter(isRenderableMcq);
 
       // Exposed at module level so removeReportedQuestionFromView (called from outside this
       // closure) can splice a reported question out of the SAME array renderPYQQuestions filters
