@@ -48,6 +48,29 @@ def _clear_analytics_queue():
     server._analytics_queue.clear()
 
 
+def read_chat_html_combined(base_dir=None):
+    """Reads chat.html and splices chat.app.js/chat.app.css's content back in at the exact tag
+    positions that replaced them (see tools/extract_chat_inline.py), so a marker/substring check
+    written back when that code was still inline keeps finding the same text, in the same order,
+    as a plain read of chat.html used to return. Python counterpart of test-html-helpers.js's
+    readChatHtmlCombined, for the handful of test_*.py files that check chat.html's own content
+    rather than server.py's."""
+    base_dir = base_dir or os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(base_dir, "chat.html"), encoding="utf-8") as f:
+        html = f.read()
+    with open(os.path.join(base_dir, "chat.app.js"), encoding="utf-8") as f:
+        js = f.read()
+    with open(os.path.join(base_dir, "chat.app.css"), encoding="utf-8") as f:
+        css = f.read()
+    script_tag = '<script src="/chat.app.js"></script>'
+    style_tag = '<link rel="stylesheet" href="/chat.app.css">'
+    assert script_tag in html, "chat.html no longer has the chat.app.js reference -- did it move or get renamed?"
+    assert style_tag in html, "chat.html no longer has the chat.app.css reference -- did it move or get renamed?"
+    html = html.replace(script_tag, f"<script>\n{js}</script>")
+    html = html.replace(style_tag, f"<style>\n{css}</style>")
+    return html
+
+
 def assert_no_new_check_failures(failed_list, before_count):
     """Each test_*.py file's own check(label, condition, ...) helper never raises -- it only
     appends to that file's module-level _failed list and prints "FAIL: ...", so python

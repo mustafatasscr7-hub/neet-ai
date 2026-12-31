@@ -34,7 +34,12 @@ const TEMPLATES = {
 };
 
 function loadFormatter(file, startMarker, endMarker) {
-  const source = fs.readFileSync(path.join(__dirname, file), 'utf8');
+  // chat.html's big inline <script> block now lives in chat.app.js (see
+  // tools/extract_chat_inline.py) -- stitched back in at the same position so the marker below
+  // still finds the same text it always did. settings.js is untouched by that move.
+  const source = file === 'chat.html'
+    ? require('./test-html-helpers').readChatHtmlCombined(__dirname)
+    : fs.readFileSync(path.join(__dirname, file), 'utf8');
   const block = extractBlock(source, startMarker, endMarker, file);
   const sandbox = {
     t: (_ns, key) => TEMPLATES[key],

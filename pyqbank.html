@@ -15,12 +15,16 @@
   <link rel="stylesheet" href="./settings.css">
   <link rel="stylesheet" href="./tint-buttons.css">
   <link rel="stylesheet" href="./question-images.css">
-  <script src="./question-images.js"></script>
+  <!-- defer: no inline script on this page touches katex/marked/DOMPurify/question-images.js's
+       globals at parse time -- every real use is inside an async function that awaits a Supabase
+       round trip first (showSubjects(), etc.), so the shell renders before any of these downloads
+       are even requested, let alone block on them. -->
+  <script src="./question-images.js" defer></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
-  <script src="./math-format.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" defer></script>
+  <script src="./math-format.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js" defer></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: 'Inter', sans-serif; background: #0d0d0d; color: #ececec; min-height: 100vh; user-select: none; -webkit-user-select: none; }

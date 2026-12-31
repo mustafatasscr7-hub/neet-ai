@@ -15,10 +15,13 @@
   <link rel="stylesheet" href="./settings.css">
   <link rel="stylesheet" href="./test-navigator.css">
   <link rel="stylesheet" href="./question-images.css">
-  <script src="./question-images.js"></script>
+  <!-- defer: no inline script on this page touches katex/question-images.js's globals at parse
+       time -- every real use (checkForResumableMockTest(), loadSavedMocks(), etc.) is inside an
+       async function gated on a Supabase round trip or a confirm-modal/button click first. -->
+  <script src="./question-images.js" defer></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
-  <script src="./math-format.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" defer></script>
+  <script src="./math-format.js" defer></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: 'Inter', sans-serif; background: #0d0d0d; color: #ececec; height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; user-select: none; -webkit-user-select: none; }
