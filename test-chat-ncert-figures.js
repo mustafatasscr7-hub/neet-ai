@@ -52,12 +52,19 @@ const exportNames = [
 // addEventListener) than makeModule's minimal one needs for the figure-rendering tests above.
 const lightboxExportNames = ['showImageLightbox', 'closeImageLightbox', '_imageLightboxEscHandler'];
 
-function fakeImg(figurePath, alt) {
+function fakeImg(figurePath, caption) {
   return {
-    _src: '', _onerror: null, alt: alt || '', _replacement: null,
+    _src: '', _onerror: null, alt: caption || '', _replacement: null,
     get src() { return this._src; }, set src(v) { this._src = v; },
     get onerror() { return this._onerror; }, set onerror(fn) { this._onerror = fn; },
-    getAttribute(name) { return name === 'data-ncert-figure-path' ? figurePath : null; },
+    // data-ncert-figure-caption (not .alt, which now always has a generic "NCERT figure"
+    // fallback baked in -- see renderNcertFigureHtml's own comment) is what the real
+    // hydrateNcertFigureImages reads for its fallback box's text.
+    getAttribute(name) {
+      if (name === 'data-ncert-figure-path') return figurePath;
+      if (name === 'data-ncert-figure-caption') return caption || '';
+      return null;
+    },
     replaceWith(el) { this._replacement = el; },
   };
 }
@@ -87,6 +94,10 @@ function makeModule({ session, fetchImpl } = {}) {
     API_BASE: 'https://api.test',
     client: { auth: { getSession: async () => ({ data: { session: session === undefined ? { access_token: 'tok' } : session } }) } },
     showImageLightbox() {},
+    // Same deterministic placeholder convention as the lightbox sandbox below (and
+    // test-chat-unfinished-answer.js etc.) -- a stable, i18n-wording-independent string to
+    // assert against, not the real English/Hindi text.
+    t(ns, key) { return `T:${ns}.${key}`; },
   };
   vm.createContext(sandbox);
   const wrapped = `(function() { ${escapeHtmlBlock}\n${figureBlock}\n${mainBlock}\nreturn { ${exportNames.join(', ')} }; })()`;
@@ -167,11 +178,16 @@ async function test(name, fn) {
     assert(htmlOut.includes('class="ncert-figure-block"'), htmlOut);
     assert(htmlOut.includes('data-ncert-figure-path="ncert-figures/abc.webp"'), htmlOut);
     assert(htmlOut.includes('loading="lazy"'), htmlOut);
-    assert(htmlOut.includes('alt="A &lt;diagram&gt; &amp; its parts"'), htmlOut);
+    // alt combines the generic (i18n'd) "NCERT figure" label with the caption -- a screen
+    // reader always has at least the label to announce, even when a figure has no caption.
+    assert(htmlOut.includes('alt="T:common.ncertFigureAlt: A &lt;diagram&gt; &amp; its parts"'), htmlOut);
     assert(htmlOut.includes('class="ncert-figure-caption">A &lt;diagram&gt; &amp; its parts<'), htmlOut);
-    // The overlay's caption comes from this.alt (browser-decoded), never a second string literal
-    // concatenated into the onclick attribute -- see this call site's own comment for why.
-    assert(htmlOut.includes('onclick="if(this.src) showImageLightbox(this.src, this.alt)"'), htmlOut);
+    // The overlay's caption comes from the element's own data-ncert-figure-caption attribute
+    // (browser-decoded), never a second string literal concatenated into the onclick attribute
+    // -- see this call site's own comment for why. Carried separately from .alt now (which
+    // always has the generic label baked in too) so the lightbox never shows that label as a
+    // caption line for a figure that never had a real one.
+    assert(htmlOut.includes("onclick=\"if(this.src) showImageLightbox(this.src, this.getAttribute('data-ncert-figure-caption'))\""), htmlOut);
   });
 
   await test('no path -> empty string (never a broken <img> with no src attribute at all)', () => {
@@ -180,11 +196,12 @@ async function test(name, fn) {
     assert.strictEqual(mod.renderNcertFigureHtml(null), '');
   });
 
-  await test('empty caption -> img still renders, no caption line, alt is empty', () => {
+  await test('empty caption -> img still renders, no caption line, alt falls back to the generic label', () => {
     const { mod } = makeModule();
     const htmlOut = mod.renderNcertFigureHtml({ path: 'ncert-figures/x.png', caption: '' });
-    assert(htmlOut.includes('alt=""'), htmlOut);
-    assert(!htmlOut.includes('ncert-figure-caption'), htmlOut);
+    assert(htmlOut.includes('alt="T:common.ncertFigureAlt"'), htmlOut);
+    assert(htmlOut.includes('data-ncert-figure-caption=""'), htmlOut);
+    assert(!htmlOut.includes('class="ncert-figure-caption"'), htmlOut);
   });
 
   await test('renderNcertFiguresHtml: empty/absent list -> empty string', () => {

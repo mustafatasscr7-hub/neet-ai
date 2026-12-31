@@ -62,6 +62,18 @@
     const sendBtn = document.getElementById('sendBtn');
     const inputArea = document.getElementById('inputArea');
 
+    // #sendBtn shows one of two icons (#sendIcon/#stopIcon) depending on isStreaming -- its
+    // aria-label has to track that same switch, or a screen-reader user would be told "Send
+    // message" while the button is actually wired to abort the in-flight stream. Centralized
+    // here so every place that flips the icons (streamAIResponse start/end, the Stop click
+    // handler, retryMessage) can't update one half and forget the other.
+    function setSendButtonStreaming(streaming) {
+      document.getElementById('sendIcon').style.display = streaming ? 'none' : 'block';
+      document.getElementById('stopIcon').style.display = streaming ? 'block' : 'none';
+      sendBtn.setAttribute('aria-label', t('chat', streaming ? 'stopGenerating' : 'sendMessage'));
+      sendBtn.setAttribute('data-i18n-aria-label', streaming ? 'chat.stopGenerating' : 'chat.sendMessage');
+    }
+
     // Clicking/tapping anywhere inside a message-box container focuses its textarea and puts
     // the caret at the end -- previously only a click exactly on the text line did anything.
     // "Anywhere inside" means the whole container, not just .input-wrapper's own rounded box:
@@ -1252,12 +1264,15 @@ let selectedImages = [];
       const path = fig && fig.path ? String(fig.path) : '';
       if (!path) return '';
       const safeCaption = escapeHtml(fig.caption ? String(fig.caption) : '');
-      // this.alt (not a second string literal baked into the onclick attribute) is what the
-      // overlay gets as its caption -- the browser hands back the already-entity-decoded plain
-      // text, so a caption containing a quote/apostrophe (common in biology terms) can never
-      // break out of the onclick attribute the way concatenating it into the JS source here would.
+      const figureLabel = escapeHtml(t('common', 'ncertFigureAlt'));
+      // alt always has something to announce, even with no caption -- but the lightbox's own
+      // caption line (a separate, deliberately unchanged concern) must only ever show when
+      // there really is one, so it's carried via its own data attribute now rather than reusing
+      // .alt the way this used to (which would otherwise put a never-before-shown "NCERT
+      // figure" caption line on screen for every figure that has none).
+      const altText = safeCaption ? `${figureLabel}: ${safeCaption}` : figureLabel;
       return `<div class="ncert-figure-block">` +
-        `<img class="ncert-figure-img" data-ncert-figure-path="${escapeHtml(path)}" alt="${safeCaption}" loading="lazy" onclick="if(this.src) showImageLightbox(this.src, this.alt)">` +
+        `<img class="ncert-figure-img" data-ncert-figure-path="${escapeHtml(path)}" data-ncert-figure-caption="${safeCaption}" alt="${altText}" loading="lazy" onclick="if(this.src) showImageLightbox(this.src, this.getAttribute('data-ncert-figure-caption'))">` +
         (safeCaption ? `<div class="ncert-figure-caption">${safeCaption}</div>` : '') +
         `</div>`;
     }
@@ -1281,7 +1296,11 @@ let selectedImages = [];
           img.onerror = null;
           const box = document.createElement('div');
           box.className = 'ncert-figure-fallback';
-          box.textContent = img.alt || 'Figure not available';
+          // The figure's own caption (not img.alt, which now always has a generic "NCERT
+          // figure" fallback baked in for accessibility -- reading it here would show that
+          // generic text in this box even when there never was a caption, changing what this
+          // already-existing fallback renders on screen).
+          box.textContent = img.getAttribute('data-ncert-figure-caption') || 'Figure not available';
           img.replaceWith(box);
         };
         img.onerror = async () => {
@@ -2016,7 +2035,7 @@ let selectedImages = [];
         wrap.style.cssText = 'position:relative;display:inline-block;';
         wrap.innerHTML = `
           <img src="${img.data}" style="width:60px;height:60px;object-fit:cover;border-radius:8px;border:1px solid #2a2a2a;display:block;"/>
-          <button onclick="removeImageAttachment(${i})" style="position:absolute;top:-6px;right:-6px;background:#333;border:none;color:#ccc;cursor:pointer;font-size:11px;width:18px;height:18px;border-radius:50%;display:flex;align-items:center;justify-content:center;">✕</button>
+          <button onclick="removeImageAttachment(${i})" aria-label="${t('chat', 'removeAttachment')}" data-i18n-aria-label="chat.removeAttachment" style="position:absolute;top:-6px;right:-6px;background:#333;border:none;color:#ccc;cursor:pointer;font-size:11px;width:18px;height:18px;border-radius:50%;display:flex;align-items:center;justify-content:center;">✕</button>
         `;
         container.appendChild(wrap);
       });
@@ -3069,6 +3088,8 @@ let selectedImages = [];
       header.style.cssText = 'display:flex;justify-content:flex-end;align-items:center;width:100%;margin-bottom:8px;';
       const closeBtn = document.createElement('button');
       closeBtn.textContent = '✕';
+      closeBtn.setAttribute('aria-label', t('chat', 'mermaidModalClose'));
+      closeBtn.setAttribute('data-i18n-aria-label', 'chat.mermaidModalClose');
       closeBtn.style.cssText = 'background:none;border:none;color:#888;font-size:20px;cursor:pointer;flex-shrink:0;';
       closeBtn.onclick = () => modal.remove();
       header.appendChild(closeBtn);
@@ -3834,6 +3855,8 @@ let selectedImages = [];
 
       const closeBtn2 = document.createElement('button');
       closeBtn2.textContent = '✕';
+      closeBtn2.setAttribute('aria-label', t('chat', 'pyqModalClose'));
+      closeBtn2.setAttribute('data-i18n-aria-label', 'chat.pyqModalClose');
       closeBtn2.className = 'pyq-modal-close';
       closeBtn2.style.cssText = 'background:none;border:none;color:#888;font-size:20px;cursor:pointer;';
       closeBtn2.onclick = () => modal.remove();
@@ -3912,7 +3935,7 @@ let selectedImages = [];
               if (q['option_' + opt] || q['option_' + opt + '_diagram_url']) {
                 const optEl = document.createElement('div');
                 optEl.className = 'pyq-opt';
-                const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}" style="max-width:100%;height:auto;border-radius:6px;margin-top:6px;border:1px solid #3a3a5e;display:block;">` : '';
+                const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}" alt="${escapeHtml(t('common','optionDiagramAlt').replace('{letter}', opt.toUpperCase()))}" style="max-width:100%;height:auto;border-radius:6px;margin-top:6px;border:1px solid #3a3a5e;display:block;">` : '';
                 optEl.innerHTML = escapeHtml(opt.toUpperCase() + ') ' + (q['option_' + opt] || '')) + optImg;
                 optionEls[opt] = optEl;
                 optionsDiv.appendChild(optEl);
@@ -4130,7 +4153,12 @@ let selectedImages = [];
           if (q.diagram_url) {
             const diagramWrap = document.createElement('div');
             diagramWrap.style.cssText = 'margin-bottom:12px;';
-            const diagramAdapter = { image_url: q.diagram_url, name: 'Diagram for this question', description: null };
+            // name stays the original literal (shown as the modal's own visible title via
+            // diagramDisplayName -- untouched, out of scope here) -- altText is the separate,
+            // i18n'd field buildDiagramImage's img.alt actually reads, so this question's
+            // diagram gets an accessible name in the student's current language without
+            // changing what that modal title shows on screen.
+            const diagramAdapter = { image_url: q.diagram_url, name: 'Diagram for this question', altText: t('common', 'stemDiagramAlt'), description: null };
             diagramWrap.appendChild(buildDiagramImage(diagramAdapter, { maxHeight: '260px', onClick: () => showDiagramModal(diagramAdapter) }));
             card.appendChild(diagramWrap);
           }
@@ -4208,7 +4236,12 @@ let selectedImages = [];
       container.appendChild(skeleton);
 
       const img = document.createElement('img');
-      img.alt = diagramDisplayName(diagram);
+      // altText (when given) is a separate, i18n'd accessibility label distinct from
+      // diagramDisplayName -- the visible modal title (showDiagramModal) and this alt used to
+      // be the exact same value; a PYQ-card diagram has no real per-row name/name_hi of its own
+      // to vary by language the way a diagrams-table row does, so its alt is given its own
+      // translated text here instead, leaving the (unrelated, out of scope) visible title alone.
+      img.alt = diagram.altText || diagramDisplayName(diagram);
       img.style.cssText = `max-width:100%;max-height:${maxHeight};display:none;border-radius:6px;opacity:0;transform:scale(0.98);transition:opacity 0.35s ease,transform 0.35s ease;${onClick ? 'cursor:pointer;' : ''}`;
       if (onClick) img.onclick = onClick;
 
@@ -4313,6 +4346,8 @@ let selectedImages = [];
       const closeBtn = document.createElement('button');
       closeBtn.className = 'diagram-modal-close';
       closeBtn.textContent = '✕';
+      closeBtn.setAttribute('aria-label', t('chat', 'diagramModalClose'));
+      closeBtn.setAttribute('data-i18n-aria-label', 'chat.diagramModalClose');
       closeBtn.style.cssText = 'background:none;border:none;color:#888;font-size:20px;cursor:pointer;flex-shrink:0;';
       closeBtn.onclick = closeDiagramModal;
       rightGroup.appendChild(closeBtn);
@@ -4386,8 +4421,13 @@ let selectedImages = [];
       const closeBtn = document.createElement('button');
       closeBtn.textContent = '✕';
       closeBtn.setAttribute('aria-label', t('chat', 'imageLightboxClose'));
+      closeBtn.setAttribute('data-i18n-aria-label', 'chat.imageLightboxClose');
       closeBtn.style.cssText = 'position:fixed;top:20px;right:24px;background:rgba(30,30,46,0.85);border:none;color:#fff;font-size:20px;width:40px;height:40px;border-radius:50%;cursor:pointer;display:flex;align-items:center;justify-content:center;z-index:1101;';
       closeBtn.onclick = closeImageLightbox;
+
+      // Full-size NCERT figure/diagram -- its alt mirrors the visible caption when there is one
+      // (same text, so nothing new for the student to read), or a generic fallback otherwise.
+      img.alt = caption || t('common', 'ncertFigureAlt');
       modal.appendChild(closeBtn);
 
       document.body.appendChild(modal);
@@ -8518,7 +8558,7 @@ function plainTextFromMarkdown(text) {
       const welcome = document.createElement('div');
       welcome.className = 'welcome';
       welcome.id = 'welcome';
-      welcome.innerHTML = `<div class="welcome-greeting-row"><img src="/assets/logo.svg" alt="NEET-AI" class="welcome-logo" /><h2 id="welcomeGreeting">${t('chat','welcomeHeading')}</h2></div><div class="welcome-search"><div id="welcome-attachment-preview-inner" style="display:none;"></div><div class="welcome-search-row"><button id="welcomePlusBtn" onclick="togglePlusMenu(this)" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Add attachment"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button><textarea id="welcomeInput" rows="1" placeholder="${t('chat','askPlaceholder')}"></textarea><button id="welcomeVoiceBtn" class="voice-btn" onclick="toggleVoice()" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Voice input"><svg class="voice-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button class="welcome-send" id="welcomeSend"><svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.59 5.58L20 12l-8-8-8 8z"/></svg></button></div></div><div class="input-hint">${t('chat','disclaimerMistakes')}</div><div class="input-hint input-hint-source">${t('chat','disclaimerSource')}</div>`;
+      welcome.innerHTML = `<div class="welcome-greeting-row"><img src="/assets/logo.svg" alt="NEET-AI" class="welcome-logo" /><h2 id="welcomeGreeting">${t('chat','welcomeHeading')}</h2></div><div class="welcome-search"><div id="welcome-attachment-preview-inner" style="display:none;"></div><div class="welcome-search-row"><button id="welcomePlusBtn" onclick="togglePlusMenu(this)" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Add attachment"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button><textarea id="welcomeInput" rows="1" placeholder="${t('chat','askPlaceholder')}"></textarea><button id="welcomeVoiceBtn" class="voice-btn" onclick="toggleVoice()" style="background:transparent;border:none;color:#666;cursor:pointer;padding:6px;display:flex;align-items:center;flex-shrink:0;border-radius:8px;" title="Voice input"><svg class="voice-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button class="welcome-send" id="welcomeSend" aria-label="${t('chat','send')}" data-i18n-aria-label="chat.send"><svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.59 5.58L20 12l-8-8-8 8z"/></svg></button></div></div><div class="input-hint">${t('chat','disclaimerMistakes')}</div><div class="input-hint input-hint-source">${t('chat','disclaimerSource')}</div>`;
       chatWindow.appendChild(welcome);
       renderWelcomeGreeting();
       document.getElementById('welcomeInput').addEventListener('keydown', function(e) {
@@ -9295,8 +9335,7 @@ function plainTextFromMarkdown(text) {
       // block at the bottom of this function can still read whatever had actually streamed in
       // before a disconnect/provider failure/Stop -- see saveUnfinishedAnswer.
       let fullText = '';
-      document.getElementById('sendIcon').style.display = 'none';
-      document.getElementById('stopIcon').style.display = 'block';
+      setSendButtonStreaming(true);
 
       // A retry reuses the existing message row in place (see retryTarget below) -- it must
       // never get the normal new-message typing row appended elsewhere in chatWindow, or the
@@ -9533,8 +9572,7 @@ function plainTextFromMarkdown(text) {
           isStreaming = false;
           tryApplyPendingOpenChatAction();
           streamController = null;
-          document.getElementById('sendIcon').style.display = 'block';
-          document.getElementById('stopIcon').style.display = 'none';
+          setSendButtonStreaming(false);
           scrollBottom();
           focusMessageInput();
           sfbAfterStream(false);
@@ -10431,8 +10469,7 @@ function plainTextFromMarkdown(text) {
       isStreaming = false;
       tryApplyPendingOpenChatAction();
       streamController = null;
-      document.getElementById('sendIcon').style.display = 'block';
-      document.getElementById('stopIcon').style.display = 'none';
+      setSendButtonStreaming(false);
       // scrollBottom() must run BEFORE userScrolled resets below -- it reads that flag to decide
       // whether to move the view at all, so resetting first would force a snap to the bottom here
       // even when the student deliberately scrolled away mid-stream to read something. Resetting
@@ -13583,6 +13620,12 @@ function plainTextFromMarkdown(text) {
         btn.textContent = 'Start free';
         btn.onclick = () => { window.location.href = '/login.html'; };
       }
+      // The static "Share chat" aria-label (chat.html) is only a fallback for the brief window
+      // before this runs -- aria-label takes priority over visible text content for a screen
+      // reader's accessible-name computation, so it must be cleared once real, more specific
+      // text ("Open original chat", etc.) is set above, or that text would never be announced.
+      btn.removeAttribute('aria-label');
+      btn.removeAttribute('data-i18n-aria-label');
       bar.style.display = 'flex';
     }
 
@@ -13874,8 +13917,7 @@ function plainTextFromMarkdown(text) {
         if (streamController) { streamController.abort(); streamController = null; }
         isStreaming = false;
         tryApplyPendingOpenChatAction();
-        document.getElementById('sendIcon').style.display = 'block';
-        document.getElementById('stopIcon').style.display = 'none';
+        setSendButtonStreaming(false);
         document.querySelectorAll('.typing-row').forEach(r => { clearInterval(r._thinkingInterval); r.remove(); });
         // A retry's loader (.inline-regen-spinner, appended inside the existing bubble -- see
         // streamAIResponse's retryTarget branch) used to be left on screen here: this handler only
@@ -13902,7 +13944,7 @@ function openSettings() {
         <div class="settings-modal-panel">
 
           <!-- Close button -->
-          <button class="settings-modal-close" onclick="closeSettingsModal()" style="position:absolute;top:16px;right:16px;width:36px;height:36px;display:flex;align-items:center;justify-content:center;background:transparent;border:none;color:#666;cursor:pointer;font-size:20px;z-index:10;">✕</button>
+          <button class="settings-modal-close" onclick="closeSettingsModal()" aria-label="${t('chat', 'settingsModalClose')}" data-i18n-aria-label="chat.settingsModalClose" style="position:absolute;top:16px;right:16px;width:36px;height:36px;display:flex;align-items:center;justify-content:center;background:transparent;border:none;color:#666;cursor:pointer;font-size:20px;z-index:10;">✕</button>
 
           <!-- Left sidebar: desktop only now (mobile uses .settings-mobile-list/.settings-mobile-back-header below instead) -->
           <div class="settings-sidebar">

@@ -64,6 +64,10 @@ function applyTranslations() {
     const [ns, key] = el.getAttribute('data-i18n-aria-label').split('.');
     el.setAttribute('aria-label', t(ns, key));
   });
+  document.querySelectorAll('[data-i18n-alt]').forEach(el => {
+    const [ns, key] = el.getAttribute('data-i18n-alt').split('.');
+    el.alt = t(ns, key);
+  });
   document.querySelectorAll('[data-i18n-html]').forEach(el => {
     const [ns, key] = el.getAttribute('data-i18n-html').split('.');
     el.innerHTML = t(ns, key);
@@ -77,7 +81,7 @@ function applyTranslations() {
   document.querySelectorAll('.lang-toggle').forEach(btn => {
     // Icon itself is a static globe (standard language-switcher convention);
     // the button now opens a language menu rather than toggling directly.
-    btn.setAttribute('aria-label', 'Select language');
+    btn.setAttribute('aria-label', t('common', 'selectLanguage'));
     btn.setAttribute('aria-haspopup', 'true');
   });
 
@@ -305,7 +309,14 @@ const TRANSLATIONS = {
       loading: 'Loading...',
       biology: 'Biology',
       physics: 'Physics',
-      chemistry: 'Chemistry'
+      chemistry: 'Chemistry',
+      // Accessibility labelling (aria-label/alt) -- icon-only buttons and question images
+      // that have no visible text of their own to announce otherwise.
+      openCloseSidebar: 'Open or close sidebar',
+      selectLanguage: 'Select language',
+      stemDiagramAlt: 'Diagram for this question',
+      optionDiagramAlt: 'Diagram for option {letter}',
+      ncertFigureAlt: 'NCERT figure'
     },
     hi: {
       backToNeetAi: '← NEET-AI पर वापस जाएँ',
@@ -314,7 +325,12 @@ const TRANSLATIONS = {
       loading: 'लोड हो रहा है...',
       biology: 'जीव विज्ञान',
       physics: 'भौतिक विज्ञान',
-      chemistry: 'रसायन विज्ञान'
+      chemistry: 'रसायन विज्ञान',
+      openCloseSidebar: 'साइडबार खोलें या बंद करें',
+      selectLanguage: 'भाषा चुनें',
+      stemDiagramAlt: 'इस प्रश्न के लिए डायग्राम',
+      optionDiagramAlt: 'विकल्प {letter} के लिए डायग्राम',
+      ncertFigureAlt: 'NCERT डायग्राम'
     }
   },
 
@@ -556,6 +572,16 @@ const TRANSLATIONS = {
       pdfPanelCloseTab: 'Close tab',
       pdfPanelExpand: 'Expand',
       imageLightboxClose: 'Close',
+      // Accessibility labelling (aria-label) -- icon-only buttons with no visible text.
+      send: 'Send',
+      sendMessage: 'Send message',
+      stopGenerating: 'Stop generating',
+      removeAttachment: 'Remove attachment',
+      shareChatAction: 'Share chat',
+      mermaidModalClose: 'Close',
+      pyqModalClose: 'Close',
+      diagramModalClose: 'Close',
+      settingsModalClose: 'Close',
       pdfPanelZoomLabel: 'Zoom',
       pdfPanelFitWidth: 'Fit width',
       pdfPanelDownload: 'Download',
@@ -845,6 +871,15 @@ const TRANSLATIONS = {
       pdfPanelCloseTab: 'टैब बंद करें',
       pdfPanelExpand: 'विस्तृत करें',
       imageLightboxClose: 'बंद करें',
+      send: 'भेजें',
+      sendMessage: 'संदेश भेजें',
+      stopGenerating: 'जनरेट करना बंद करें',
+      removeAttachment: 'अटैचमेंट हटाएं',
+      shareChatAction: 'चैट शेयर करें',
+      mermaidModalClose: 'बंद करें',
+      pyqModalClose: 'बंद करें',
+      diagramModalClose: 'बंद करें',
+      settingsModalClose: 'बंद करें',
       pdfPanelZoomLabel: 'ज़ूम',
       pdfPanelFitWidth: 'चौड़ाई के अनुसार',
       pdfPanelDownload: 'डाउनलोड',
