@@ -986,7 +986,7 @@ function generateScorecard() {
           let cls = 'q-option';
           if (opt === correctAns) cls += ' correct-ans';
           if (opt === userAns && opt !== correctAns) cls += ' wrong-ans';
-          const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-diagram-img q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}">` : '';
+          const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-diagram-img q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}" alt="${escapeHtml(t('common','optionDiagramAlt').replace('{letter}', opt.toUpperCase()))}">` : '';
           return `<div class="${cls}">${opt.toUpperCase()}) ${renderMathInText(q['option_' + opt])}${optImg}</div>`;
         }).join('');
 
@@ -1000,7 +1000,7 @@ function generateScorecard() {
             ${q.id ? metaActionsHtml(q.difficulty, q.id) : ''}
           </div>
           <div class="q-text">${applySpecialFormattingOnly_ML(q.question)}</div>
-          ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${escapeHtml(q.diagram_url)}">` : ''}
+          ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${escapeHtml(q.diagram_url)}" alt="${escapeHtml(t('common','stemDiagramAlt'))}" data-i18n-alt="common.stemDiagramAlt">` : ''}
           <div class="q-options">${opts}</div>
           ${q.userAnswer ? `<div class="your-answer-note" style="font-size:11px;color:#555;margin-bottom:8px;">${t('mockresults','yourAnswer')} ${q.userAnswer?.toUpperCase()}</div>` : ''}
           <button id="save-${i}" class="save-question-btn" onclick="saveFromResults(${i})">${t('mockresults','saveQuestion')}</button>

@@ -301,7 +301,7 @@
       <div class="logo-icon">
         <img src="assets/logo.svg" alt="NEET-AI" width="24" height="24" />
       </div>
-      <button onclick="toggleSidebar()" style="background:transparent;border:none;color:#666;cursor:pointer;padding:4px;border-radius:6px;display:flex;align-items:center;">
+      <button onclick="toggleSidebar()" aria-label="Open or close sidebar" data-i18n-aria-label="common.openCloseSidebar" style="background:transparent;border:none;color:#666;cursor:pointer;padding:4px;border-radius:6px;display:flex;align-items:center;">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
       </button>
     </div>
@@ -885,7 +885,11 @@
       container.appendChild(skeleton);
 
       const img = document.createElement('img');
-      img.alt = diagram.name || 'Diagram';
+      // altText (when given) is a separate, more descriptive accessibility label than the
+      // visible diagram.name/title -- e.g. a PYQ stem diagram's own card has no real "name" of
+      // its own, only the chapter it's adapted from for the title text, so re-using that as alt
+      // would leave a screen reader with less than "a diagram" to go on.
+      img.alt = diagram.altText || diagram.name || 'Diagram';
       img.style.cssText = `max-width:100%;max-height:${maxHeight};display:none;border-radius:6px;opacity:0;transform:scale(0.98);transition:opacity 0.35s ease,transform 0.35s ease;${onClick ? 'cursor:pointer;' : ''}`;
       if (onClick) img.onclick = onClick;
 
@@ -1001,7 +1005,7 @@
           let cls = 'review-q-option';
           if (opt === correctAns) cls += ' correct-ans';
           if (opt === userAns && opt !== correctAns) cls += ' wrong-ans';
-          const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="review-q-diagram-img q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}">` : '';
+          const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="review-q-diagram-img q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}" alt="${escapeHtml(t('common','optionDiagramAlt').replace('{letter}', opt.toUpperCase()))}">` : '';
           return `<div class="${cls}">${opt.toUpperCase()}) ${renderMathInText(q['option_' + opt])}${optImg}</div>`;
         }).join('');
 
@@ -1044,7 +1048,7 @@
         if (!q.diagram_url) return;
         const host = diagHosts[diagIndex++];
         if (!host) return;
-        const diagram = { image_url: q.diagram_url, name: q.chapter || 'Diagram', description: null };
+        const diagram = { image_url: q.diagram_url, name: q.chapter || 'Diagram', altText: t('common', 'stemDiagramAlt'), description: null };
         host.appendChild(buildDiagramImage(diagram, { maxHeight: '220px', onClick: () => showDiagramModal(diagram) }));
       });
     }
