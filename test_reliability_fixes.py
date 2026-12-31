@@ -469,7 +469,11 @@ def test_sample_personalised_questions_skips_failed_subject():
         async def get(self, url, headers=None, params=None, **kw):
             if params.get("subject") == "eq.Physics":
                 return FakeResp(500, data={"message": "internal error", "code": "500"}, text="error")
-            return FakeResp(200, [{"id": "q1", "subject": "Biology"}, {"id": "q2", "subject": "Biology"}])
+            # option_a..d non-blank: server.py's is_renderable_mcq (the broken-MCQ safety net)
+            # would otherwise treat these minimal fixture rows as broken (all options blank) and
+            # drop them from the pool, which isn't what this test is about.
+            opts = {"option_a": "A", "option_b": "B", "option_c": "C", "option_d": "D"}
+            return FakeResp(200, [{"id": "q1", "subject": "Biology", **opts}, {"id": "q2", "subject": "Biology", **opts}])
 
     saved = server.async_client
     server.async_client = FakePyqClient()

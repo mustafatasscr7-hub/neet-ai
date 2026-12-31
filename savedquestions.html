@@ -397,6 +397,22 @@
     const { createClient } = supabase;
     const client = createClient(SUPABASE_URL, SUPABASE_KEY);
 
+    // Mirrors server.py's is_renderable_mcq -- kept identical here and in pyqbank.html (the
+    // canonical copy), mocktest.html, personalised-test.html and chat.html. Last line of defence:
+    // saved_questions is a client-side copy taken at save time (no server endpoint reads it for
+    // this page), so a row saved before this filter existed could still have a blank option with
+    // no diagram -- that question must never be rendered with an empty option box.
+    function isRenderableMcq(q) {
+      const qtype = String(q.question_type || 'mcq').trim().toLowerCase();
+      if (qtype !== 'mcq') return true;
+      for (const opt of ['a', 'b', 'c', 'd']) {
+        const text = String(q['option_' + opt] || '').trim();
+        const diagram = String(q['option_' + opt + '_diagram_url'] || '').trim();
+        if (!text && !diagram) return false;
+      }
+      return true;
+    }
+
     let allQuestions = [];
     let currentFilter = 'all';
 
@@ -1229,7 +1245,7 @@
         document.getElementById('questionsList').innerHTML = `<div class="empty">${t('savedquestions','failedLoadSaved')}</div>`;
         return;
       }
-      allQuestions = data;
+      allQuestions = data.filter(isRenderableMcq);
       await ensureDifficulties(allQuestions, 'pyq', 'question_id');
       // Also the language-switch callback -- re-apply the active chip/level rather than showing
       // everything under a chip that still reads "Biology · Difficult".

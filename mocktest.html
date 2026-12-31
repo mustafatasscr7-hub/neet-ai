@@ -496,6 +496,23 @@
     const { createClient } = supabase;
     const client = createClient(SUPABASE_URL, SUPABASE_KEY);
 
+    // Mirrors server.py's is_renderable_mcq -- kept identical here and in pyqbank.html (the
+    // canonical copy), personalised-test.html, savedquestions.html and chat.html. Last line of
+    // defence: the server already filters a broken MCQ (an approved MCQ row with a blank option
+    // and no diagram for it either) out of every student-facing response, but a question that
+    // still somehow reaches this page -- including an older locally-saved in-progress attempt
+    // from before this filter existed -- must never be rendered with an empty option box.
+    function isRenderableMcq(q) {
+      const qtype = String(q.question_type || 'mcq').trim().toLowerCase();
+      if (qtype !== 'mcq') return true;
+      for (const opt of ['a', 'b', 'c', 'd']) {
+        const text = String(q['option_' + opt] || '').trim();
+        const diagram = String(q['option_' + opt + '_diagram_url'] || '').trim();
+        if (!text && !diagram) return false;
+      }
+      return true;
+    }
+
     let questions = [];
     let currentIndex = 0;
     let answers = {};
@@ -693,7 +710,11 @@
         const data = await res.json();
         if (res.status === 429) throw new Error(t('mocktest', 'tooManyStarts'));
         if (!res.ok || !data.questions) throw new Error(data.detail || 'Failed to load questions');
-        questions = data.questions;
+        // answers/marked are still empty at this point (a fresh start), so filtering here can
+        // never misalign an index against previously-recorded state the way it could in
+        // resumeMockTestFromStorage above (a resumed attempt's answers/marked are keyed to its
+        // original, unfiltered positions) -- left alone there deliberately for that reason.
+        questions = data.questions.filter(isRenderableMcq);
         currentAttemptId = data.attempt_id;
         pendingSaves = new Set();
         savedQuestions = new Set();

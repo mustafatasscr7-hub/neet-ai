@@ -126,7 +126,12 @@ def test_search_ncert_hindi_500():
 
 
 PYQ_QUERY = "eu bacteria cell wall kaise banti hai"
-PYQ_ROW = {"id": "p1", "question": "Cell wall of eubacteria is made of", "chapter": "Biological Classification", "similarity": 0.5}
+# option_a..d non-blank: server.py's is_renderable_mcq (the broken-MCQ safety net) would otherwise
+# treat this fixture -- which never cared about option rendering before that existed -- as a
+# broken row with all four options blank, and drop it from every result in this file.
+PYQ_ROW = {"id": "p1", "question": "Cell wall of eubacteria is made of", "chapter": "Biological Classification",
+           "option_a": "Peptidoglycan", "option_b": "Cellulose", "option_c": "Chitin", "option_d": "Pectin",
+           "similarity": 0.5}
 
 
 def run_search_pyq(statuses, rpc_rows, chapter=""):
