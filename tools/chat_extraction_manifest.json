@@ -1,0 +1,10 @@
+{
+  "chat.app.js": {
+    "bytes": 871543,
+    "sha256": "ba786b5040fa25dfe5b65c55ff3cd0dacb7bd48b7c1ac6acb003b11048e82d41"
+  },
+  "chat.app.css": {
+    "bytes": 208190,
+    "sha256": "e1e19f962584cbe7ac90b5676266e1dab3136de3c3acb8884b6300e3a845ae5e"
+  }
+}

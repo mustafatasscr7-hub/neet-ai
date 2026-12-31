@@ -64,6 +64,10 @@ function applyTranslations() {
     const [ns, key] = el.getAttribute('data-i18n-aria-label').split('.');
     el.setAttribute('aria-label', t(ns, key));
   });
+  document.querySelectorAll('[data-i18n-alt]').forEach(el => {
+    const [ns, key] = el.getAttribute('data-i18n-alt').split('.');
+    el.alt = t(ns, key);
+  });
   document.querySelectorAll('[data-i18n-html]').forEach(el => {
     const [ns, key] = el.getAttribute('data-i18n-html').split('.');
     el.innerHTML = t(ns, key);
@@ -77,7 +81,7 @@ function applyTranslations() {
   document.querySelectorAll('.lang-toggle').forEach(btn => {
     // Icon itself is a static globe (standard language-switcher convention);
     // the button now opens a language menu rather than toggling directly.
-    btn.setAttribute('aria-label', 'Select language');
+    btn.setAttribute('aria-label', t('common', 'selectLanguage'));
     btn.setAttribute('aria-haspopup', 'true');
   });
 
@@ -305,7 +309,14 @@ const TRANSLATIONS = {
       loading: 'Loading...',
       biology: 'Biology',
       physics: 'Physics',
-      chemistry: 'Chemistry'
+      chemistry: 'Chemistry',
+      // Accessibility labelling (aria-label/alt) -- icon-only buttons and question images
+      // that have no visible text of their own to announce otherwise.
+      openCloseSidebar: 'Open or close sidebar',
+      selectLanguage: 'Select language',
+      stemDiagramAlt: 'Diagram for this question',
+      optionDiagramAlt: 'Diagram for option {letter}',
+      ncertFigureAlt: 'NCERT figure'
     },
     hi: {
       backToNeetAi: '← NEET-AI पर वापस जाएँ',
@@ -314,7 +325,12 @@ const TRANSLATIONS = {
       loading: 'लोड हो रहा है...',
       biology: 'जीव विज्ञान',
       physics: 'भौतिक विज्ञान',
-      chemistry: 'रसायन विज्ञान'
+      chemistry: 'रसायन विज्ञान',
+      openCloseSidebar: 'साइडबार खोलें या बंद करें',
+      selectLanguage: 'भाषा चुनें',
+      stemDiagramAlt: 'इस प्रश्न के लिए डायग्राम',
+      optionDiagramAlt: 'विकल्प {letter} के लिए डायग्राम',
+      ncertFigureAlt: 'NCERT डायग्राम'
     }
   },
 
@@ -555,6 +571,17 @@ const TRANSLATIONS = {
       pdfPanelClose: 'Close',
       pdfPanelCloseTab: 'Close tab',
       pdfPanelExpand: 'Expand',
+      imageLightboxClose: 'Close',
+      // Accessibility labelling (aria-label) -- icon-only buttons with no visible text.
+      send: 'Send',
+      sendMessage: 'Send message',
+      stopGenerating: 'Stop generating',
+      removeAttachment: 'Remove attachment',
+      shareChatAction: 'Share chat',
+      mermaidModalClose: 'Close',
+      pyqModalClose: 'Close',
+      diagramModalClose: 'Close',
+      settingsModalClose: 'Close',
       pdfPanelZoomLabel: 'Zoom',
       pdfPanelFitWidth: 'Fit width',
       pdfPanelDownload: 'Download',
@@ -584,6 +611,7 @@ const TRANSLATIONS = {
       copy: 'Copy',
       share: 'Share',
       retry: 'Retry',
+      answerDidntFinish: "This answer didn't finish.",
       reconnecting: 'Reconnecting...',
       stoppedReplyLabel: 'Stopped',
       showSolution: 'Show Solution',
@@ -684,6 +712,7 @@ const TRANSLATIONS = {
       upgradeToProShort: 'Upgrade to Pro',
       upgradeToMaxShort: 'Upgrade to Max',
       razorpayNote: 'Payments powered by Razorpay · Launching soon',
+      planActiveUntil: 'Active until {date}',
       data: 'Data',
       chatHistory: 'Chat History',
       chatHistoryDesc: 'All your chats are saved securely',
@@ -727,6 +756,8 @@ const TRANSLATIONS = {
       guestLimitReachedMessage: "You've used all your free guest doubts for today. Log in for more doubts and to save your chat history.",
       doubtTooLong: 'Your doubt is too long ({length} characters). Please shorten it to under {max} characters and try again.',
       fileTooLarge: 'This file is too large. Please use a file under {size}MB.',
+      pdfUnreadable: 'This PDF could not be read. It may be corrupted or password-protected. Try a different file.',
+      imageLimitReached: 'Your plan allows up to {max} images per message. Remove some and try again.',
       addAttachment: 'Add attachment',
       voiceInput: 'Voice input',
       pyqModalTitle: 'Previous Year Questions',
@@ -839,6 +870,16 @@ const TRANSLATIONS = {
       pdfPanelClose: 'बंद करें',
       pdfPanelCloseTab: 'टैब बंद करें',
       pdfPanelExpand: 'विस्तृत करें',
+      imageLightboxClose: 'बंद करें',
+      send: 'भेजें',
+      sendMessage: 'संदेश भेजें',
+      stopGenerating: 'जनरेट करना बंद करें',
+      removeAttachment: 'अटैचमेंट हटाएं',
+      shareChatAction: 'चैट शेयर करें',
+      mermaidModalClose: 'बंद करें',
+      pyqModalClose: 'बंद करें',
+      diagramModalClose: 'बंद करें',
+      settingsModalClose: 'बंद करें',
       pdfPanelZoomLabel: 'ज़ूम',
       pdfPanelFitWidth: 'चौड़ाई के अनुसार',
       pdfPanelDownload: 'डाउनलोड',
@@ -868,6 +909,7 @@ const TRANSLATIONS = {
       copy: 'कॉपी करें',
       share: 'शेयर करें',
       retry: 'पुनः प्रयास करें',
+      answerDidntFinish: 'यह उत्तर पूरा नहीं हुआ।',
       reconnecting: 'फिर से जुड़ रहे हैं...',
       stoppedReplyLabel: 'रोका गया',
       showSolution: 'समाधान दिखाएँ',
@@ -968,6 +1010,7 @@ const TRANSLATIONS = {
       upgradeToProShort: 'प्रो में अपग्रेड करें',
       upgradeToMaxShort: 'मैक्स में अपग्रेड करें',
       razorpayNote: 'भुगतान Razorpay द्वारा संचालित · जल्द लॉन्च हो रहा है',
+      planActiveUntil: '{date} तक सक्रिय',
       data: 'डेटा',
       chatHistory: 'चैट इतिहास',
       chatHistoryDesc: 'आपकी सभी चैट सुरक्षित रूप से सहेजी जाती हैं',
@@ -1011,6 +1054,8 @@ const TRANSLATIONS = {
       guestLimitReachedMessage: 'आपने आज के सभी मुफ़्त गेस्ट प्रश्न इस्तेमाल कर लिए हैं। अधिक प्रश्नों और अपनी चैट सहेजने के लिए लॉग इन करें।',
       doubtTooLong: 'आपका प्रश्न बहुत लंबा है ({length} अक्षर)। कृपया इसे {max} अक्षरों से कम करें और पुनः प्रयास करें।',
       fileTooLarge: 'यह फ़ाइल बहुत बड़ी है। कृपया {size}MB से छोटी फ़ाइल का उपयोग करें।',
+      pdfUnreadable: 'इस PDF को पढ़ा नहीं जा सका। यह दूषित या पासवर्ड-सुरक्षित हो सकती है। कोई दूसरी फ़ाइल आज़माएं।',
+      imageLimitReached: 'आपकी योजना में प्रति संदेश अधिकतम {max} छवियों की अनुमति है। कुछ हटाकर पुनः प्रयास करें।',
       addAttachment: 'अटैचमेंट जोड़ें',
       voiceInput: 'वॉइस इनपुट',
       pyqModalTitle: 'पिछले वर्ष के प्रश्न',
@@ -1421,7 +1466,16 @@ const TRANSLATIONS = {
       back: '← Back',
       invalidOtp: 'Invalid or expired code. Please try again.',
       otpSendFailed: 'Could not send OTP. Please check the number and try again.',
-      tooManyOtpRequests: 'Too many attempts. Please wait a few minutes and try again.'
+      tooManyOtpRequests: 'Too many attempts. Please wait a few minutes and try again.',
+      forgotPassword: 'Forgot password?',
+      resetSubtitle: "Enter your email and we'll send you a link to reset your password.",
+      sendResetLink: 'Send reset link',
+      backToSignIn: '← Back to sign in',
+      enterValidEmail: 'Please enter a valid email address.',
+      resetLinkSentMessage: 'If an account exists for this email, we sent a link to reset the password.',
+      resetLinkRateLimited: 'Too many requests. Please wait a few minutes and try again.',
+      incorrectCredentials: 'Incorrect email or password.',
+      resetYourPassword: 'Reset your password'
     },
     hi: {
       welcomeBack: 'वापसी पर स्वागत है',
@@ -1453,7 +1507,51 @@ const TRANSLATIONS = {
       back: '← वापस',
       invalidOtp: 'अमान्य या समाप्त कोड। कृपया पुनः प्रयास करें।',
       otpSendFailed: 'OTP भेजने में समस्या हुई। कृपया नंबर जाँचें और पुनः प्रयास करें।',
-      tooManyOtpRequests: 'बहुत अधिक प्रयास। कृपया कुछ मिनट प्रतीक्षा करें और पुनः प्रयास करें।'
+      tooManyOtpRequests: 'बहुत अधिक प्रयास। कृपया कुछ मिनट प्रतीक्षा करें और पुनः प्रयास करें।',
+      forgotPassword: 'पासवर्ड भूल गए?',
+      resetSubtitle: 'अपना ईमेल दर्ज करें, हम आपको पासवर्ड रीसेट करने का लिंक भेजेंगे।',
+      sendResetLink: 'रीसेट लिंक भेजें',
+      backToSignIn: '← साइन इन पर वापस जाएँ',
+      enterValidEmail: 'कृपया एक मान्य ईमेल पता दर्ज करें।',
+      resetLinkSentMessage: 'यदि इस ईमेल का कोई खाता मौजूद है, तो हमने पासवर्ड रीसेट करने का लिंक भेज दिया है।',
+      resetLinkRateLimited: 'बहुत अधिक अनुरोध। कृपया कुछ मिनट प्रतीक्षा करें और पुनः प्रयास करें।',
+      incorrectCredentials: 'ग़लत ईमेल या पासवर्ड।',
+      resetYourPassword: 'पासवर्ड रीसेट करें'
+    }
+  },
+
+  resetpassword: {
+    en: {
+      verifyingLink: 'Verifying your link...',
+      heading: 'Set a new password',
+      subtitle: 'Choose a new password for your account.',
+      newPasswordPlaceholder: 'New password',
+      confirmPasswordPlaceholder: 'Confirm new password',
+      saveButton: 'Save password',
+      saving: 'Saving...',
+      successHeading: 'Password updated',
+      successMessage: 'Taking you to NEET-AI...',
+      expiredHeading: 'This link has expired.',
+      expiredMessage: 'Request a new one.',
+      requestNewLink: 'Request a new link',
+      enterBothPasswords: 'Please enter and confirm your new password.',
+      mismatchError: 'Passwords do not match.'
+    },
+    hi: {
+      verifyingLink: 'आपका लिंक सत्यापित किया जा रहा है...',
+      heading: 'नया पासवर्ड सेट करें',
+      subtitle: 'अपने खाते के लिए एक नया पासवर्ड चुनें।',
+      newPasswordPlaceholder: 'नया पासवर्ड',
+      confirmPasswordPlaceholder: 'नया पासवर्ड फिर से दर्ज करें',
+      saveButton: 'पासवर्ड सहेजें',
+      saving: 'सहेजा जा रहा है...',
+      successHeading: 'पासवर्ड अपडेट हो गया',
+      successMessage: 'आपको NEET-AI पर ले जाया जा रहा है...',
+      expiredHeading: 'यह लिंक समाप्त हो गया है।',
+      expiredMessage: 'कृपया एक नया लिंक माँगें।',
+      requestNewLink: 'नया लिंक माँगें',
+      enterBothPasswords: 'कृपया अपना नया पासवर्ड दर्ज करें और फिर से दर्ज करके पुष्टि करें।',
+      mismatchError: 'पासवर्ड मेल नहीं खाते।'
     }
   },
 
@@ -1512,9 +1610,7 @@ const TRANSLATIONS = {
       neetYearCovers: 'Covers {days} days, until your NEET {year} exam',
       neetYearMinNote: '(minimum coverage period)',
       neetYearTbdNote: 'Date coming soon - flat annual pricing shown instead.',
-      footerNotePrefix: '*Prices in INR. NRI students see ',
-      footerNoteLink: 'international pricing',
-      footerNoteSuffix: '. No commitment - cancel anytime.',
+      footerNote: '*Prices in INR. No commitment - cancel anytime.',
       paymentsComingSoon: "Payments coming soon! We'll notify you."
     },
     hi: {
@@ -1571,9 +1667,7 @@ const TRANSLATIONS = {
       neetYearCovers: '{days} दिनों को कवर करता है, आपकी NEET {year} परीक्षा तक',
       neetYearMinNote: '(न्यूनतम कवरेज अवधि)',
       neetYearTbdNote: 'तारीख जल्द आ रही है - इसके बजाय फ्लैट वार्षिक मूल्य दिखाया गया है।',
-      footerNotePrefix: '*कीमतें INR में हैं। NRI छात्रों के लिए ',
-      footerNoteLink: 'अंतरराष्ट्रीय मूल्य निर्धारण',
-      footerNoteSuffix: ' देखें। कोई प्रतिबद्धता नहीं - कभी भी रद्द करें।',
+      footerNote: '*कीमतें INR में हैं। कोई प्रतिबद्धता नहीं - कभी भी रद्द करें।',
       paymentsComingSoon: 'भुगतान जल्द आ रहे हैं! हम आपको सूचित करेंगे।'
     }
   },

@@ -15,12 +15,15 @@
   <link rel="stylesheet" href="./settings.css">
   <link rel="stylesheet" href="./tint-buttons.css">
   <link rel="stylesheet" href="./question-images.css">
-  <script src="./question-images.js"></script>
+  <!-- defer: no inline script on this page touches katex/marked/DOMPurify/question-images.js's
+       globals at parse time -- loadSavedQuestions() (the one top-level call) awaits a Supabase
+       round trip before applyFilter()/renderQuestions() ever reach parseWithMath(). -->
+  <script src="./question-images.js" defer></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
-  <script src="./math-format.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" defer></script>
+  <script src="./math-format.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js" defer></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: 'Inter', sans-serif; background: #0d0d0d; color: #ececec; min-height: 100vh; user-select: none; -webkit-user-select: none; }
@@ -236,7 +239,7 @@
       <div class="logo-icon">
         <img src="assets/logo.svg" alt="NEET-AI" width="24" height="24" />
       </div>
-      <button onclick="toggleSidebar()" style="background:transparent;border:none;color:#666;cursor:pointer;padding:4px;border-radius:6px;display:flex;align-items:center;">
+      <button onclick="toggleSidebar()" aria-label="Open or close sidebar" data-i18n-aria-label="common.openCloseSidebar" title="Open or close sidebar" data-i18n-title="common.openCloseSidebar" style="background:transparent;border:none;color:#666;cursor:pointer;padding:4px;border-radius:6px;display:flex;align-items:center;">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
       </button>
     </div>
@@ -396,6 +399,22 @@
     const API_BASE = 'https://neet-ai-production.up.railway.app';
     const { createClient } = supabase;
     const client = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+    // Mirrors server.py's is_renderable_mcq -- kept identical here and in pyqbank.html (the
+    // canonical copy), mocktest.html, personalised-test.html and chat.html. Last line of defence:
+    // saved_questions is a client-side copy taken at save time (no server endpoint reads it for
+    // this page), so a row saved before this filter existed could still have a blank option with
+    // no diagram -- that question must never be rendered with an empty option box.
+    function isRenderableMcq(q) {
+      const qtype = String(q.question_type || 'mcq').trim().toLowerCase();
+      if (qtype !== 'mcq') return true;
+      for (const opt of ['a', 'b', 'c', 'd']) {
+        const text = String(q['option_' + opt] || '').trim();
+        const diagram = String(q['option_' + opt + '_diagram_url'] || '').trim();
+        if (!text && !diagram) return false;
+      }
+      return true;
+    }
 
     let allQuestions = [];
     let currentFilter = 'all';
@@ -970,7 +989,7 @@
           // text is empty hid the option (and its diagram) entirely.
           if (!q['option_' + opt] && !q['option_' + opt + '_diagram_url']) return '';
           const isCorrect = opt === correctAns;
-          const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-diagram-img q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}">` : '';
+          const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-diagram-img q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}" alt="${escapeHtml(t('common','optionDiagramAlt').replace('{letter}', opt.toUpperCase()))}">` : '';
           return `<div class="q-option ${isCorrect ? 'correct' : ''}"><strong>${opt.toUpperCase()})</strong> ${parseWithMath(q['option_' + opt])}${optImg}</div>`;
         }).join('');
 
@@ -985,7 +1004,7 @@
               ${q.question_id ? metaActionsHtml(q.difficulty, q.question_id) : ''}
             </div>
             <div class="q-text">${parseWithMath(q.question)}</div>
-            ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${escapeHtml(q.diagram_url)}">` : ''}
+            ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${escapeHtml(q.diagram_url)}" alt="${escapeHtml(t('common','stemDiagramAlt'))}" data-i18n-alt="common.stemDiagramAlt">` : ''}
             <div class="q-options">${opts}</div>
             <div class="q-actions">
               <button class="sol-btn btn-tint-blue" onclick="toggleSolution(this, '${q.id}', ${JSON.stringify(q).replace(/"/g, '&quot;')})">${t('pyqbank','showSolution')}</button>
@@ -1137,6 +1156,7 @@
       // one user deleting another user's row by id.
       const { error } = await client.from('saved_questions').delete().eq('id', id).eq('user_id', session.user.id);
       if (error) { alert(t('savedquestions','failedRemove')); return; }
+      invalidateContextCache(session.access_token);
       allQuestions = allQuestions.filter(q => q.id !== id);
       document.getElementById('qcard-' + id)?.remove();
     }
@@ -1228,7 +1248,7 @@
         document.getElementById('questionsList').innerHTML = `<div class="empty">${t('savedquestions','failedLoadSaved')}</div>`;
         return;
       }
-      allQuestions = data;
+      allQuestions = data.filter(isRenderableMcq);
       await ensureDifficulties(allQuestions, 'pyq', 'question_id');
       // Also the language-switch callback -- re-apply the active chip/level rather than showing
       // everything under a chip that still reads "Biology · Difficult".

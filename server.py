@@ -4,7 +4,7 @@ from starlette.datastructures import MutableHeaders
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List, Dict, Union
-from collections import OrderedDict, Counter
+from collections import OrderedDict, Counter, deque
 from contextlib import asynccontextmanager
 import asyncio
 import contextvars
@@ -32,6 +32,7 @@ import shutil
 import socket
 from urllib.parse import urlsplit, urljoin
 from question_math_repair import repair_math_delimiters
+from utils.lazy_client import LazyClient
 import subprocess
 import tempfile
 import threading
@@ -70,10 +71,22 @@ load_dotenv()
 # a real 5xx or an unhandled exception is. An event still carries enough (endpoint, stack trace, the
 # tags/context set explicitly by _alert_all_providers_down below) to actually debug from.
 SENTRY_DSN = os.getenv("SENTRY_DSN")
-# Railway sets both for every deploy; both are None for a local run, which is fine (environment
-# then falls back to "production" -- matching the browser side -- and a missing release just means
-# Sentry groups events without a release tag instead of per-commit).
-_SENTRY_ENVIRONMENT = os.getenv("RAILWAY_ENVIRONMENT") or "production"
+
+def _compute_sentry_environment(app_env: "str | None", railway_environment: "str | None") -> str:
+    """APP_ENV first, not RAILWAY_ENVIRONMENT: the latter is Railway's own per-project
+    environment name, which a dedicated staging Railway project/service can still report as
+    "production" if its one (and only) Railway environment was never renamed -- unlike APP_ENV,
+    RAILWAY_ENVIRONMENT is never something this app's own deploy docs ask anyone to set, so it's
+    not a reliable signal for "which of our environments is this". APP_ENV is this app's own
+    explicit flag (already required on the staging deploy for the noindex header and
+    /health/ready's "env" field), so wherever it's set it wins; both unset (a local run, or
+    main's own production deploy, which has never needed APP_ENV at all) falls back to the exact
+    old behavior unchanged. Pulled out as a pure function (real env reads happen once, below)
+    purely so this precedence is unit-testable without needing a subprocess/reimport dance."""
+    return app_env or railway_environment or "production"
+
+# A missing release just means Sentry groups events without a release tag instead of per-commit.
+_SENTRY_ENVIRONMENT = _compute_sentry_environment(os.getenv("APP_ENV"), os.getenv("RAILWAY_ENVIRONMENT"))
 _SENTRY_RELEASE = os.getenv("RAILWAY_GIT_COMMIT_SHA") or None
 
 _SENTRY_REDACT_FIELDS = {"message", "text", "content", "answer", "question", "prompt", "password"}
@@ -143,6 +156,18 @@ def _sentry_before_send(event, hint):
         print(f"SENTRY BEFORE_SEND FAILED (event dropped, non-fatal): {scrub_err}", flush=True)
         return None
 
+# auto_enabling_integrations=False (2026-12-31 cold-startup-time investigation): measured live,
+# this one call cost ~2.3s of the cold `import server` time (timed in isolation inside a full
+# server.py import -- isolated further outside any other context, without openai/anthropic/
+# google-genai already imported first, well over that). All of it was sentry_sdk's own detection
+# pass for OTHER installed packages' auto-enabling integrations (redis, openai, langchain,
+# google-genai, celery, aws_lambda, openai_agents...) that this app never asked for and nothing
+# here tests against -- none of this app's own error-capturing behavior depends on them; the two
+# integrations actually wanted (FastAPI, Starlette) are passed explicitly below either way and
+# are completely unaffected by this flag, which only controls the EXTRA auto-detected ones.
+# Confirmed live: the exact same call with this flag added dropped from ~2.3s to ~0.13s, a 17x
+# cut, with every existing Sentry-related test (capture_exception/capture_message monkeypatches)
+# still passing -- those patch the function directly, never touch which integrations are active.
 sentry_sdk.init(
     dsn=SENTRY_DSN,
     environment=_SENTRY_ENVIRONMENT,
@@ -151,6 +176,7 @@ sentry_sdk.init(
     send_default_pii=False,
     include_local_variables=False,
     before_send=_sentry_before_send,
+    auto_enabling_integrations=False,
     integrations=[StarletteIntegration(), FastApiIntegration()],
 )
 
@@ -161,11 +187,26 @@ sentry_sdk.init(
 # at startup via the lifespan handler below, not per-request, which would defeat the purpose.
 async_client: httpx.AsyncClient = None
 
+# max_keepalive_connections raised to equal max_connections, and keepalive_expiry 30s->60s: real
+# traffic peaks around 170 concurrent outbound calls (Stage 2 loadtest, 100 concurrent students)
+# -- well above the old 100-connection keepalive ceiling, so most calls were opening a brand new
+# TCP+TLS connection instead of reusing one already in the pool. See _GEMINI_ASYNC_POOL_LIMITS
+# below for the one other shared client with a comparably clear version of this same gap (it has
+# no explicit Limits at all, so it defaults to httpx's bare max_connections=100/
+# max_keepalive_connections=20/keepalive_expiry=5s -- worse on every dimension than this client's
+# old settings). openai_async_client/qwen_async_client/deepseek_async_client are left unchanged:
+# their SDKs already default to max_keepalive_connections=100 (openai/anthropic's own
+# DEFAULT_CONNECTION_LIMITS), which already covers Stage 2's peak concurrency, so there's no
+# comparably clear cap-based mismatch to fix there without the added risk of overriding each
+# SDK's own http_client/timeout wiring. A named module-level constant (not inlined in lifespan()
+# below) so a test can assert on the configured values without running the real lifespan.
+_SUPABASE_POOL_LIMITS = httpx.Limits(max_connections=300, max_keepalive_connections=300, keepalive_expiry=60)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global async_client, redis_client, _redis_rate_script
     async_client = httpx.AsyncClient(
-        limits=httpx.Limits(max_connections=300, max_keepalive_connections=100, keepalive_expiry=30),
+        limits=_SUPABASE_POOL_LIMITS,
         timeout=httpx.Timeout(connect=5, read=60, write=30, pool=10),
     )
     # REDIS_URL unset (local dev, tests) leaves redis_client None -- every call below then takes
@@ -187,6 +228,12 @@ async def lifespan(app: FastAPI):
                 decode_responses=True,
             )
             _redis_rate_script = redis_client.register_script(_RATE_TAKE_SCRIPT)
+    # Forces every provider client (openai/deepseek/qwen/gemini) to actually construct now,
+    # before uvicorn accepts any real connection -- see _prewarm_provider_clients's own comment
+    # (below gemini_client's definition). Runs in a thread since the constructors themselves are
+    # synchronous, blocking calls (confirmed live: ~0.4-1.4s of real CPU/SSL-context work each),
+    # and lifespan() must not block the event loop for that long.
+    await asyncio.to_thread(_prewarm_provider_clients)
     # See _warm_openai_embedding_connection's own comment (below openai_async_client's definition)
     # for why this exists -- runs before the `yield`, so it completes before uvicorn accepts any
     # real connection.
@@ -204,10 +251,20 @@ async def lifespan(app: FastAPI):
     # this never blocks startup or a request, and is cancelled cleanly (same pattern as geoip_task/
     # keepalive_task right below) on the SIGTERM/shutdown path.
     pyq_embed_sweep_task = asyncio.create_task(_pyq_embedding_sweep_loop())
+    # See the batching comment above _analytics_enqueue -- this loop is what actually flushes
+    # answer_cache_log/ncert_retrieval_log rows to Supabase; cancelled on shutdown below, then a
+    # final full drain so nothing still queued at that point is silently lost on a clean deploy.
+    analytics_flush_task = asyncio.create_task(_analytics_flush_loop())
     yield
     pyq_embed_sweep_task.cancel()
     geoip_task.cancel()
     keepalive_task.cancel()
+    analytics_flush_task.cancel()
+    try:
+        await analytics_flush_task
+    except asyncio.CancelledError:
+        pass
+    await _analytics_flush_all_queued()
     await async_client.aclose()
     # AsyncOpenAI wraps its own httpx pool the same way async_client above does -- closing it
     # too means a SIGTERM leaves nothing open, not just the Supabase pool.
@@ -472,7 +529,16 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 # retry variants concurrently (measured live: only ~1.4x speedup gathering 5 sync calls, vs. the
 # near-linear speedup real async concurrency gives). Same AsyncOpenAI pattern already used for
 # qwen_async_client below.
-openai_async_client = openai.AsyncOpenAI(api_key=OPENAI_KEY)
+#
+# Wrapped in LazyClient (2026-12-31 cold-startup-time investigation): openai.AsyncOpenAI()
+# itself (not its import -- the `openai` package is already imported above either way) measured
+# ~0.4s to construct, every time, regardless of caching. This, plus the same cost repeated for
+# every other provider client below, was a real chunk of the multi-worker cold `import server`
+# time that timeout_worker_healthcheck watches. _warm_openai_embedding_connection below (called
+# from lifespan(), before uvicorn accepts any real connection) forces construction right back to
+# roughly its old place in the startup sequence -- just no longer counted as *import* time -- so
+# no real request ever pays this, exactly as before.
+openai_async_client = LazyClient(lambda: openai.AsyncOpenAI(api_key=OPENAI_KEY))
 
 # Confirmed live via the /chat latency profiling investigation: the FIRST call through
 # openai_async_client in a freshly-started process pays several seconds (5-14s across repeated
@@ -536,20 +602,26 @@ async def _openai_keepalive_loop():
 # served by DeepSeek-V4.1-Flash-1017 at the Flash price, so both names reach the same model. Also
 # the provider label written to provider_usage_log, which is why its CHECK constraint lists both.
 DEEPSEEK_MODEL = "deepseek-flash"
-deepseek_client = anthropic.Anthropic(api_key=DEEPSEEK_KEY, base_url="https://api.deepseek.com/anthropic")
+# All 4 clients below wrapped in LazyClient for the same reason openai_async_client just above
+# is -- anthropic.Anthropic/AsyncAnthropic and openai.OpenAI/AsyncOpenAI each measured several
+# hundred ms to construct, every single call, regardless of the SDK package already being
+# imported/cached. _prewarm_provider_clients (called from lifespan(), before uvicorn accepts any
+# real connection) forces all of them, plus gemini_client below, right back to construction at
+# roughly their old place in the startup sequence -- just not counted as *import* time anymore.
+deepseek_client = LazyClient(lambda: anthropic.Anthropic(api_key=DEEPSEEK_KEY, base_url="https://api.deepseek.com/anthropic"))
 # Async twin used only by the streaming path (_stream_deepseek) -- the sync client above stays
 # for the non-streaming .messages.create() call sites (title generation, etc.), which are short
 # single-shot calls where blocking the event loop briefly isn't the concurrency-killer that a
 # whole streamed answer held open on a sync client is.
-deepseek_async_client = anthropic.AsyncAnthropic(api_key=DEEPSEEK_KEY, base_url="https://api.deepseek.com/anthropic")
+deepseek_async_client = LazyClient(lambda: anthropic.AsyncAnthropic(api_key=DEEPSEEK_KEY, base_url="https://api.deepseek.com/anthropic"))
 # Peak-hour fallback for text doubt-answering only (never images/PDFs) -- confirmed via a live
 # 45-question test to be equivalent to DeepSeek on accuracy/reliability, used during DeepSeek's
 # own peak-pricing windows (see _is_deepseek_peak_hour) to avoid the peak surcharge. Same
 # OpenAI-compatible endpoint pattern already verified live in that test. See
 # _stream_with_peak_fallback below for the actual routing/failover logic.
-qwen_client = openai.OpenAI(api_key=QWEN_API_KEY, base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+qwen_client = LazyClient(lambda: openai.OpenAI(api_key=QWEN_API_KEY, base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1"))
 # Async twin used only by the streaming path (_stream_qwen) -- see deepseek_async_client comment.
-qwen_async_client = openai.AsyncOpenAI(api_key=QWEN_API_KEY, base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+qwen_async_client = LazyClient(lambda: openai.AsyncOpenAI(api_key=QWEN_API_KEY, base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1"))
 # Image-attached doubts (/chat) run on Gemini 3.5 Flash-Lite, swapped from Claude Sonnet after
 # 4 rounds of live comparison testing: 95-100% accuracy on handwritten doubts, NCERT diagrams,
 # organic mechanisms and IUPAC-adjacent naming, both on clean crops and camera-photo-style
@@ -558,7 +630,36 @@ qwen_async_client = openai.AsyncOpenAI(api_key=QWEN_API_KEY, base_url="https://d
 # in stream_response() below. PDF-attached doubts moved to Gemini too, after a standalone test
 # (91% accuracy across 3 real PDFs, scanned + text-based) confirmed Part.from_bytes handles
 # application/pdf the same way it handles images -- see the pdf branch in stream_response().
-gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+# Same keepalive-churn fix as _SUPABASE_POOL_LIMITS above -- the google-genai SDK builds its own
+# async httpx client with bare httpx defaults (max_connections=100, max_keepalive_connections=20,
+# keepalive_expiry=5s) whenever no http_options are given, which this codebase never did before.
+# async_client_args is merged onto the SDK's own ssl-context/timeout defaults (see
+# google.genai._api_client.BaseApiClient._ensure_httpx_ssl_ctx), not a wholesale replacement, so
+# only `limits` changes here.
+_GEMINI_ASYNC_POOL_LIMITS = httpx.Limits(max_connections=300, max_keepalive_connections=300, keepalive_expiry=60)
+# genai.Client(...) itself measured ~1.2-1.4s to construct, every single call -- by far the
+# single biggest individual contributor found in the cold-startup-time investigation. See the
+# LazyClient comment on openai_async_client above for why this is wrapped the same way.
+gemini_client = LazyClient(lambda: genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=genai_types.HttpOptions(async_client_args={"limits": _GEMINI_ASYNC_POOL_LIMITS}),
+))
+
+def _prewarm_provider_clients():
+    """Forces every LazyClient above to actually construct now, inside lifespan() (see its own
+    call site), instead of on whichever student's request happens to be first through a given
+    provider on a freshly-started worker -- same intent as _warm_openai_embedding_connection,
+    just without that function's own extra real network call (these clients' SDK constructors
+    don't validate the key against the provider at all, confirmed live -- only an actual request
+    does, so there's nothing more useful than this to warm here). Never raises: a construction
+    failure here is already impossible in practice (no eager key validation), but this still must
+    never be able to block startup on a provider-specific code path."""
+    for client in (openai_async_client, deepseek_client, deepseek_async_client, qwen_client, qwen_async_client, gemini_client):
+        try:
+            client._ensure()
+        except Exception as e:
+            print(f"PROVIDER CLIENT PREWARM FAILED (non-fatal): {e}", flush=True)
+
 import requests as http_requests
 from process_pyq_vision import scan_pdf_bytes, scan_mock_test_pdf
 from process_pyq_book_3col import scan_book_pdf_bytes
@@ -1438,6 +1539,22 @@ class ClassifyDifficultyRequest(BaseModel):
 class SetUserPlanRequest(BaseModel):
     user_id: str
     plan: str  # "free", "pro", or "max"
+
+class AdminPlanSetRequest(BaseModel):
+    identifier: str  # email or user_id
+    plan: str  # "free", "pro", or "max"
+    # For "free", both are ignored (any end date is cleared). For "pro"/"max", give exactly one:
+    # duration_days counts today as day 1 (30 -> active today + the next 29 days), custom_end_date
+    # ("YYYY-MM-DD", an IST calendar date) sets an exact last active day, past or future -- a past
+    # date is allowed on purpose, so an admin can correct history or deliberately end a plan early.
+    duration_days: Optional[int] = None
+    custom_end_date: Optional[str] = None
+    note: Optional[str] = None  # e.g. a payment reference
+
+class AdminPlanExtendRequest(BaseModel):
+    identifier: str  # email or user_id
+    days: int = 30
+    note: Optional[str] = None
 
 class RegisterReferralRequest(BaseModel):
     referral_code: str
@@ -2341,37 +2458,88 @@ def _is_deepseek_peak_hour() -> bool:
 # all (e.g. /usage/summary, which is purely "show ME my own stats") separately reject an empty
 # result with a real 401 instead of proceeding -- that's each endpoint's own call, not this
 # function's; this function only ever answers "who, verifiably, if anyone."
-async def _get_verified_user_id(authorization: str = Header(None)) -> str:
+def _bearer_token(authorization: "str | None") -> str:
     if not authorization or not authorization.lower().startswith("bearer "):
         return ""
-    token = authorization[7:].strip()
-    if not token:
-        return ""
-    try:
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/auth/v1/user",
-            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {token}"},
-        )
-        if resp.status_code != 200:
-            return ""
-        data = resp.json()
-        return data.get("id") or ""
-    except Exception:
-        return ""
+    return authorization[7:].strip()
 
-# Same verified-token lookup as _get_verified_user_id, plus the account's own email -- needed by
-# the two places that have to compare an EMAIL, not a user_id: the "specific people" public share
-# check (GET /public/shares/{id} matches the viewer's verified email against the invite list) and
-# the invite-create endpoint's "can't invite yourself" check. Both fields are "" on any missing/
-# invalid/expired token, same fail-open-to-nothing contract as _get_verified_user_id -- a caller
-# must still check for a non-empty value itself before trusting it.
-async def _get_verified_identity(authorization: str = Header(None)) -> dict:
-    empty = {"id": "", "email": ""}
-    if not authorization or not authorization.lower().startswith("bearer "):
-        return empty
-    token = authorization[7:].strip()
+# ---------- Verified-token cache (Redis) ----------
+# _get_verified_user_id/_get_verified_identity below are a FastAPI dependency on nearly every
+# budget/plan/device-sensitive route in this file -- under load that was one GET /auth/v1/user
+# round trip to Supabase's own Auth server PER REQUEST, for a result that cannot change during
+# the token's own lifetime (a Supabase access token is immutable once issued; only whether it's
+# still VALID can change -- expiry or a revocation). Caching the verified {id, email} result for
+# a short, fixed window turns most repeat calls within that window into a single Redis GET.
+#
+# Keyed on a sha256 hash of the token itself, NEVER the raw token -- the cached value holds only
+# what Supabase's /auth/v1/user already returns (id, email), nothing else, and the raw token is
+# never written to Redis, logged or printed anywhere here. 60 seconds, not something longer:
+# unlike the plan cache (get_user_plan), which is explicitly invalidated the moment anything that
+# changes it is written, nothing proactively invalidates most entries here (see _wipe_token_cache
+# below for the few spots that do) -- this short, fixed TTL is the ENTIRE safety margin against
+# serving a since-revoked/expired token's identity a little past its real cutoff, so it's kept
+# short on purpose rather than tuned for hit rate.
+#
+# Admin endpoints (verify_admin / verify_contractor_pdf_review / verify_admin_or_contractor_pdf)
+# never call this -- they authenticate via X-Admin-Key + hmac.compare_digest, a completely
+# separate code path that this cache has no way to reach. CONTRACTOR_PDF_KEY keeps getting a flat
+# 401 on every admin endpoint exactly as before; nothing added here changes that.
+#
+# A token that FAILS verification (missing, malformed, expired, or Supabase's Auth endpoint being
+# unreachable) is never cached -- the next call for that same token always re-checks for real, so
+# a token that starts working again (e.g. once a transient Supabase outage clears) is never stuck
+# behind a stale negative result for up to 60 seconds.
+_TOKEN_VERIFY_CACHE_TTL_SECONDS = 60
+_TOKEN_VERIFY_CACHE_KEY_PREFIX = "neet:authtok:"
+
+def _token_cache_key(token: str) -> str:
+    return _TOKEN_VERIFY_CACHE_KEY_PREFIX + hashlib.sha256(token.encode()).hexdigest()
+
+async def _token_cache_get(token: str) -> "dict | None":
+    now = time.monotonic()
+    if not _redis_available(now):
+        return None
+    try:
+        value = await redis_client.get(_token_cache_key(token))
+        _redis_on_success()
+        return json.loads(value) if value else None
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return None
+
+async def _token_cache_set(token: str, identity: dict):
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.set(_token_cache_key(token), json.dumps(identity), ex=_TOKEN_VERIFY_CACHE_TTL_SECONDS)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def _wipe_token_cache(token: str):
+    """Called only where a wipe is simple -- i.e. the handler already holds the exact token that
+    authenticated the request, and that request just made the cached identity stale (the student
+    logged this session out, or the account behind it was just deleted). Every other write that
+    could affect what a token resolves to (there are none today beyond these two) just relies on
+    the 60-second TTL above, same as get_user_plan relies on PLAN_CACHE_TTL_SECONDS wherever
+    invalidate_plan_cache doesn't reach."""
     if not token:
-        return empty
+        return
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.delete(_token_cache_key(token))
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def _verify_token_identity(token: str) -> dict:
+    empty = {"id": "", "email": ""}
+    cached = await _token_cache_get(token)
+    if cached is not None:
+        return cached
     try:
         resp = await async_client.get(
             f"{SUPABASE_URL}/auth/v1/user",
@@ -2380,22 +2548,277 @@ async def _get_verified_identity(authorization: str = Header(None)) -> dict:
         if resp.status_code != 200:
             return empty
         data = resp.json()
-        return {"id": data.get("id") or "", "email": (data.get("email") or "").strip().lower()}
+        identity = {"id": data.get("id") or "", "email": (data.get("email") or "").strip().lower()}
     except Exception:
         return empty
+    if identity["id"]:
+        await _token_cache_set(token, identity)
+    return identity
+
+async def _get_verified_user_id(authorization: str = Header(None)) -> str:
+    token = _bearer_token(authorization)
+    if not token:
+        return ""
+    return (await _verify_token_identity(token))["id"]
+
+# Same verified-token lookup as _get_verified_user_id, plus the account's own email -- needed by
+# the two places that have to compare an EMAIL, not a user_id: the "specific people" public share
+# check (GET /public/shares/{id} matches the viewer's verified email against the invite list) and
+# the invite-create endpoint's "can't invite yourself" check. Both fields are "" on any missing/
+# invalid/expired token, same fail-open-to-nothing contract as _get_verified_user_id -- a caller
+# must still check for a non-empty value itself before trusting it.
+async def _get_verified_identity(authorization: str = Header(None)) -> dict:
+    token = _bearer_token(authorization)
+    if not token:
+        return {"id": "", "email": ""}
+    return await _verify_token_identity(token)
+
+# ---------- Plan cache (Redis, shared across workers/replicas) ----------
+# get_user_plan is called at least once per /chat and once per /session/heartbeat request (a
+# plan rarely changes between the two) -- at load, that's two Supabase round trips per student per
+# polling interval for a value that only ever changes via admin_set_user_plan or account deletion
+# (see invalidate_plan_cache below), never on its own. Caching it in Redis -- shared across every
+# worker/replica, same mechanism as the rate limiter above -- turns most repeat lookups into a
+# single Redis GET instead of a Supabase REST round trip. Keyed on the user id ONLY (the verified
+# id the caller already resolved from the Bearer token -- never the raw token or anything else
+# client-supplied), so one user's cached plan can never be read under another's id.
+#
+# Fails open exactly like the rate limiter: any Redis problem, or REDIS_URL unset, just falls
+# straight through to the real DB query below -- never blocks, never raises, never adds more than
+# the same short connect/socket timeout every other Redis call here already uses. Only the plan
+# string get_user_plan itself returns is ever cached -- never daily usage counts or limits used,
+# which must stay live (see check_daily_limit/_fetch_usage_rows, untouched by this).
+#
+# user_plan.plan_expires_at (add_plan_expires_at_and_plan_events.sql) is the plan's end date --
+# NULL means no end date, same as every account before this column existed. _resolve_plan_expiry
+# below clamps the ttl passed to _plan_cache_set to the seconds remaining until it, and treats an
+# already-past expiry as "free" without ever writing that back to the stored `plan` column itself
+# (see _resolve_plan_expiry's own comment for why).
+PLAN_CACHE_TTL_SECONDS = int(os.getenv("PLAN_CACHE_TTL_SECONDS", "120"))
+_PLAN_CACHE_KEY_PREFIX = "neet:plan:"
+_plan_cache_hits = 0
+_plan_cache_misses = 0
+_plan_cache_invalidations = 0
+
+# Logged once, not per-request, the first time a user_plan query 400s because plan_expires_at
+# doesn't exist yet -- the normal state on production until add_plan_expires_at_and_plan_events.sql
+# is applied there. Every caller that reads plan_expires_at falls back to the pre-migration,
+# plan-only shape when this happens, so an unmigrated database behaves exactly as it did before
+# this feature shipped: never crashes, never blocks a chat, never loses a paid plan.
+_plan_expires_column_missing_logged = False
+
+def _note_plan_expires_column_missing():
+    global _plan_expires_column_missing_logged
+    if not _plan_expires_column_missing_logged:
+        _plan_expires_column_missing_logged = True
+        print("PLAN_EXPIRES_AT COLUMN MISSING -- run add_plan_expires_at_and_plan_events.sql; "
+              "falling back to plan-only reads until it does", flush=True)
+
+def _parse_plan_expires_at(expires_at_raw) -> "datetime | None":
+    """Parses a user_plan.plan_expires_at value as PostgREST returns it. None for no end date,
+    or for anything that fails to parse (treated as "no end date" rather than raising -- a
+    malformed value here must never crash a chat)."""
+    if not expires_at_raw:
+        return None
+    try:
+        expires_at = datetime.fromisoformat(str(expires_at_raw).replace("Z", "+00:00"))
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        return expires_at
+    except (ValueError, TypeError):
+        return None
+
+def _plan_end_of_day_ist(end_date: date) -> datetime:
+    """The exact UTC instant a plan whose last active day is `end_date` (an IST calendar date)
+    actually lapses: the following midnight IST -- so a student keeps the full last day, never
+    loses part of it to a UTC-midnight cutover."""
+    return datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=IST)
+
+def _plan_last_active_date_ist(expires_at: datetime) -> date:
+    """Inverse of _plan_end_of_day_ist: the IST calendar date a plan last stays active on."""
+    return (expires_at.astimezone(IST) - timedelta(seconds=1)).date()
+
+def _resolve_plan_expiry(plan: str, expires_at_raw) -> "tuple[str, int]":
+    """Returns (effective_plan, cache_ttl_seconds) for a plan row's plan + plan_expires_at.
+    No end date (None/unparseable) -> the plan is returned unchanged, cached for the normal TTL --
+    a paid plan with no expiry never lapses on its own, exactly as before this feature existed.
+    An end date in the past -> effective plan is "free" (the stored `plan` column itself is left
+    untouched -- there is still no payment webhook or expiry job to flip it back, see
+    admin_set_user_plan's own comment); cached for the normal TTL since nothing about an
+    already-expired plan is about to change on its own. An end date still in the future -> the
+    real plan, cached for however many seconds remain until it ends (capped at the normal TTL) so
+    the cache entry itself expires right when the plan does, instead of serving a stale
+    "still active" answer for up to PLAN_CACHE_TTL_SECONDS past the real cutoff."""
+    expires_at = _parse_plan_expires_at(expires_at_raw)
+    if expires_at is None:
+        return plan, PLAN_CACHE_TTL_SECONDS
+    now = datetime.now(timezone.utc)
+    if expires_at <= now:
+        return "free", PLAN_CACHE_TTL_SECONDS
+    seconds_left = (expires_at - now).total_seconds()
+    ttl = max(1, min(PLAN_CACHE_TTL_SECONDS, int(seconds_left)))
+    return plan, ttl
+
+async def _plan_cache_get(user_id: str) -> "str | None":
+    """The cached plan string, or None on a cache miss, Redis being unset, or any Redis error --
+    callers can't (and don't need to) tell those apart; all three just fall through to the DB."""
+    now = time.monotonic()
+    if not _redis_available(now):
+        return None
+    try:
+        value = await redis_client.get(_PLAN_CACHE_KEY_PREFIX + user_id)
+        _redis_on_success()
+        return value
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return None
+
+async def _plan_cache_set(user_id: str, plan: str, ttl: int = PLAN_CACHE_TTL_SECONDS):
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.set(_PLAN_CACHE_KEY_PREFIX + user_id, plan, ex=ttl)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def invalidate_plan_cache(user_id: str):
+    """The one shared invalidation point -- call this after ANY write that changes what
+    get_user_plan returns for this user, immediately after that write succeeds. Today that's
+    _apply_plan_change (every plan/expiry change in this codebase goes through it -- see its own
+    comment on why: no payment webhook, trial system or expiry job exists yet) and account
+    deletion. The TTL above would eventually self-correct on its own, but a plan change (e.g. a
+    student upgrading to Pro) must be visible to /chat's own budget/model routing immediately,
+    not up to PLAN_CACHE_TTL_SECONDS later. Also clears the Planner's own older, separate 60s
+    in-memory plan cache (_todo_plan_cache), and _fetch_plan_row_cached's own raw-row cache for
+    GET /plan/status, so none of the three ever disagree."""
+    global _plan_cache_invalidations
+    _todo_plan_cache_invalidate(user_id)
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.delete(_PLAN_CACHE_KEY_PREFIX + user_id)
+        await redis_client.delete(_PLAN_ROW_CACHE_KEY_PREFIX + user_id)
+        _redis_on_success()
+        _plan_cache_invalidations += 1
+    except Exception as exc:
+        _redis_on_failure(exc)
 
 async def get_user_plan(user_id: str) -> str:
+    global _plan_cache_hits, _plan_cache_misses
     if not user_id:
         return "free"
+    cached = await _plan_cache_get(user_id)
+    if cached is not None:
+        _plan_cache_hits += 1
+        return cached
+    _plan_cache_misses += 1
     try:
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
-            params={"user_id": f"eq.{user_id}", "select": "plan", "limit": 1}
+            params={"user_id": f"eq.{user_id}", "select": "plan,plan_expires_at", "limit": 1}
         )
+        if resp.status_code >= 400:
+            # plan_expires_at doesn't exist yet (production before the migration runs) -- fall
+            # back to the original plan-only query so an unmigrated database behaves exactly as
+            # it did before this feature shipped.
+            _note_plan_expires_column_missing()
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+                params={"user_id": f"eq.{user_id}", "select": "plan", "limit": 1}
+            )
+            rows = resp.json()
+            plan = rows[0]["plan"] if rows else "free"
+            await _plan_cache_set(user_id, plan, PLAN_CACHE_TTL_SECONDS)
+            return plan
         rows = resp.json()
-        return rows[0]["plan"] if rows else "free"
+        plan = (rows[0]["plan"] if rows else "free") or "free"
+        expires_at_raw = rows[0].get("plan_expires_at") if rows else None
     except Exception:
         return "free"
+    effective_plan, ttl = _resolve_plan_expiry(plan, expires_at_raw)
+    await _plan_cache_set(user_id, effective_plan, ttl)
+    return effective_plan
+
+async def _fetch_plan_row(user_id: str, select_extra: str = "") -> dict:
+    """A direct (uncached) read of this user's user_plan row, for the admin plan endpoints and
+    GET /plan/status below -- unlike get_user_plan, callers here need the real stored plan and
+    raw plan_expires_at, not just the effective plan string. Tolerant of plan_expires_at not
+    existing yet (see _note_plan_expires_column_missing): falls back to the pre-migration column
+    set and always returns plan_expires_at=None in that case. Never raises; a missing row, a
+    missing table, or any request failure all come back as the same {"plan": "free",
+    "plan_expires_at": None} shape every caller already has to handle for "no plan row yet".
+    select_extra appends columns only one caller needs (first_paid_at today)."""
+    extra = f",{select_extra}" if select_extra else ""
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+            params={"user_id": f"eq.{user_id}", "select": f"plan,plan_expires_at{extra}", "limit": 1}
+        )
+        if resp.status_code >= 400:
+            _note_plan_expires_column_missing()
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+                params={"user_id": f"eq.{user_id}", "select": f"plan{extra}", "limit": 1}
+            )
+            if resp.status_code >= 400:
+                return {"plan": "free", "plan_expires_at": None}
+            rows = resp.json()
+            row = dict(rows[0]) if rows else {}
+            row["plan"] = row.get("plan") or "free"
+            row["plan_expires_at"] = None
+            return row
+        rows = resp.json()
+        row = dict(rows[0]) if rows else {}
+        row["plan"] = row.get("plan") or "free"
+        row.setdefault("plan_expires_at", None)
+        return row
+    except Exception:
+        return {"plan": "free", "plan_expires_at": None}
+
+# Read-through cache for GET /plan/status only -- a separate key from get_user_plan's own cache
+# (that one holds just the effective plan string; this holds the raw row, since /plan/status
+# needs plan_expires_at itself too, not just the effective plan). Before this, chat.html's own
+# plan read was a direct, uncached browser->Supabase call; replacing it with a /plan/status call
+# that always hit Supabase again on every read (refreshUsageBanner runs after every doubt and on
+# every load) would have undone exactly the kind of per-request DB cost this codebase has
+# actively been cutting (see get_user_plan's own Redis cache, and perf/plan-cache-bg-logs). Admin
+# endpoints must NEVER use this: they need the live row, not one up to PLAN_CACHE_TTL_SECONDS
+# stale, so they call _fetch_plan_row directly.
+_PLAN_ROW_CACHE_KEY_PREFIX = "neet:planrow:"
+
+async def _plan_row_cache_get(user_id: str) -> "dict | None":
+    now = time.monotonic()
+    if not _redis_available(now):
+        return None
+    try:
+        value = await redis_client.get(_PLAN_ROW_CACHE_KEY_PREFIX + user_id)
+        _redis_on_success()
+        return json.loads(value) if value else None
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return None
+
+async def _plan_row_cache_set(user_id: str, row: dict, ttl: int):
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.set(_PLAN_ROW_CACHE_KEY_PREFIX + user_id, json.dumps(row), ex=ttl)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def _fetch_plan_row_cached(user_id: str) -> dict:
+    cached = await _plan_row_cache_get(user_id)
+    if cached is not None:
+        return cached
+    row = await _fetch_plan_row(user_id)
+    _, ttl = _resolve_plan_expiry(row.get("plan") or "free", row.get("plan_expires_at"))
+    await _plan_row_cache_set(user_id, row, ttl)
+    return row
 
 # PDF-attachment size/page limits per tier.
 PDF_LIMITS = {
@@ -2859,7 +3282,7 @@ class SessionLogoutRequest(BaseModel):
     target_device_id: str  # the session being logged out, may be the caller's own device
 
 @app.post("/session/logout")
-async def session_logout(req: SessionLogoutRequest, verified_user_id: str = Depends(_get_verified_user_id)):
+async def session_logout(req: SessionLogoutRequest, authorization: str = Header(None), verified_user_id: str = Depends(_get_verified_user_id)):
     """Manual logout from the Active Sessions list -- an immediate kick (no grace period; the
     student explicitly chose this, unlike the automatic device-limit kick). Reuses the exact same
     kicked_at mechanism, so the target device is discovered and signed out via its own next
@@ -2884,6 +3307,12 @@ async def session_logout(req: SessionLogoutRequest, verified_user_id: str = Depe
         rows = resp.json() if resp.status_code == 200 else []
         if not rows:
             raise HTTPException(status_code=404, detail="Session not found")
+        # The caller's OWN token is the only one this handler ever holds -- wiping its cached
+        # verified identity here is simple and cheap, and is correct whether target_device_id is
+        # the caller's own device or another one of their devices (this is a logout action by
+        # this student either way). See _wipe_token_cache's own comment for why every other spot
+        # a token's identity could go stale just relies on the 60-second TTL instead.
+        await _wipe_token_cache(_bearer_token(authorization))
         return {"status": "ok"}
     except HTTPException:
         raise
@@ -3288,6 +3717,46 @@ async def log_token_usage_with_bonus(user_id: str, tokens: int, ip: str = ""):
     if remaining > 0:
         await log_token_usage(user_id, remaining, ip)
 
+# ---------- Dropped-answer billing: charge only once the student actually got the full answer ----------
+# _stream_qwen/_stream_deepseek used to fire this charge the instant THEIR OWN stream finished --
+# which happens well before stream_response (their caller, several buffering/verification/retry
+# layers up) knows whether the complete answer ever actually reached the student. A client
+# disconnect, a provider error after the primary already streamed some of an answer, a verifier
+# timeout on the buffer-then-verify paths (_stream_mcq_hedge_verified/_stream_verified_numeric,
+# which hold the ENTIRE primary answer back in a local buffer and only yield it -- or never do, if
+# the verifier step raises -- once a decision is made), or a worker killed mid-request could all
+# charge real tokens against a student who received nothing, or only a cut-off fragment.
+#
+# The fix is deferral, not a refund: a caller that owns the whole request's lifetime (currently
+# only stream_response's /chat text branch and its Gemini media branch) hands this a `charge_sink`
+# dict via billing_context -- every chargeable call during that one request accumulates into the
+# SAME sink (across however many retry/override attempts that request ends up making, exactly
+# preserving today's total for a request that does complete), and the caller commits it with one
+# real DB write of its own, but only from the single point in its own code that's only reached
+# once the complete answer is already built and about to be returned. Cancelled or raised before
+# that point (any of the cases above) means the commit line is simply never reached -- nothing to
+# undo, no negative-delta/refund logic, no risk of ever going below zero or double-crediting. A
+# refund-after-the-fact was considered and rejected: log_token_usage_with_bonus draws down a
+# student's referral bonus balance FIRST, so reversing an already-fired charge would also have to
+# reverse that spend correctly, which a plain negative delta on the daily-budget table alone can't
+# do; deferring the single real charge avoids ever needing to undo either one.
+#
+# No per-process/module-level state: `billing_context`/its charge_sink are plain local dicts
+# created fresh inside one call to stream_response and passed down the call chain as normal
+# function arguments, the same way billing_context itself already works -- nothing here is shared
+# across requests or needs to agree between this process's workers.
+#
+# Every OTHER caller of _stream_qwen/_stream_deepseek (today: /solve, and any future one that
+# doesn't opt in) passes no charge_sink at all -- billing_context.get("charge_sink") is then None
+# and this falls straight through to the exact immediate fire-and-forget charge these two
+# functions always fired before this change, byte-for-byte the same behavior.
+def _defer_or_bill_tokens(billing_context: "dict | None", user_id: str, ip: str, tokens: int):
+    sink = billing_context.get("charge_sink") if billing_context else None
+    if sink is not None:
+        sink["tokens"] = sink.get("tokens", 0) + tokens
+    else:
+        asyncio.create_task(log_token_usage_with_bonus(user_id, tokens, ip))
+
 import hashlib
 import unicodedata
 
@@ -3318,23 +3787,75 @@ def normalize_for_cache_key(text: str) -> str:
     normalized = re.sub(r"[\s.?!]+$", "", normalized)
     return normalized
 
+# ---------- Embedding cache (Redis, falls back to the Supabase embedding_cache table) ----------
+# get_embedding is on /chat's critical retrieval path for every NCERT/diagram/PYQ match -- a plain
+# Supabase GET+POST round trip for a cache that almost never changes shape is strictly more than a
+# single Redis GET/SET costs. Binary, not layered: when Redis is available this bypasses the
+# Supabase table ENTIRELY (never reads or writes it that request); when it isn't (REDIS_URL unset,
+# or the breaker above is open from recent failures), this behaves exactly as it always has,
+# reading/writing embedding_cache -- never both, never neither. A Redis miss still computes a
+# fresh embedding exactly like a Supabase miss did, and writes it back to Redis the same
+# fire-and-forget way the old code wrote to Supabase.
+#
+# Keyed separately from the Supabase table's own question_hash (which stays untouched, same
+# formula as always, for the no-Redis path): the Redis key folds in the embedding model name too,
+# per the task's own spec, so a future model change can't silently serve a stale vector under the
+# same key -- something the Supabase table's key has no way to express without a schema change.
+EMBEDDING_CACHE_TTL_SECONDS = 7 * 24 * 3600  # 7 days
+_EMBEDDING_CACHE_KEY_PREFIX = "neet:embed:"
+EMBEDDING_MODEL_NAME = "text-embedding-3-small"
+
+def _embedding_redis_key(text: str) -> str:
+    return _EMBEDDING_CACHE_KEY_PREFIX + hashlib.sha256(
+        (normalize_for_cache_key(text) + "|" + EMBEDDING_MODEL_NAME).encode()
+    ).hexdigest()
+
+async def _embedding_cache_get(redis_key: str) -> "list | None":
+    now = time.monotonic()
+    if not _redis_available(now):
+        return None
+    try:
+        value = await redis_client.get(redis_key)
+        _redis_on_success()
+        return json.loads(value) if value else None
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return None
+
+async def _embedding_cache_set(redis_key: str, embedding: list):
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.set(redis_key, json.dumps(embedding), ex=EMBEDDING_CACHE_TTL_SECONDS)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
 async def get_embedding(text: str):
-    question_hash = hashlib.sha256(normalize_for_cache_key(text).encode()).hexdigest()
     # Service-role key: embedding_cache has RLS with no anon INSERT policy, so writes
     # via the anon key were silently rejected (401) — reads worked, writes never did.
     headers = service_headers()
+    use_redis = _redis_available(time.monotonic())
+    redis_key = _embedding_redis_key(text) if use_redis else None
+    question_hash = None
 
-    cache_resp = await async_client.get(
-        f"{SUPABASE_URL}/rest/v1/embedding_cache?question_hash=eq.{question_hash}&select=embedding",
-        headers=headers
-    )
-    # A non-200 (429/5xx) body is a JSON error dict, not a row list -- truthy, so without this
-    # check a transient cache-read failure raised out of `cached[0]` below instead of just
-    # falling through to a fresh embedding (the same as a genuine cache miss).
-    cached = cache_resp.json() if cache_resp.status_code == 200 else []
-
-    if cached:
-        return cached[0]["embedding"]
+    if use_redis:
+        cached = await _embedding_cache_get(redis_key)
+        if cached is not None:
+            return cached
+    else:
+        question_hash = hashlib.sha256(normalize_for_cache_key(text).encode()).hexdigest()
+        cache_resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/embedding_cache?question_hash=eq.{question_hash}&select=embedding",
+            headers=headers
+        )
+        # A non-200 (429/5xx) body is a JSON error dict, not a row list -- truthy, so without this
+        # check a transient cache-read failure raised out of `cached[0]` below instead of just
+        # falling through to a fresh embedding (the same as a genuine cache miss).
+        cached = cache_resp.json() if cache_resp.status_code == 200 else []
+        if cached:
+            return cached[0]["embedding"]
 
     # AsyncOpenAI (openai_async_client) -- migrated from a sync client specifically so a burst of
     # concurrent embedding calls (see _match_with_merge_fallback's retry variants) can achieve real
@@ -3345,7 +3866,7 @@ async def get_embedding(text: str):
     # existing caller's own error handling is unchanged.
     response = await asyncio.wait_for(
         openai_async_client.embeddings.create(
-            model="text-embedding-3-small",
+            model=EMBEDDING_MODEL_NAME,
             input=text
         ),
         timeout=10,
@@ -3354,11 +3875,14 @@ async def get_embedding(text: str):
 
     # Fire-and-forget: nothing downstream needs this write to finish before the embedding
     # can be used, so awaiting it here only added latency to the critical path for no reason.
-    asyncio.create_task(async_client.post(
-        f"{SUPABASE_URL}/rest/v1/embedding_cache",
-        headers={**headers, "Content-Type": "application/json"},
-        json={"question_hash": question_hash, "embedding": embedding}
-    ))
+    if use_redis:
+        asyncio.create_task(_embedding_cache_set(redis_key, embedding))
+    else:
+        asyncio.create_task(async_client.post(
+            f"{SUPABASE_URL}/rest/v1/embedding_cache",
+            headers={**headers, "Content-Type": "application/json"},
+            json={"question_hash": question_hash, "embedding": embedding}
+        ))
 
     return embedding
 
@@ -3937,6 +4461,32 @@ def _ncert_sanitize_figures_for_ai(text: str):
     return "\n".join(out_lines), captions
 
 
+# A verified "From NCERT" quote (or, more rarely, the model's own free-text answer) can end up
+# carrying one of these placeholders verbatim -- a quote that happens to span a figure's own line
+# in the sanitized section text (see _verify_ncert_quotes) quotes straight through the "[Figure:
+# ...]"/"[Figure]" text the AI-facing sanitizer left there, or the model echoes it into its own
+# prose. The figure is always rendered as its own picture elsewhere on the card -- this is pure
+# leaked plumbing a student must never see. The raw, pre-sanitize "[[figure: <path> | <caption>]]"
+# form is matched too, defensively, even though it should never reach this far in practice. The
+# outer "(?:...)+ " repeats the tag-plus-trailing-whitespace unit one or more times so several
+# figures in a row (a real, already-handled case -- see _ncert_dedupe_card_figures) collapse into
+# ONE match and therefore ONE joining space, not one leftover space per extra figure.
+_FIGURE_TAG_LEAK_RE = re.compile(r"\s*(?:(?:\[\[figure:.*?\]\]|\[Figure(?::[^\]]*)?\])\s*)+", re.I)
+
+
+def _strip_figure_tag_leak(text: str) -> str:
+    """Removes every figure placeholder/marker (see _FIGURE_TAG_LEAK_RE's own comment) from
+    `text`, consuming any whitespace already touching it and rejoining the two sides with a
+    single space -- so a quote that quoted straight through a figure reads as one clean sentence
+    instead of two halves stitched around a gap. Deliberately does NOT strip the result's own
+    leading/trailing whitespace: this runs on chunk-sized fragments of a live-streamed answer
+    (see _clean_plain_text) as well as on one complete, standalone quote, and only the latter
+    caller knows it's safe to trim the ends."""
+    if not text or "[" not in text:
+        return text
+    return _FIGURE_TAG_LEAK_RE.sub(" ", text)
+
+
 # Per-REQUEST context, deliberately appended to user_message below, never to SYSTEM_PROMPT (whose
 # hash is pinned) -- exactly the "figures shown automatically" note point 10 of this feature's own
 # spec asks for, worded so the model never claims to see the image itself, only its caption.
@@ -4393,14 +4943,10 @@ async def _log_ncert_retrieval(language: str, question_subject: Optional[str], t
         **({"version": version} if version else {}),
     } for r in retrieved]
     outcome = "grounded" if used else ("set_aside" if retrieved else "none")
-    try:
-        await async_client.post(
-            f"{SUPABASE_URL}/rest/v1/ncert_retrieval_log", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
-            json={"language": language, "question_subject": question_subject, "outcome": outcome, "chunks": chunks,
-                  "top_raw_score": round(top_raw_score, 4) if top_raw_score is not None else None}
-        )
-    except Exception:
-        pass
+    _analytics_enqueue("ncert_retrieval_log", {
+        "language": language, "question_subject": question_subject, "outcome": outcome, "chunks": chunks,
+        "top_raw_score": round(top_raw_score, 4) if top_raw_score is not None else None,
+    })
 
 # ---------- "From NCERT" exact-quote test feature (NCERT_SECTIONS_ENABLED, default off) ----------
 # Pro/Max only, text doubts only. Separate, additive test of whether a cheap DeepSeek picker call
@@ -5019,6 +5565,13 @@ def _verify_ncert_quotes(raw_block: str, sections: list):
                 continue
             quote_text = extended_quote
             start = end - len(quote_text)
+        # A quote whose span crossed a figure's own line in the sanitized text (see
+        # _ncert_sanitize_figures_for_ai) still carries that "[Figure: ...]" placeholder verbatim
+        # at this point -- stripped only now, for display, after every matching/extension step
+        # above has already run on (and every offset below still refers to) the real, unstripped
+        # text. See _strip_figure_tag_leak's own header for why only THIS caller may trim the
+        # result's ends: a quote is always a complete, standalone unit, never a stream fragment.
+        quote_text = _strip_figure_tag_leak(quote_text).strip()
         chapter = matched_section.get("chapter", "")
         citation = f"{chapter}, {matched_section.get('heading', '')}"
         accepted.append({
@@ -5254,13 +5807,9 @@ async def _log_ncert_sections_event(language: str, picked_ids: list, quotes_show
                "total_added_latency_ms": total_latency_ms, "retried": retried,
                "retry_latency_ms": retry_latency_ms,
                **({"shortlist_size": shortlist_size, "shortlist_hit": shortlist_hit} if shortlist_size else {})}]
-    try:
-        await async_client.post(
-            f"{SUPABASE_URL}/rest/v1/ncert_retrieval_log", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
-            json={"language": language, "question_subject": None, "outcome": outcome, "chunks": chunks, "top_raw_score": None}
-        )
-    except Exception:
-        pass
+    _analytics_enqueue("ncert_retrieval_log", {
+        "language": language, "question_subject": None, "outcome": outcome, "chunks": chunks, "top_raw_score": None,
+    })
 
 # Re-measured 2026-08-24 after backfilling embeddings for the ~80% of pyq rows that had none
 # (984/5,084 -> 5,084/5,084) -- worth re-checking since 4x more embedded content changes what a
@@ -5356,8 +5905,9 @@ PYQ_CHAPTER_FALLBACK_LIMIT = 6
 # Columns needed to render a full PYQ card client-side (question, options incl. per-option
 # diagrams, correct answer, difficulty) -- same explicit list already used by
 # /mock-test-questions, kept in sync deliberately rather than select=* (which would also drag
-# each row's embedding vector along for nothing).
-PYQ_CARD_COLUMNS = "id,subject,chapter,year,question,option_a,option_b,option_c,option_d,correct_answer,difficulty,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url"
+# each row's embedding vector along for nothing). question_type is here so is_renderable_mcq
+# (below) can tell an MCQ from a non-MCQ row wherever this constant is used for a select.
+PYQ_CARD_COLUMNS = "id,subject,chapter,year,question,option_a,option_b,option_c,option_d,correct_answer,difficulty,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url,question_type"
 
 # The one filter every student-facing pyq read adds (add_pyq_review_status.sql). is_active is the
 # report/deactivate switch; review_status keeps contractor uploads hidden until an admin approves
@@ -5368,27 +5918,82 @@ PYQ_CARD_COLUMNS = "id,subject,chapter,year,question,option_a,option_b,option_c,
 # pyq_review_gate.py fails if a student path reads pyq without it.
 PYQ_STUDENT_VISIBLE = {"is_active": "eq.true", "review_status": "eq.approved", "language": "eq.en", "source": "eq.pyq"}
 
+# A question an approved/active row should still never reach a student with: an MCQ (question_type
+# missing/blank is treated as "mcq", today's only real value -- see the broken-MCQ audit, 2026-12)
+# with at least one option that has neither text nor its own diagram. Checked in Python, not SQL
+# (the row already came back from Postgres by the time this runs), so it's the one place every
+# student-facing path needs to call before a row reaches a student -- counts, pools and test builds
+# all filter through this (or _filter_renderable_mcqs below) before anything is sized or returned.
+# Non-MCQ types (match_column, assertion_reason, statement_based, ...) are exempt: a blank option on
+# those isn't a data bug.
+def is_renderable_mcq(row: dict) -> bool:
+    qtype = str(row.get("question_type") or "mcq").strip().lower()
+    if qtype != "mcq":
+        return True
+    for letter in ("a", "b", "c", "d"):
+        text = str(row.get(f"option_{letter}") or "").strip()
+        diagram = str(row.get(f"option_{letter}_diagram_url") or "").strip()
+        if not text and not diagram:
+            return False
+    return True
+
+# Logs the "broken MCQ filtered" warning at most once per question id per process -- same
+# module-level dedup-set idiom as _NCERT_FORMULA_KNOWN_BAD_MODELS below, so a chapter with one
+# broken row doesn't spam the log on every single student page load that touches it.
+_BROKEN_MCQ_LOGGED_IDS: set = set()
+
+def _filter_renderable_mcqs(rows: list) -> list:
+    """Drops any row is_renderable_mcq rejects, logging each dropped id once per process. Safe to
+    call on a list that already only has option/diagram/question_type columns partially selected
+    -- a missing key reads as blank/"mcq", the same default the real column would have. Deliberately
+    raises (rather than silently returning []) if `rows` itself isn't a list -- e.g. a PostgREST
+    error body, which is a dict -- so an upstream failure still surfaces as an error response
+    instead of looking like "zero questions available"."""
+    if not isinstance(rows, list):
+        raise TypeError(f"_filter_renderable_mcqs expected a list, got {type(rows).__name__}")
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if is_renderable_mcq(row):
+            out.append(row)
+        else:
+            qid = row.get("id")
+            if qid not in _BROKEN_MCQ_LOGGED_IDS:
+                _BROKEN_MCQ_LOGGED_IDS.add(qid)
+                print(f"broken MCQ filtered: question id={qid}", flush=True)
+    return out
+
 async def _backfill_pyq_chapters(results: list, headers: dict) -> list:
-    """match_pyq (the RPC search_pyq below calls into) doesn't return a chapter column, so this
-    follow-up lookup by id fills it in -- and is also the review gate for the semantic results:
-    the RPC can't be relied on to filter review_status (its live definition isn't visible from
-    here), so any id this lookup doesn't return as student-visible is dropped. A failed lookup
-    drops everything rather than showing rows nobody could check."""
+    """match_pyq (the RPC search_pyq below calls into) doesn't return a chapter column -- nor
+    question_type or the per-option diagram urls -- so this follow-up lookup by id fills all of
+    them in, and is also the review gate for the semantic results: the RPC can't be relied on to
+    filter review_status (its live definition isn't visible from here), so any id this lookup
+    doesn't return as student-visible is dropped. A failed lookup drops everything rather than
+    showing rows nobody could check. The extra columns are what let is_renderable_mcq (called by
+    callers of this function, not here -- see _visible below) correctly judge a semantic-search
+    result row, which otherwise has no diagram-url/question_type info of its own."""
     ids = [r["id"] for r in results if r.get("id")]
     if not ids:
         return []
     resp = await async_client.get(
         f"{SUPABASE_URL}/rest/v1/pyq", headers=headers,
-        params={"id": f"in.({','.join(ids)})", **PYQ_STUDENT_VISIBLE, "select": "id,chapter"}
+        params={"id": f"in.({','.join(ids)})", **PYQ_STUDENT_VISIBLE,
+                "select": "id,chapter,question_type,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url"}
     )
     if resp.status_code != 200:
         print(f"PYQ VISIBILITY LOOKUP FAILED ({resp.status_code}), dropping {len(ids)} results", flush=True)
         return []
-    chapter_by_id = {row["id"]: row.get("chapter") for row in resp.json()}
-    visible = [r for r in results if r.get("id") in chapter_by_id]
+    extra_by_id = {row["id"]: row for row in resp.json()}
+    visible = [r for r in results if r.get("id") in extra_by_id]
     for r in visible:
+        extra = extra_by_id[r["id"]]
         if not r.get("chapter"):
-            r["chapter"] = chapter_by_id[r["id"]]
+            r["chapter"] = extra.get("chapter")
+        r["question_type"] = extra.get("question_type")
+        for letter in ("a", "b", "c", "d"):
+            key = f"option_{letter}_diagram_url"
+            r[key] = extra.get(key)
     return visible
 
 async def search_pyq(query: str, limit: int = 5, chapter: str = ""):
@@ -5441,10 +6046,12 @@ async def search_pyq(query: str, limit: int = 5, chapter: str = ""):
         raw_top_score = rows[0]["similarity"] if rows else None
         return rows, raw_top_score
 
-    # Gate before the limit, so hidden rows that rank highly never use up result slots.
+    # Gate before the limit, so hidden rows (or broken MCQs -- same reasoning) that rank highly
+    # never use up result slots a genuinely renderable row further down could have filled.
     async def _visible(rows, threshold, count):
         above = [r for r in rows if r.get("similarity", 0) >= threshold]
-        return (await _backfill_pyq_chapters(above, headers))[:count]
+        backfilled = await _backfill_pyq_chapters(above, headers)
+        return _filter_renderable_mcqs(backfilled)[:count]
 
     _t_embed0 = time.monotonic() if REPLY_AVAILABILITY_TIMING_LOG else None
     embedding = await _embed(query)
@@ -5525,23 +6132,107 @@ async def search_pyq(query: str, limit: int = 5, chapter: str = ""):
                 "chapter": f"ilike.{chapter}",
                 **PYQ_STUDENT_VISIBLE,
                 "select": PYQ_CARD_COLUMNS,
-                "limit": PYQ_CHAPTER_FALLBACK_LIMIT,
+                # 3x the real limit so filtering out a broken row below still leaves enough of a
+                # pool to fill back up to PYQ_CHAPTER_FALLBACK_LIMIT, sliced after filtering.
+                "limit": PYQ_CHAPTER_FALLBACK_LIMIT * 3,
                 "order": "year.desc",
             },
         )
-        chapter_results = chapter_resp.json() if chapter_resp.status_code == 200 else []
+        chapter_results = _filter_renderable_mcqs(chapter_resp.json())[:PYQ_CHAPTER_FALLBACK_LIMIT] if chapter_resp.status_code == 200 else []
         if chapter_results:
             return chapter_results, "chapter"
 
     return [], "none"
 
+# ---------- Student-history cache (Redis, shared across workers/replicas) ----------
+# fetch_student_mistake_rows and fetch_mock_wrong_rows are awaited on every personalized /chat
+# request (see the asyncio.gather in that handler) purely to feed compute_weak_chapters' "weak
+# chapters" hint -- a few minutes of staleness there is harmless, so each function's own result is
+# cached in Redis per verified user id, same mechanism and fail-open shape as the plan cache
+# above. Keyed on the user id ONLY (the verified id the caller already resolved from the Bearer
+# token -- never a token or anything else client-supplied), so one student's cached rows can
+# never be read under another's id.
+#
+# Wiped immediately by invalidate_context_cache (see its own docstring for every write path that
+# calls it) rather than left to expire on its own -- a student who just saved/unsaved a question
+# or submitted a mock test should see that reflected in their own weak-chapter hint on their very
+# next message, not up to CONTEXT_CACHE_TTL_SECONDS later.
+CONTEXT_CACHE_TTL_SECONDS = int(os.getenv("CONTEXT_CACHE_TTL_SECONDS", "300"))
+_MISTAKE_ROWS_CACHE_PREFIX = "neet:mistakes:"
+_MOCK_WRONG_ROWS_CACHE_PREFIX = "neet:mockwrong:"
+_context_cache_hits = 0
+_context_cache_misses = 0
+_context_cache_invalidations = 0
+
+async def _context_cache_get_rows(key: str) -> "list | None":
+    """Cached rows for `key`, or None on a cache miss, Redis being unset, or any Redis/JSON
+    error -- callers can't (and don't need to) tell those apart; all three just fall through to
+    the DB."""
+    now = time.monotonic()
+    if not _redis_available(now):
+        return None
+    try:
+        value = await redis_client.get(key)
+        _redis_on_success()
+        if value is None:
+            return None
+        return json.loads(value)
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return None
+
+async def _context_cache_set_rows(key: str, rows: list):
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.set(key, json.dumps(rows), ex=CONTEXT_CACHE_TTL_SECONDS)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def invalidate_context_cache(user_id: str):
+    """The one shared invalidation point for both fetch_student_mistake_rows and
+    fetch_mock_wrong_rows -- call right after any write that changes either's result for this
+    user. Wired into: saving or unsaving a question (POST /me/context-cache/invalidate, called by
+    the client right after its own direct saved_questions insert/delete -- that table is written
+    straight from chat.html/savedquestions.html/mocktest.html/personalised-test.html/pyqbank.html/
+    mockresults.html with the anon key, never through this server, so there is no server-side
+    saved_questions write to hook this into directly), submitting a mock test attempt (see
+    _grade_attempt), and account deletion (account_delete). There is no student-facing way to
+    delete a single mock result today (mock_results has no delete endpoint), so that case has
+    nothing to wire."""
+    global _context_cache_invalidations
+    if not user_id:
+        return
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        deleted = await redis_client.delete(
+            _MISTAKE_ROWS_CACHE_PREFIX + user_id, _MOCK_WRONG_ROWS_CACHE_PREFIX + user_id
+        )
+        _redis_on_success()
+        if deleted:
+            _context_cache_invalidations += 1
+    except Exception as exc:
+        _redis_on_failure(exc)
+
 async def fetch_student_mistake_rows(user_id: str) -> list:
     """The student's 15 most recent saved (missed) questions as {subject, chapter} rows -- raw
     data only, fetched concurrently with NCERT retrieval. Turning it into prompt text has to wait
     for retrieval anyway (see build_student_context), since which rows are relevant depends on the
-    subject of what was actually retrieved."""
+    subject of what was actually retrieved. Cached in Redis for CONTEXT_CACHE_TTL_SECONDS -- see
+    the cache block above and invalidate_context_cache."""
+    global _context_cache_hits, _context_cache_misses
     if not user_id:
         return []
+    cache_key = _MISTAKE_ROWS_CACHE_PREFIX + user_id
+    cached = await _context_cache_get_rows(cache_key)
+    if cached is not None:
+        _context_cache_hits += 1
+        return cached
+    _context_cache_misses += 1
     # Uses the service-role key deliberately: this table is RLS-scoped to the authenticated
     # owner, and this request is made server-side on the student's behalf (already filtered to
     # their own user_id below), not through their session.
@@ -5558,9 +6249,14 @@ async def fetch_student_mistake_rows(user_id: str) -> list:
             }
         )
         rows = resp.json()
-        return rows if isinstance(rows, list) else []
     except Exception:
         return []
+    if not isinstance(rows, list):
+        return []
+    # Only a verified, well-shaped success is ever cached -- never an exception or a malformed
+    # response, which must never turn into "no history" for CONTEXT_CACHE_TTL_SECONDS.
+    await _context_cache_set_rows(cache_key, rows)
+    return rows
 
 async def fetch_mock_wrong_rows(user_id: str) -> list:
     """Chapters from questions answered wrongly in mock tests in the last 60 days, as
@@ -5568,9 +6264,18 @@ async def fetch_mock_wrong_rows(user_id: str) -> list:
     can combine both into one weak-chapter signal. mock_results has no per-question columns to
     filter on server-side (question_details is a jsonb array), so this reads the student's recent
     result rows and unpacks each one's wrong entries in Python; capped at 20 rows (~2000
-    questions) since that's already far more than 60 days of real usage would ever produce."""
+    questions) since that's already far more than 60 days of real usage would ever produce.
+    Cached in Redis for CONTEXT_CACHE_TTL_SECONDS -- see the cache block above and
+    invalidate_context_cache."""
+    global _context_cache_hits, _context_cache_misses
     if not user_id:
         return []
+    cache_key = _MOCK_WRONG_ROWS_CACHE_PREFIX + user_id
+    cached = await _context_cache_get_rows(cache_key)
+    if cached is not None:
+        _context_cache_hits += 1
+        return cached
+    _context_cache_misses += 1
     headers = service_headers()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
     try:
@@ -5586,16 +6291,18 @@ async def fetch_mock_wrong_rows(user_id: str) -> list:
             }
         )
         rows = resp.json()
-        if not isinstance(rows, list):
-            return []
-        out = []
-        for r in rows:
-            for q in (r.get("question_details") or []):
-                if q.get("status") == "wrong" and q.get("chapter"):
-                    out.append({"subject": q.get("subject"), "chapter": q.get("chapter")})
-        return out
     except Exception:
         return []
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for r in rows:
+        for q in (r.get("question_details") or []):
+            if q.get("status") == "wrong" and q.get("chapter"):
+                out.append({"subject": q.get("subject"), "chapter": q.get("chapter")})
+    # Same "only cache a verified success" rule as fetch_student_mistake_rows above.
+    await _context_cache_set_rows(cache_key, out)
+    return out
 
 def compute_weak_chapters(mistake_rows: list, mock_wrong_rows: list) -> list:
     """The single source of truth for which chapters count as a weak spot -- combines
@@ -5685,6 +6392,19 @@ async def get_personalisation(_: None = Depends(rate_limit(30, 60, by="account")
             for subject, chapters in sorted(by_subject.items())
         ]
     }
+
+# chat.html/savedquestions.html/mocktest.html/personalised-test.html/pyqbank.html/mockresults.html
+# all write saved_questions directly with the anon key (RLS-scoped to the signed-in user), never
+# through this server -- so there is no server-side insert/delete to hook
+# invalidate_context_cache into for a save or unsave. This is that hook instead: the client calls
+# it, fire-and-forget, right after its own insert/delete succeeds. See invalidate_context_cache's
+# own docstring for the other (server-side) write paths.
+@app.post("/me/context-cache/invalidate")
+async def invalidate_my_context_cache(_: None = Depends(rate_limit(30, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    await invalidate_context_cache(verified_user_id)
+    return {"ok": True}
 
 class MeSettingsUpdateRequest(BaseModel):
     personalize: Optional[bool] = None
@@ -5997,6 +6717,57 @@ async def _empty_str():
 async def _empty_dict():
     return {}
 
+# ---------- Diagram-exists cache (Redis, shared across workers/replicas) ----------
+# _diagram_exists_for's own embedding + match_diagrams RPC round trip runs on nearly every
+# text-only /chat request (see diagram_exists_coro). Keyed on the SHA-256 of the normalized
+# question text (normalize_for_cache_key -- same normalization get_embedding's own cache key
+# uses) plus a "diagrams version" counter in Redis, so the key space is bounded only by distinct
+# question text, never by user -- this is deliberately NOT per-user, unlike the student-history
+# cache above, since whether a diagram exists for a given doubt doesn't depend on who's asking.
+#
+# The version counter (not a per-row delete) is what makes every admin write that changes the
+# diagram library (create/update/delete/backfill-embeddings -- see bump_diagrams_version's own
+# call sites) take effect immediately: bumping it makes every previously-cached answer, for every
+# question text, miss on its very next lookup, without having to enumerate or delete individual
+# cache keys. ncert_search/retrieved study content deliberately has NO cache of this kind -- see
+# the task's own instruction against it -- editing a chapter must have zero staleness risk.
+DIAGRAM_CACHE_TTL_SECONDS = int(os.getenv("DIAGRAM_CACHE_TTL_SECONDS", "600"))
+_DIAGRAM_CACHE_KEY_PREFIX = "neet:diagexists:"
+_DIAGRAMS_VERSION_KEY = "neet:diagrams:version"
+_diagram_cache_hits = 0
+_diagram_cache_misses = 0
+_diagram_cache_invalidations = 0
+
+async def _diagrams_version() -> str:
+    """Current diagram-library version tag, read from Redis -- "0" if Redis is down/unset or the
+    version has never been bumped yet (every diagram-library write bumps it from there on)."""
+    now = time.monotonic()
+    if not _redis_available(now):
+        return "0"
+    try:
+        value = await redis_client.get(_DIAGRAMS_VERSION_KEY)
+        _redis_on_success()
+        return value or "0"
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return "0"
+
+async def bump_diagrams_version():
+    """Call after any admin write that changes the diagram library -- /admin/diagrams-create,
+    /admin/diagram-update/{id}, /admin/diagram-delete/{id}, /admin/diagrams-backfill-embeddings.
+    Fails open (a Redis problem just means old cached answers linger up to
+    DIAGRAM_CACHE_TTL_SECONDS longer, never an error back to the admin action itself)."""
+    global _diagram_cache_invalidations
+    now = time.monotonic()
+    if not _redis_available(now):
+        return
+    try:
+        await redis_client.incr(_DIAGRAMS_VERSION_KEY)
+        _redis_on_success()
+        _diagram_cache_invalidations += 1
+    except Exception as exc:
+        _redis_on_failure(exc)
+
 async def _diagram_exists_for(text: str) -> bool:
     """Cheap existence check reusing the same embedding + match_diagrams RPC /diagram-match
     already uses (get_embedding is sha256-cached, so this is effectively free when the same
@@ -6005,7 +6776,28 @@ async def _diagram_exists_for(text: str) -> bool:
     offering a format-clarification ("explain it, or show the diagram?") is even honest to
     offer; the real lookup still happens through the existing /diagram-match flow when the
     student actually asks to see it. Best-effort: any failure here just means the format-
-    clarification option won't be offered, same fail-safe direction as /diagram-match itself."""
+    clarification option won't be offered, same fail-safe direction as /diagram-match itself.
+
+    The true/false answer itself is cached in Redis for DIAGRAM_CACHE_TTL_SECONDS -- see the
+    cache block above. Only a real (status 200) answer is ever cached; a failed/thrown lookup
+    still returns False exactly as before, but is never written to the cache as if it were a
+    confirmed "no diagram"."""
+    global _diagram_cache_hits, _diagram_cache_misses
+    cache_key = None
+    now = time.monotonic()
+    if _redis_available(now):
+        version = await _diagrams_version()
+        cache_key = _DIAGRAM_CACHE_KEY_PREFIX + version + ":" + hashlib.sha256(normalize_for_cache_key(text).encode()).hexdigest()
+        try:
+            cached = await redis_client.get(cache_key)
+            _redis_on_success()
+            if cached is not None:
+                _diagram_cache_hits += 1
+                return cached == "1"
+        except Exception as exc:
+            _redis_on_failure(exc)
+            cache_key = None  # Redis failed mid-flight -- fail open, and skip the write below too
+    _diagram_cache_misses += 1
     try:
         embedding = await get_embedding(text)
         headers = anon_headers({"Content-Type": "application/json"})
@@ -6015,7 +6807,14 @@ async def _diagram_exists_for(text: str) -> bool:
             json={"query_embedding": embedding, "match_threshold": DIAGRAM_MATCH_THRESHOLD, "match_count": 1, "filter_chapter": None}
         )
         if response.status_code == 200:
-            return bool(response.json())
+            exists = bool(response.json())
+            if cache_key:
+                try:
+                    await redis_client.set(cache_key, "1" if exists else "0", ex=DIAGRAM_CACHE_TTL_SECONDS)
+                    _redis_on_success()
+                except Exception as exc:
+                    _redis_on_failure(exc)
+            return exists
     except Exception:
         pass
     return False
@@ -6365,6 +7164,25 @@ OUTPUT_CAPPED_MARKER_SUFFIX = "\x00"
 def _encode_output_capped_marker() -> str:
     return f"{OUTPUT_CAPPED_MARKER_PREFIX}{OUTPUT_CAPPED_MARKER_SUFFIX}"
 
+# Same out-of-band-trailer design as RUNNING_SUMMARY_MARKER_PREFIX/OUTPUT_CAPPED_MARKER_PREFIX
+# above -- appended once, at the very end of a /chat text-doubt stream (or right after a cache-hit
+# serve), carrying whichever provider actually produced the visible answer text. chat.html decodes
+# it straight onto the saved AI message's own `model` field (decodeAnswerModelMarker), so POST
+# /feedback can read the real provider off the exact message being rated instead of guessing
+# afterward from provider_usage_log -- see _infer_feedback_model's own docstring for why that guess
+# is unreliable (a race against its own fire-and-forget log_provider_usage write, and no row to
+# match at all for an answer_cache hit, which never calls a provider in the first place).
+# _infer_feedback_model stays in use as a fallback only, for messages saved before this marker
+# existed. "cached" is not a real provider name -- see the answer_cache lookup branch, which emits
+# it in place of a real one since the cache itself was never taught which provider originally
+# produced the stored text (no schema change to answer_cache for this).
+ANSWER_MODEL_MARKER_PREFIX = "\n\x00AIMODEL\x00"
+ANSWER_MODEL_MARKER_SUFFIX = "\x00"
+
+def _encode_answer_model_marker(provider: str) -> str:
+    encoded = base64.b64encode(provider.encode("utf-8")).decode("ascii")
+    return f"{ANSWER_MODEL_MARKER_PREFIX}{encoded}{ANSWER_MODEL_MARKER_SUFFIX}"
+
 # Real per-provider pricing used only to compute provider_usage_log's `cost` column -- update
 # these constants directly if a provider changes pricing; nothing else needs to change.
 # DeepSeek's rates are the Flash column of api-docs.deepseek.com/quick_start/pricing, fetched
@@ -6403,6 +7221,24 @@ GEMINI_CACHE_STORAGE_RATE_PER_HOUR = 1.00
 # level, short enough that an idle cache isn't accruing storage cost indefinitely. Refreshed
 # automatically on first use after expiry (see _get_gemini_system_cache), not on a timer.
 GEMINI_CACHE_TTL_SECONDS = 3600
+
+# Real 30-day provider_usage_log numbers (checked 2026-12-31): 9 cache creations
+# (/gemini-cache-storage) cost $0.1063 total -- MORE than double the $0.0473 total cost of the 14
+# actual Gemini /chat answers in that same window that this cache exists to make cheaper. SYSTEM_PROMPT
+# is ~13.7K tokens, so one creation's storage cost (cache_tokens * GEMINI_CACHE_STORAGE_RATE_PER_HOUR *
+# (GEMINI_CACHE_TTL_SECONDS/3600) / 1e6) is ~$0.012, and each reuse within that cache's TTL only saves
+# ~$0.0037 (cache_tokens * (GEMINI_FLASH_LITE_RATE["input"] - GEMINI_CACHED_INPUT_RATE) / 1e6) -- so a
+# single cache needs ~3-4 reuses inside one TTL window just to break even. At 14 calls across 9
+# creations, the real average is under 1 reuse per cache: nowhere close. The image/PDF doubt volume
+# this cache serves is simply too low (and too spread out) for an hourly explicit cache to ever pay for
+# itself -- this isn't a TTL-tuning problem (a shorter TTL creates caches more often for the same low
+# reuse rate; a longer one just multiplies each creation's storage cost by the same factor it saves on
+# creation frequency), so disabled by default. Set GEMINI_SYSTEM_CACHE_ENABLED=true to re-enable if
+# this endpoint's call volume ever grows enough to change that math; see _get_gemini_system_cache,
+# whose None-on-disabled return already degrades to today's exact uncached-system_instruction behavior
+# (the same safe fallback it already uses for a real cache-creation failure), so answer quality/content
+# is identical either way -- only whether the input tokens get the cache-hit discount changes.
+GEMINI_SYSTEM_CACHE_ENABLED = _parse_bool_env(os.getenv("GEMINI_SYSTEM_CACHE_ENABLED"))
 
 def _deepseek_cost(cache_miss_tokens: int, cache_hit_tokens: int, output_tokens: int, is_peak: bool) -> float:
     r = DEEPSEEK_RATES["peak" if is_peak else "off_peak"]
@@ -6456,6 +7292,9 @@ async def _get_gemini_system_cache() -> Optional[str]:
     process never serves a stale cached prompt version" is now explicit and testable rather than
     merely assumed."""
     global _gemini_cache_name, _gemini_cache_hash, _gemini_cache_expire_at
+
+    if not GEMINI_SYSTEM_CACHE_ENABLED:
+        return None
 
     def _still_valid(now: datetime) -> bool:
         return bool(
@@ -6985,17 +7824,28 @@ STREAM_ERROR_MARKER = "[[NEETAI_ERROR]]"
 def _error_stream_chunk(language: str) -> str:
     return STREAM_ERROR_MARKER + _friendly_stream_error(language)
 
-async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: list, full_system: str, user_message: str, user_id: str, ip: str):
+async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: list, full_system: str, user_message: str, user_id: str, ip: str, charge_sink: dict = None):
     """Shared by stream_response's images and pdf branches -- previously ~90% identical inline code
     duplicated in both (cache lookup, the actual Gemini call, cost tracking, media-doubt logging),
     unlike DeepSeek/Qwen which already went through shared helpers (_stream_deepseek/_stream_qwen).
     The only real difference between an image doubt and a PDF doubt is how media_parts gets built
     and what doubt_type log_media_doubt records -- both now live at the two call sites instead of
     duplicating everything else around them. Pure extraction: every line of logic below is
-    unchanged from what previously sat inline in each branch, just no longer copy-pasted twice."""
+    unchanged from what previously sat inline in each branch, just no longer copy-pasted twice.
+
+    charge_sink (optional, same dropped-answer-billing shape as _defer_or_bill_tokens' own
+    billing_context["charge_sink"]): when given, the student-facing token charge below
+    accumulates into it instead of firing immediately -- the caller (stream_response's media
+    branch) commits it with its own real charge, only once it's sure the student got the complete
+    reply. None (every caller before this, and any future direct caller that doesn't pass one)
+    means "charge immediately", the exact pre-existing behavior."""
     selected_model = "gemini-3.5-flash-lite"
     print(f"MODEL SELECTED: {selected_model}", flush=True)
     sys.stdout.flush()
+    # Set before the try (not just inside it) so the except below can always safely check it, even
+    # for a failure that happens before the inner try ever starts (cache lookup, building the call
+    # args, or establishing the stream).
+    last_usage = None
     # Gemini is the ONLY provider for an image/PDF doubt -- no DeepSeek/Qwen fallback exists for
     # this request shape (there's no cheaper substitute that can see the attachment), so ANY
     # exception escaping this whole function means every option this request had is exhausted.
@@ -7017,7 +7867,6 @@ async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: 
             )
         gemini_stream = await _with_retry_once(_start_stream)
         full_answer = ""
-        last_usage = None
         capped = False
         try:
             async for chunk in gemini_stream:
@@ -7050,11 +7899,31 @@ async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: 
                 cost = _gemini_cost(cache_miss_tokens, cache_hit_tokens, last_usage.candidates_token_count)
                 if capped:
                     _note_output_cap("gemini-3.5-flash-lite", "/chat", 1024, last_usage.candidates_token_count or 0)
+                # See _stream_qwen's identical line -- marks this request as having produced the
+                # visible answer, for the feedback-attribution fix (stream_response's media branch
+                # emits ANSWER_MODEL_MARKER_PREFIX from this, right alongside its PDFINFO trailer).
+                if charge_sink is not None:
+                    charge_sink["provider"] = "gemini-3.5-flash-lite"
                 asyncio.create_task(log_provider_usage("gemini-3.5-flash-lite", False, last_usage.prompt_token_count, last_usage.candidates_token_count, cost, "/chat", user_id, cache_hit_tokens=cache_hit_tokens, output_capped=capped))
-                asyncio.create_task(log_token_usage(user_id, last_usage.prompt_token_count + last_usage.candidates_token_count, ip))
+                media_tokens = last_usage.prompt_token_count + last_usage.candidates_token_count
+                if charge_sink is not None:
+                    charge_sink["tokens"] = charge_sink.get("tokens", 0) + media_tokens
+                else:
+                    asyncio.create_task(log_token_usage(user_id, media_tokens, ip))
             if full_answer:
                 asyncio.create_task(log_media_doubt(user_id, ip, doubt_type, media_files, full_answer))
     except Exception as e:
+        # Gemini is the only provider for this request shape (see this function's own docstring),
+        # so unlike _stream_with_peak_fallback there's no separate provider to blame this on --
+        # one row, tagged with whichever exception actually ended the request. Skipped when
+        # last_usage is already set: that means the finally block above already logged a normal
+        # (possibly partial) "ok" row for whatever was actually billed before the failure, and this
+        # would otherwise double-count the same request as a second, zero-cost "call".
+        if last_usage is None:
+            try:
+                asyncio.create_task(log_provider_usage("gemini-3.5-flash-lite", False, 0, 0, 0, "/chat", user_id, status=f"failed:{type(e).__name__}"))
+            except Exception:
+                pass
         await _alert_all_providers_down(f"/chat ({doubt_type})", e, user_id)
         raise
 
@@ -7107,6 +7976,42 @@ async def log_provider_usage(provider: str, peak_window: bool, input_tokens: int
                 sentry_sdk.capture_exception(e)
             except Exception:
                 pass
+
+async def _get_provider_usage_rows_ok_only(params: "dict | list") -> list:
+    """GET against provider_usage_log with the given params (a dict, or a list of (key, value)
+    tuples -- a list is needed wherever the same key must repeat, e.g. two created_at bounds),
+    filtering out any row whose status isn't "ok" (a failed/timed-out/exhausted-fallback attempt
+    -- see log_provider_usage's own status param) before returning. Every reader that counts or
+    matches against provider_usage_log rows (usage_summary's doubt count, _infer_feedback_model's
+    nearest-row match) must go through this rather than the raw endpoint, or a logged failure gets
+    mistaken for a second real doubt/answer. The caller's own "select" entry, if any, must not
+    already mention "status" -- this appends it itself.
+
+    Same "the column may not exist yet" fallback as log_provider_usage's own write path (see its
+    docstring): if status's migration (alter_provider_usage_log_status.sql) hasn't run in this
+    environment yet, retries the exact same request without asking for status at all and treats
+    every row as implicitly "ok" -- the only possibility before that column existed.
+
+    Keeps the caller's own params shape (dict stays a dict, list stays a list) rather than
+    normalizing to one -- a dict-params GET and a list-params GET are both valid httpx calls, and
+    callers/tests that inspect the request they sent shouldn't have to care which this helper
+    happens to prefer internally."""
+    url = f"{SUPABASE_URL}/rest/v1/provider_usage_log"
+    if isinstance(params, dict):
+        select = params.get("select", "")
+        params_with_status = {**params, "select": f"{select},status" if select else "status"}
+    else:
+        params = list(params)
+        if any(k == "select" for k, _ in params):
+            params_with_status = [(k, f"{v},status" if k == "select" else v) for k, v in params]
+        else:
+            params_with_status = params + [("select", "status")]
+    resp = await async_client.get(url, headers=ADMIN_HEADERS, params=params_with_status)
+    if resp.status_code >= 400 and "column" in resp.text:
+        resp = await async_client.get(url, headers=ADMIN_HEADERS, params=params)
+        return resp.json() if resp.status_code == 200 else []
+    rows = resp.json() if resp.status_code == 200 else []
+    return [r for r in rows if isinstance(r, dict) and r.get("status", "ok") == "ok"]
 
 # Output-cap bookkeeping shared by every model helper below. Verification calls (/chat-verify)
 # run under their own deliberately small caps, so hitting one says nothing about the answer the
@@ -7180,7 +8085,9 @@ async def _stream_qwen(system: str, messages: list, user_id: str, ip: str, endpo
     response, not a real answer. Provider cost logging (log_provider_usage) is deliberately
     unaffected -- real tokens were genuinely spent either way, this only controls the
     user-facing quota deduction. None (the default, used by every caller that doesn't pass one,
-    e.g. /solve) means "always bill", matching the pre-existing behavior.
+    e.g. /solve) means "always bill", matching the pre-existing behavior. A billing_context that
+    also carries a "charge_sink" dict defers the actual charge into it instead of firing it here
+    -- see _defer_or_bill_tokens' own header for why (dropped-answer billing).
 
     The same dict also carries back what happened to the reply: "output_capped" is set when an
     answer-producing call stopped at max_tokens (see _note_output_cap), and the verification
@@ -7235,13 +8142,23 @@ async def _stream_qwen(system: str, messages: list, user_id: str, ip: str, endpo
             cost = _qwen_cost(cache_miss_tokens, cache_hit_tokens, output_tokens)
             if capped:
                 _note_output_cap("qwen-flash", endpoint, max_tokens, output_tokens, billing_context)
+            # Real usage means this attempt is the one that actually produced the visible answer --
+            # see ANSWER_MODEL_MARKER_PREFIX's own comment for why this (not provider_usage_log) is
+            # what the feedback-attribution fix reads at the end of stream_response.
+            if billing_context is not None:
+                billing_context["provider"] = "qwen-flash"
             asyncio.create_task(log_provider_usage("qwen-flash", True, input_tokens, output_tokens, cost, endpoint, user_id, cache_hit_tokens=cache_hit_tokens, output_capped=capped))
             if billing_context is None or billing_context.get("bill", True):
                 # Cache-hit input tokens are left out of the student's daily budget, exactly as
                 # _stream_deepseek already does (DeepSeek's usage.input_tokens excludes its cache
                 # reads). Counting them here used to make a peak-hour doubt use ~5x more of the
                 # budget than the same doubt off-peak.
-                asyncio.create_task(log_token_usage_with_bonus(user_id, cache_miss_tokens + output_tokens, ip))
+                #
+                # Immediate fire-and-forget charge, UNLESS billing_context carries a charge_sink
+                # (stream_response's text/media branches do) -- see _defer_or_bill_tokens' own
+                # header for why the real charge has to wait for the caller that owns this
+                # request's whole lifetime to confirm the student actually got the complete answer.
+                _defer_or_bill_tokens(billing_context, user_id, ip, cache_miss_tokens + output_tokens)
 
 async def _stream_deepseek(system: str, messages: list, user_id: str, ip: str, is_peak: bool, endpoint: str, billing_context: dict = None, max_tokens: int = 1024):
     """The default off-peak provider, and also the peak-window fallback when Qwen is
@@ -7284,10 +8201,16 @@ async def _stream_deepseek(system: str, messages: list, user_id: str, ip: str, i
                 capped = getattr(final_message, "stop_reason", None) == "max_tokens"
                 if capped:
                     _note_output_cap(DEEPSEEK_MODEL, endpoint, max_tokens, usage.output_tokens, billing_context)
+                # See _stream_qwen's identical line above -- marks this attempt as the one that
+                # actually produced the visible answer, for the feedback-attribution fix.
+                if billing_context is not None:
+                    billing_context["provider"] = DEEPSEEK_MODEL
                 asyncio.create_task(log_provider_usage(DEEPSEEK_MODEL, is_peak, cache_miss_tokens + cache_hit_tokens, usage.output_tokens, cost, endpoint, user_id, cache_hit_tokens=cache_hit_tokens, output_capped=capped))
                 if billing_context is None or billing_context.get("bill", True):
-                    # Same rule as _stream_qwen: cache-miss input + output, cache hits never count.
-                    asyncio.create_task(log_token_usage_with_bonus(user_id, cache_miss_tokens + usage.output_tokens, ip))
+                    # Same rule as _stream_qwen: cache-miss input + output, cache hits never
+                    # count. Deferred to billing_context's own charge_sink when the caller set one
+                    # -- see _defer_or_bill_tokens.
+                    _defer_or_bill_tokens(billing_context, user_id, ip, cache_miss_tokens + usage.output_tokens)
             except Exception:
                 pass
 
@@ -7415,6 +8338,34 @@ facts, not filler.
 
 Output ONLY the updated summary text, nothing else -- no preamble, no labels."""
 
+# Real audit finding (2026-12-31): 11 of the last 30 /chat-summary calls hit the old 500-token cap
+# (logged as /chat-summary-truncated). Bumped to 900 -- a real worst-case (several exchanges
+# already folded in, each with its own numbers/formulas) comfortably needs more than 500 but has
+# no reason to need anywhere near ANSWER_MAX_TOKENS (this is a compressed summary, not an answer).
+# Deliberately NOT a stricter length instruction in _RUNNING_SUMMARY_SYSTEM instead/as well -- that
+# exact approach was already tried (the old 1-3-sentence cap this prompt replaced) and confirmed
+# live to make the model drop facts to stay short, a worse failure than truncation. Since the
+# summary is strictly additive by design, no FIXED cap can ever rule out truncation forever on an
+# arbitrarily long conversation -- this only needs to stop ROUTINE truncation; see
+# _trim_to_last_complete_sentence below for what still happens on the rare cap hit.
+_RUNNING_SUMMARY_MAX_TOKENS = 900
+
+# English/Hindi sentence-ending punctuation (. ! ? and the Hindi danda/double danda U+0964/U+0965).
+_SENTENCE_END_RE = re.compile(r"[.!?\u0964\u0965]")
+
+def _trim_to_last_complete_sentence(text: str) -> Optional[str]:
+    """Cuts text back to end right after its LAST sentence-ending punctuation mark, so a summary
+    that got cut off mid-sentence never ends on a dangling clause -- this text goes straight into
+    the NEXT turn's system prompt verbatim (see "[Earlier in this conversation...]" in
+    stream_response), so a half-formed fragment there would read like a confusing, cut-off
+    instruction to the model, not just a cosmetic issue. Returns None (not the original text) if
+    there's no sentence-ending punctuation anywhere -- the whole thing is one unfinished sentence
+    with nothing safe to salvage."""
+    matches = list(_SENTENCE_END_RE.finditer(text))
+    if not matches:
+        return None
+    return text[:matches[-1].end()].strip()
+
 async def _update_running_summary(prev_summary: str, dropped_question: str, dropped_answer: str, user_id: str, ip: str, language: str = "en") -> Optional[str]:
     """Fire-and-forget (always called via asyncio.create_task, never awaited before the main
     answer) -- fails SAFE: any error here (DeepSeek down, malformed output, timeout) returns
@@ -7443,16 +8394,8 @@ async def _update_running_summary(prev_summary: str, dropped_question: str, drop
             if language == "hi" else ""
         )
         is_peak = _is_deepseek_peak_hour()
-        # Bumped from 150 -- the old 1-3-sentence cap is gone (see _RUNNING_SUMMARY_SYSTEM's own
-        # comment on why: it was the thing nudging the model to drop old facts to stay short), so
-        # a summary that's already folded in several exchanges needs more headroom to keep every
-        # fact without getting cut off mid-sentence. 300 was tried first and confirmed live to
-        # not always be enough: a real 3rd-overflow call in a 6-turn test session landed at
-        # output_tokens=300 exactly (the cap itself), the classic signature of truncation rather
-        # than a generation that happened to stop there on its own -- a cut-off summary drops
-        # facts the exact same way the original bug did, just mechanically instead of by choice.
         resp = await deepseek_async_client.messages.create(
-            model=DEEPSEEK_MODEL, max_tokens=500, thinking={"type": "disabled"},
+            model=DEEPSEEK_MODEL, max_tokens=_RUNNING_SUMMARY_MAX_TOKENS, thinking={"type": "disabled"},
             system=summary_system, messages=[{"role": "user", "content": user_msg}],
         )
         new_summary = "".join(b.text for b in resp.content if hasattr(b, "text")).strip()
@@ -7472,6 +8415,12 @@ async def _update_running_summary(prev_summary: str, dropped_question: str, drop
         truncated = getattr(resp, "stop_reason", None) == "max_tokens"
         if truncated:
             print(f"TRUNCATED RUNNING SUMMARY: user_id={user_id or 'unknown'} output_tokens={usage.output_tokens} (hit max_tokens cap -- summary was cut off mid-generation, facts may be missing)", flush=True)
+            # Never return a summary that ends mid-sentence -- see _trim_to_last_complete_sentence's
+            # own docstring for why this matters beyond cosmetics (it's injected verbatim into the
+            # NEXT turn's system prompt). None here (no sentence-ending punctuation found anywhere)
+            # falls through to the same "nothing to report" return at the bottom of this function --
+            # the client just keeps the summary it already had, exactly like any other failure here.
+            new_summary = _trim_to_last_complete_sentence(new_summary)
         try:
             await log_provider_usage(DEEPSEEK_MODEL, is_peak, cache_miss + cache_hit, usage.output_tokens, cost, "/chat-summary-truncated" if truncated else "/chat-summary", user_id, cache_hit_tokens=cache_hit, output_capped=truncated)
         except Exception:
@@ -7593,12 +8542,12 @@ async def _stream_with_peak_fallback(system: str, messages: list, user_id: str, 
             primary = _stream_qwen(system, messages, user_id, ip, endpoint, billing_context, max_tokens=max_tokens)
             primary_provider, primary_peak_window = "qwen-flash", True
             fallback_factory = lambda: _stream_deepseek(system, messages, user_id, ip, is_peak, endpoint, billing_context, max_tokens=max_tokens)
-            fallback_label = "DEEPSEEK"
+            fallback_provider, fallback_peak_window, fallback_label = DEEPSEEK_MODEL, is_peak, "DEEPSEEK"
         else:
             primary = _stream_deepseek(system, messages, user_id, ip, False, endpoint, billing_context, max_tokens=max_tokens)
             primary_provider, primary_peak_window = DEEPSEEK_MODEL, False
             fallback_factory = lambda: _stream_qwen(system, messages, user_id, ip, endpoint, billing_context, max_tokens=max_tokens)
-            fallback_label = "QWEN"
+            fallback_provider, fallback_peak_window, fallback_label = "qwen-flash", True, "QWEN"
         sent_any = False
         try:
             async for chunk in _first_token_timeout_guard(primary):
@@ -7613,8 +8562,26 @@ async def _stream_with_peak_fallback(system: str, messages: list, user_id: str, 
                 asyncio.create_task(log_provider_usage(primary_provider, primary_peak_window, 0, 0, 0, endpoint, user_id, status=f"failed:{type(e).__name__}"))
             except Exception:
                 pass
-        async for chunk in _first_token_timeout_guard(fallback_factory()):
-            yield chunk
+        # The fallback is the LAST text provider there is -- if it also fails before its own first
+        # token, there's nowhere else to go (the exception below propagates to the outer except,
+        # which alerts and re-raises), but that attempt still deserves its own provider_usage_log
+        # row for the same reason the primary's does: otherwise a fully-exhausted request (both
+        # providers down) leaves NO row in provider_usage_log at all, even though two real attempts
+        # were made. Guarded the same way as the primary's (fallback_sent_any, not just "any
+        # exception") so a fallback that already streamed real content before failing mid-answer
+        # -- unretriable either way -- isn't mislabeled as a clean failed attempt.
+        fallback_sent_any = False
+        try:
+            async for chunk in _first_token_timeout_guard(fallback_factory()):
+                fallback_sent_any = True
+                yield chunk
+        except Exception as e:
+            if not fallback_sent_any:
+                try:
+                    asyncio.create_task(log_provider_usage(fallback_provider, fallback_peak_window, 0, 0, 0, endpoint, user_id, status=f"failed:{type(e).__name__}"))
+                except Exception:
+                    pass
+            raise
     except Exception as e:
         await _alert_all_providers_down(endpoint, e, user_id)
         raise
@@ -8049,12 +9016,14 @@ _EMOJI_RE = re.compile(
 _EM_DASH_RE = re.compile(r"[ \t]*—[ \t]*")
 
 def _clean_plain_text(s: str) -> str:
-    """Em dash -> spaced hyphen, emoji stripped. Only ever applied to text already confirmed to
-    be OUTSIDE a code fence, inline code span, or math delimiter -- see _sanitize_text_scan.
-    Consumes any horizontal whitespace already touching the dash before inserting exactly one
-    space on each side -- a plain s.replace(chr(0x2014), " - ") doubled up to "word  -  word"
-    whenever the source (the normal case) already had a space on each side of the em dash."""
-    return _EMOJI_RE.sub("", _EM_DASH_RE.sub(" - ", s))
+    """Em dash -> spaced hyphen, emoji stripped, a leaked NCERT figure placeholder removed (see
+    _strip_figure_tag_leak -- the model's own prose can echo one just as easily as a verified
+    quote can). Only ever applied to text already confirmed to be OUTSIDE a code fence, inline
+    code span, or math delimiter -- see _sanitize_text_scan. Consumes any horizontal whitespace
+    already touching the dash before inserting exactly one space on each side -- a plain
+    s.replace(chr(0x2014), " - ") doubled up to "word  -  word" whenever the source (the normal
+    case) already had a space on each side of the em dash."""
+    return _strip_figure_tag_leak(_EMOJI_RE.sub("", _EM_DASH_RE.sub(" - ", s)))
 
 _CODE_MATH_MARKER_RE = re.compile(r"```|\$\$|\$|`")
 _MARKER_OPEN_STATE = {"```": "fence", "`": "inline_code", "$$": "display_math", "$": "inline_math"}
@@ -8263,17 +9232,110 @@ async def _answer_cache_store(cache_key: str, answer: str, language: str, answer
     except Exception:
         return False
 
+# ---------- Batched analytics log writes (answer_cache_log, ncert_retrieval_log) ----------
+# Both tables are write-only telemetry -- nothing on any student-facing path ever reads them back
+# (both writers were already _spawn_background fire-and-forget, never awaited by a response). Each
+# one was still its own individual Supabase POST, though -- under load that's one extra call per
+# /chat answer apiece for data nobody needs synchronously. Queuing them in memory and flushing in
+# one bulk-insert POST per table, at most once a second or every 50 rows, cuts that call count by
+# roughly the batch size under real concurrency, while changing nothing about what gets recorded
+# or when a student sees their answer. Enforcement/money writes (usage_log, provider_usage_log,
+# max_usage_alerts) are NEVER queued here -- those stay the direct, synchronous, awaited calls
+# they always were; nothing about those is touched by this.
+_ANALYTICS_QUEUE_MAX_ROWS = 5000
+_ANALYTICS_FLUSH_BATCH_SIZE = 50
+_ANALYTICS_FLUSH_INTERVAL_SECONDS = 1.0
+
+_analytics_queue = deque()  # each item: (table_name, row_dict)
+# Created fresh inside _analytics_flush_loop itself, every time the app (or a test) starts one --
+# never at module load. An asyncio.Event binds to whichever event loop first awaits it; a single
+# module-level instance reused across independent event loops (e.g. one per TestClient lifespan
+# in a test suite, or two separate asyncio.run() calls) raises "bound to a different event loop"
+# the second time a different loop touches it. None here just means "no loop has started the
+# flush loop yet" -- _analytics_enqueue below guards for that and simply skips the early-wake
+# signal (the periodic 1-second tick still covers it once a loop IS running).
+_analytics_queue_event: "asyncio.Event | None" = None
+_analytics_dropped_total = 0
+_analytics_last_overflow_log = 0.0
+_analytics_last_flush_fail_log = 0.0
+
+def _analytics_enqueue(table: str, row: dict):
+    """Sync, non-blocking: a plain deque append plus the hard cap below -- this can never raise,
+    so every caller (both writers) calls this directly rather than wrapping it in a try/except.
+    Past _ANALYTICS_QUEUE_MAX_ROWS, the OLDEST row is dropped (not the new one), so a sustained
+    overflow still reflects the most recent activity instead of getting stuck behind stale rows;
+    logged at most once a minute, never once per dropped row, so a sustained overflow can't spam
+    the log on its own."""
+    global _analytics_dropped_total, _analytics_last_overflow_log
+    _analytics_queue.append((table, row))
+    if len(_analytics_queue) > _ANALYTICS_QUEUE_MAX_ROWS:
+        _analytics_queue.popleft()
+        _analytics_dropped_total += 1
+        now = time.monotonic()
+        if now - _analytics_last_overflow_log >= 60:
+            _analytics_last_overflow_log = now
+            print(f"ANALYTICS QUEUE OVERFLOW: cap={_ANALYTICS_QUEUE_MAX_ROWS}, dropped {_analytics_dropped_total} oldest row(s) so far", flush=True)
+    if _analytics_queue_event is not None and len(_analytics_queue) >= _ANALYTICS_FLUSH_BATCH_SIZE:
+        _analytics_queue_event.set()
+
+async def _analytics_flush_once():
+    """Pops up to one batch's worth, groups by table, sends exactly one bulk-insert POST (a JSON
+    array body) per table represented in that batch. Best-effort, like every other telemetry
+    write in this file: a failed POST just drops those rows -- nothing here retries or requeues
+    them -- and this never raises, so it can never block or fail whatever called it. A /chat
+    response is always already sent long before any flush of its own log rows happens (these are
+    only ever enqueued via _spawn_background, never awaited on the response path), so a failure
+    here cannot affect it either way. The failure line itself is throttled to once a minute, same
+    reasoning as the overflow line above -- a stuck Supabase connection must not turn into a
+    print-per-second log flood."""
+    global _analytics_last_flush_fail_log
+    if not _analytics_queue:
+        return
+    batch = [_analytics_queue.popleft() for _ in range(min(_ANALYTICS_FLUSH_BATCH_SIZE, len(_analytics_queue)))]
+    by_table = {}
+    for table, row in batch:
+        by_table.setdefault(table, []).append(row)
+    for table, rows in by_table.items():
+        try:
+            await async_client.post(
+                f"{SUPABASE_URL}/rest/v1/{table}", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+                json=rows,
+            )
+        except Exception as e:
+            now = time.monotonic()
+            if now - _analytics_last_flush_fail_log >= 60:
+                _analytics_last_flush_fail_log = now
+                print(f"ANALYTICS LOG FLUSH FAILED: table={table} rows={len(rows)}: {e}", flush=True)
+
+async def _analytics_flush_all_queued():
+    """Drains the queue completely, one batch at a time -- used on shutdown (nothing queued is
+    silently lost on a clean deploy) and by tests that need every queued row flushed right now."""
+    while _analytics_queue:
+        await _analytics_flush_once()
+
+async def _analytics_flush_loop():
+    """Background loop, started in lifespan and cancelled on shutdown: flushes whatever's queued
+    about once a second, or immediately once _analytics_enqueue signals the batch size was hit.
+    Creates this run's own Event, bound to whichever loop is running right now -- see the
+    module-level comment on _analytics_queue_event for why it can't be a shared singleton."""
+    global _analytics_queue_event
+    _analytics_queue_event = asyncio.Event()
+    while True:
+        try:
+            await asyncio.wait_for(_analytics_queue_event.wait(), timeout=_ANALYTICS_FLUSH_INTERVAL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+        _analytics_queue_event.clear()
+        await _analytics_flush_once()
+
 async def _log_answer_cache_event(event: str, reason: Optional[str], cache_key: str, language: str, answer_style: str, is_guest: bool):
-    """event: hit / miss / skip (lookup) or stored / not_stored (after generation). Best-effort."""
+    """event: hit / miss / skip (lookup) or stored / not_stored (after generation). Best-effort --
+    see the batching comment above: this only enqueues, the actual write happens on the next flush."""
     print(f"ANSWER CACHE: event={event} reason={reason or '-'} lang={_answer_cache_language(language)} style={_answer_cache_style(answer_style)} guest={str(is_guest).lower()} key={cache_key[:12]}", flush=True)
-    try:
-        await async_client.post(
-            f"{SUPABASE_URL}/rest/v1/answer_cache_log", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
-            json={"event": event, "reason": reason, "question_hash": cache_key, "prompt_version": ANSWER_CACHE_PROMPT_VERSION,
-                  "language": _answer_cache_language(language), "answer_style": _answer_cache_style(answer_style), "is_guest": is_guest}
-        )
-    except Exception:
-        pass
+    _analytics_enqueue("answer_cache_log", {
+        "event": event, "reason": reason, "question_hash": cache_key, "prompt_version": ANSWER_CACHE_PROMPT_VERSION,
+        "language": _answer_cache_language(language), "answer_style": _answer_cache_style(answer_style), "is_guest": is_guest,
+    })
 
 # Strong references for fire-and-forget regeneration tasks -- asyncio only keeps a weak reference
 # to a running Task, so an unreferenced multi-second model call could be garbage-collected mid-run.
@@ -8405,7 +9467,22 @@ async def _stream_mcq_hedge_verified(system: str, messages: list, question_text:
     stream_response's text branch. Buffers the full first answer (from whichever model
     _stream_with_peak_fallback would have picked anyway -- this isn't Qwen-specific the way the
     insufficient-data verifier is, since the audit's own confirmed failure case was a DeepSeek
-    answer), then only spends a second call if _has_hedging_language finds something in it."""
+    answer), then only spends a second call if _has_hedging_language finds something in it.
+
+    Both this verifier and _verify_given_values (_stream_verified_numeric's own) need the
+    PRIMARY ANSWER's own text as input (_verify_mcq_hedge is told the proposed answer explicitly;
+    this function also only knows whether to call it at all -- _has_hedging_language -- once that
+    answer exists), so neither can start before the primary finishes: there is no "run it in the
+    background from the start" version of either path, and none is built here.
+
+    _verify_mcq_hedge's own call is bounded to _FIRST_TOKEN_TIMEOUT_SECS, the same cap
+    _stream_verified_numeric's verifier already used -- previously this call had no timeout of
+    its own at all (only whatever the underlying SDK call might eventually raise on its own,
+    unbounded in practice), an avoidable open-ended wait on a path that already makes the student
+    wait for the full primary answer. On timeout this raises exactly like any other exception from
+    _verify_mcq_hedge always has -- there is no new fallback here, so a timeout and a plain error
+    reach the student the same way they already did before this change (the caller's own
+    catch-all turns either into the same friendly error, same as any other mid-stream failure)."""
     chunks = []
     async for c in _stream_with_peak_fallback(system, messages, user_id, ip, endpoint, billing_context, force_qwen, max_tokens=max_tokens):
         chunks.append(c)
@@ -8419,7 +9496,10 @@ async def _stream_mcq_hedge_verified(system: str, messages: list, question_text:
     if billing_context is not None:
         billing_context["corrected"] = True  # second-guessed itself -- never shared-cached
     yield SIMULATED_STREAM_MARKER
-    option, reason, tie_break = await _verify_mcq_hedge(question_text, first_answer, user_id, ip, billing_context)
+    option, reason, tie_break = await asyncio.wait_for(
+        _verify_mcq_hedge(question_text, first_answer, user_id, ip, billing_context),
+        timeout=_FIRST_TOKEN_TIMEOUT_SECS,
+    )
     if option:
         yield _append_hedge_verification_note(first_answer, option, reason, tie_break)
     else:
@@ -9147,7 +10227,10 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
     cache_key = _answer_cache_key(text, language, answer_style)
 
     def _cache_log(event, reason=None):
-        asyncio.create_task(_log_answer_cache_event(event, reason, cache_key, language, answer_style, not user_id))
+        # _spawn_background (not a bare asyncio.create_task) keeps a strong reference to this
+        # fire-and-forget telemetry write, so it can't be garbage-collected mid-request under
+        # load -- asyncio only holds a weak reference to a Task nobody else references.
+        _spawn_background(_log_answer_cache_event(event, reason, cache_key, language, answer_style, not user_id))
 
     if cache_skip_reason is None:
         cached_row = await _answer_cache_lookup(cache_key)
@@ -9157,6 +10240,10 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
             # the key_points setting isn't part of cache_key, so a student with it OFF still gets
             # a cache hit here; strip the section back out before it's ever sent to them.
             yield cached_row["answer"] if key_points else _strip_key_points_section(cached_row["answer"])
+            # No provider call happened for this turn -- there is no real model name to report (and
+            # no schema change here to let answer_cache remember the one that first produced it), so
+            # this sentinel is what a feedback vote on a cache hit records instead of a guess or null.
+            yield _encode_answer_model_marker("cached")
             return
         _cache_log("miss")
     else:
@@ -9241,7 +10328,8 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
         # Chunks from a clearly different subject are dropped here, so every later "was anything
         # retrieved" check (citation stripping included) treats an all-unrelated set as no retrieval.
         results = _relevant_ncert_chunks(text, retrieved)
-        asyncio.create_task(_log_ncert_retrieval(search_stats.get("language") or retrieval_language, _question_subject(text), search_stats.get("top_raw_score"), retrieved, results, version=search_stats.get("version")))
+        # _spawn_background, not a bare asyncio.create_task -- see _cache_log's own comment above.
+        _spawn_background(_log_ncert_retrieval(search_stats.get("language") or retrieval_language, _question_subject(text), search_stats.get("top_raw_score"), retrieved, results, version=search_stats.get("version")))
     # Whether the model's own "Chapter:" line should be trusted and shown on its own -- not just
     # "was anything retrieved" (results already guarantees that much), but "retrieved confidently
     # enough" per NCERT_OLD_CHAPTER_MIN_SCORE. Passed to _force_citation_when_no_retrieval below in
@@ -9608,8 +10696,17 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # first-token wait plus a 120s overall cap (see _stream_with_stream_timeout_guard).
             # A TimeoutError here is caught by this function's own outer except below, same as
             # any other failure, and surfaces as the normal friendly stream error.
-            async for chunk in _force_citation_when_no_retrieval(_stream_with_stream_timeout_guard(_stream_gemini_media(media_parts, doubt_type, media_files, full_system, media_user_message, user_id, ip)), show_old_chapter):
+            #
+            # Dropped-answer billing (see _defer_or_bill_tokens' own header for the full
+            # reasoning, and chat_charge_sink below for the text branch's identical mechanism):
+            # media_charge_sink accumulates whatever _stream_gemini_media would otherwise have
+            # charged immediately, and is only actually committed below, once the loop has
+            # finished without the timeout guards or a provider failure cutting it short.
+            media_charge_sink = {"tokens": 0}
+            async for chunk in _force_citation_when_no_retrieval(_stream_with_stream_timeout_guard(_stream_gemini_media(media_parts, doubt_type, media_files, full_system, media_user_message, user_id, ip, media_charge_sink)), show_old_chapter):
                 yield chunk
+            if media_charge_sink["tokens"] > 0:
+                asyncio.create_task(log_token_usage(user_id, media_charge_sink["tokens"], ip))
             if resolved_pdfs and resolved_pdfs.dropped_names:
                 # Covers both reasons a candidate never made it into resolved_pdfs.parts -- trimmed
                 # for the plan's combined page cap (_select_pdfs_within_page_cap), or its Storage
@@ -9623,6 +10720,8 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                 yield f"\n\n_Note: {resolved_images.dropped_count} earlier {noun} left out of this answer._"
             if resolved_pdfs and resolved_pdfs.file_info_updates:
                 yield _encode_pdf_file_info_marker(resolved_pdfs.file_info_updates)
+            if media_charge_sink.get("provider"):
+                yield _encode_answer_model_marker(media_charge_sink["provider"])
             return
         else:
             # Running-summary layer -- fired here, as early as possible (before the main model
@@ -9664,6 +10763,13 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             sections_holder = {"raw_block": None}
             _wrap_for_sections = (lambda s: _strip_ncert_block(s, sections_holder)) if ncert_sections_active else (lambda s: s)
             full_answer = ""
+            # Dropped-answer billing (see _defer_or_bill_tokens' own header): one sink for this
+            # entire text-answer request, shared by every billing_context created below no matter
+            # how many override/retry attempts it ends up taking -- each one's chargeable tokens
+            # accumulate here instead of being charged immediately, and the real charge only ever
+            # fires once, from this request's own single common success point further down,
+            # reached only once the complete answer is actually built.
+            chat_charge_sink = {"tokens": 0}
             # billing_context lets this loop waive the student's daily-budget charge the moment
             # it recognizes the response is a clarifying question (rule 11), not a real answer --
             # set BEFORE the underlying stream finishes, which is what matters: the nested
@@ -9671,7 +10777,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
             # by which point this loop has already processed every chunk including the one that
             # revealed "AMBIGUOUS: yes" (that marker is always within the first line, yielded
             # many chunks before the short clarification response ends).
-            billing_context = {"bill": True}
+            billing_context = {"bill": True, "charge_sink": chat_charge_sink}
             # Every text doubt now goes through this same 2-line-deep buffered check (previously
             # only FALSE_POSITIVE_CLARIFY_WORDS doubts like "reflex" were buffered at all, and
             # only 1 line deep) -- a deliberate tradeoff of a small, constant, uniform buffering
@@ -9888,7 +10994,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                         "produce real content this time, not just a bare classification marker."
                     )
                     full_answer = ""
-                    billing_context = {"bill": True}
+                    billing_context = {"bill": True, "charge_sink": chat_charge_sink}
                     # Qwen is the one that stops right after this marker (confirmed live), and a
                     # plain retry through it reproduced the empty reply -- so a request Qwen
                     # served retries on Qwen with an extra note first (cheap, measured 30/30),
@@ -9904,7 +11010,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                         "CLARIFY_TYPE under any circumstances for this doubt."
                     )
                     full_answer = ""
-                    billing_context = {"bill": True}
+                    billing_context = {"bill": True, "charge_sink": chat_charge_sink}
                     override_stream = _wrap_for_sections(_stream_with_peak_fallback(override_system, messages, user_id, ip, "/chat", billing_context, force_qwen, max_tokens=answer_max_tokens))
                 if override_reason == "invalid_clarify":
                     # Hard server-side re-validation of the retry itself (added 2026-09-21) --
@@ -9947,7 +11053,7 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                     if retry_invalid:
                         final_system = full_system.replace(SYSTEM_PROMPT, SYSTEM_PROMPT_NO_CLARIFY, 1)
                         full_answer = ""
-                        billing_context = {"bill": True}
+                        billing_context = {"bill": True, "charge_sink": chat_charge_sink}
                         final_stream = _wrap_for_sections(_stream_with_peak_fallback(final_system, messages, user_id, ip, "/chat", billing_context, force_qwen, max_tokens=answer_max_tokens))
                         async for text_chunk in _force_citation_when_no_retrieval(final_stream, show_old_chapter):
                             full_answer += text_chunk
@@ -10037,9 +11143,21 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                 # retrieval_language is always defined here: ncert_sections_active requires
                 # `not images and not pdf`, which is exactly the branch that sets it (skip_ncert_search,
                 # the only branch that doesn't, requires images=True).
-                asyncio.create_task(_log_ncert_sections_event(retrieval_language, picked_section_ids, quotes_shown, quotes_dropped, picker_latency_ms, total_request_latency_ms, retried, retry_latency_ms, shortlist_size_for_log, shortlist_hit_for_log))
+                # _spawn_background, not a bare asyncio.create_task -- see _cache_log's own comment above.
+                _spawn_background(_log_ncert_sections_event(retrieval_language, picked_section_ids, quotes_shown, quotes_dropped, picker_latency_ms, total_request_latency_ms, retried, retry_latency_ms, shortlist_size_for_log, shortlist_hit_for_log))
                 if quotes_shown:
                     yield _encode_ncert_sections_marker(quotes_shown)
+            # Dropped-answer billing's own commit point (see _defer_or_bill_tokens' header and
+            # chat_charge_sink's own comment above): everything that could still make this
+            # request fail or get cut off (the main stream, every override/retry attempt, the
+            # NCERT quote verification/retry above) has already happened without raising or being
+            # cancelled by the time control reaches here, so the student's complete answer is
+            # genuinely built -- this is the one place in the whole request that actually commits
+            # whatever chargeable tokens accumulated into the sink along the way, in one real
+            # write. Skipped entirely (no-op) if nothing was ever chargeable (e.g. every attempt
+            # was a waived clarifying-question reply).
+            if chat_charge_sink["tokens"] > 0:
+                asyncio.create_task(log_token_usage_with_bonus(user_id, chat_charge_sink["tokens"], ip))
             if cache_skip_reason is None:
                 # billing_context is the dict of whichever attempt produced full_answer (each
                 # override retry starts a fresh one), so its capped/corrected flags are this answer's.
@@ -10071,6 +11189,8 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                     new_summary = None
                 if new_summary:
                     yield _encode_running_summary_marker(new_summary)
+            if billing_context.get("provider"):
+                yield _encode_answer_model_marker(billing_context["provider"])
             if billing_context.get("output_capped"):
                 yield _encode_output_capped_marker()
     except Exception as e:
@@ -11295,7 +12415,7 @@ async def update_share(share_id: str, _: None = Depends(rate_limit(30, 3600, by=
         raise _share_db_error("UPDATE", verified_user_id, e)
 
 @app.get("/shares")
-async def list_shares(_: None = Depends(rate_limit(60, 3600, by="account")),
+async def list_shares(_: None = Depends(rate_limit(300, 3600, by="account")),
                        verified_user_id: str = Depends(_get_verified_user_id)):
     if not verified_user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -11677,14 +12797,16 @@ async def usage_summary(verified_user_id: str = Depends(_get_verified_user_id)):
         blocked = tokens_used >= budget_for_plan
 
         window_start_iso = (datetime.now(timezone.utc) - timedelta(days=USAGE_PROVIDER_BREAKDOWN_DAYS)).isoformat()
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/provider_usage_log", headers=ADMIN_HEADERS,
-            # Only /chat and /solve rows are doubts -- titles, summaries, alternate methods,
-            # verification passes etc. log their own rows to this table too.
-            params={"user_id": f"eq.{user_id}", "created_at": f"gte.{window_start_iso}", "endpoint": "in.(/chat,/solve)",
-                    "select": "provider,created_at", "order": "created_at.asc"}
+        # status="ok" only (see _get_provider_usage_rows_ok_only) -- a failed primary-provider
+        # attempt that then succeeded on its fallback (or a request where every provider failed)
+        # logs its own zero-cost row too (see _stream_with_peak_fallback/_stream_gemini_media),
+        # which must never be counted as a second doubt alongside the real one.
+        rows = await _get_provider_usage_rows_ok_only(
+            {"user_id": f"eq.{user_id}", "created_at": f"gte.{window_start_iso}", "endpoint": "in.(/chat,/solve)",
+             # Only /chat and /solve rows are doubts -- titles, summaries, alternate methods,
+             # verification passes etc. log their own rows to this table too.
+             "select": "provider,created_at", "order": "created_at.asc"}
         )
-        rows = resp.json() if resp.status_code == 200 else []
 
         today_start_utc = _ist_today_start_utc_iso()
         doubts_today = sum(1 for r in rows if r["created_at"] >= today_start_utc)
@@ -12101,7 +13223,7 @@ async def list_diagrams(subject: str = "", class_num: int = 0, _: None = Depends
 # personalised-test.html read off a question object. Includes correct_answer: the legacy endpoints
 # below hand it out (old clients grade on the device); the secure /mock-tests/attempts path strips
 # it via MOCK_TEST_PUBLIC_FIELDS before anything reaches the browser.
-MOCK_QUESTION_COLUMNS = "id,subject,chapter,year,question,option_a,option_b,option_c,option_d,correct_answer,difficulty,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url"
+MOCK_QUESTION_COLUMNS = "id,subject,chapter,year,question,option_a,option_b,option_c,option_d,correct_answer,difficulty,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url,question_type"
 
 async def _sample_random_mock_questions() -> list:
     """Random full mock: 90 Biology + 45 Physics + 45 Chemistry from active pyq rows. Raises if a
@@ -12119,7 +13241,11 @@ async def _sample_random_mock_questions() -> list:
         async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers=headers, params={"subject": "eq.Physics", **PYQ_STUDENT_VISIBLE, "select": MOCK_QUESTION_COLUMNS, "limit": 200}),
         async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers=headers, params={"subject": "eq.Chemistry", **PYQ_STUDENT_VISIBLE, "select": MOCK_QUESTION_COLUMNS, "limit": 200}),
     )
-    bio, phy, che = bio_resp.json(), phy_resp.json(), che_resp.json()
+    # Filtered before sampling, not after -- so a broken row never takes a slot a different,
+    # renderable row from the same 200-row pool could have filled.
+    bio = _filter_renderable_mcqs(bio_resp.json())
+    phy = _filter_renderable_mcqs(phy_resp.json())
+    che = _filter_renderable_mcqs(che_resp.json())
     bio_q = random.sample(bio, min(90, len(bio)))
     phy_q = random.sample(phy, min(45, len(phy)))
     che_q = random.sample(che, min(45, len(che)))
@@ -12292,7 +13418,9 @@ async def get_mock_test_questions_by_id(mock_test_id: int, _: None = Depends(rat
             return {"error": "Mock test not found"}
         if response.status_code >= 400:
             return {"error": response.text}
-        questions = response.json()
+        # A fixed, published, ordered paper -- no pool to refill from, so a broken row just
+        # shrinks the set rather than being backfilled.
+        questions = _filter_renderable_mcqs(response.json())
         return {"questions": questions, "total": len(questions)}
     except Exception as e:
         print(f"MOCK TEST QUESTIONS BY ID ERROR (mock_test_id={mock_test_id}): {e}", flush=True)
@@ -12308,11 +13436,14 @@ async def get_pyq_chapters(subject: str, _: None = Depends(rate_limit(30, 60))):
         # nothing about it required anon access specifically. See the pyq RLS lockdown migration
         # for the full list of readers switched at the same time.
         headers = service_headers()
-        # total: a plain exact count (same query pyqbank.html's own showSubjects/showClasses used
-        # to run directly against Supabase before being routed through this endpoint) -- NOT
-        # derived from summing the chapter counts below, since a row can have is_active=true with
-        # a null chapter (counted here, excluded from every chapter's own bucket) -- summing would
-        # silently undercount by however many such rows exist.
+        # total and the per-chapter counts both now come out of the one paginated loop below,
+        # not a separate quick count=exact HEAD-style query -- counting "total" that way can't
+        # exclude a broken MCQ (is_renderable_mcq is Python-side; Postgres has no column for it),
+        # and a total that includes rows a student can't actually open would contradict the whole
+        # point of this filter. total still counts every renderable row regardless of whether it
+        # has a chapter (a row can have is_active=true with a null chapter, excluded from every
+        # chapter's own bucket below but still counted here) -- summing the chapter buckets would
+        # silently undercount by however many such rows exist, same reasoning as before.
         #
         # await async_client, not the blocking http_requests (sync `requests`) this used to call --
         # found live (2026-09-20) once pyqbank.html started routing its own landing screen through
@@ -12323,24 +13454,18 @@ async def get_pyq_chapters(subject: str, _: None = Depends(rate_limit(30, 60))):
         # behind each other's blocking I/O and the whole page load stalled out past a 30s timeout
         # in real testing. Previously only /admin/pyq-chapters (an admin-only, far lower-traffic
         # tool) called this pattern, which is presumably why it was never caught before.
-        total_resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/pyq",
-            headers={**headers, "Prefer": "count=exact"},
-            params={"subject": f"eq.{subject}", **PYQ_STUDENT_VISIBLE, "select": "id", "limit": 1}
-        )
-        content_range = total_resp.headers.get("content-range", "")
-        tail = content_range.split("/")[-1] if "/" in content_range else ""
-        total = int(tail) if tail.isdigit() else 0
-
+        #
         # A fixed "limit": 2000 here used to silently truncate and undercount once a subject grew
         # past it -- confirmed for real: Biology sits at 2087 active rows and Chemistry at 3385
-        # (Physics, at 512, never showed the bug), so the old single-request version was quietly
+        # (Physics, at 512, never showed the bug), so an earlier single-request version was quietly
         # dropping the last 87 Biology rows and over 1300 Chemistry rows from every chapter's
         # count. Paginated via the Range header instead so this counts the whole table regardless
         # of how large any subject grows.
         counts = {}
+        total = 0
         page_size = 1000
         offset = 0
+        select_cols = "id,chapter,option_a,option_b,option_c,option_d,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url,question_type"
         while True:
             response = await async_client.get(
                 f"{SUPABASE_URL}/rest/v1/pyq",
@@ -12348,14 +13473,14 @@ async def get_pyq_chapters(subject: str, _: None = Depends(rate_limit(30, 60))):
                 params={
                     "subject": f"eq.{subject}",
                     **PYQ_STUDENT_VISIBLE,
-                    "chapter": "not.is.null",
-                    "select": "chapter"
+                    "select": select_cols
                 }
             )
             rows = response.json()
             if not isinstance(rows, list) or not rows:
                 break
-            for r in rows:
+            for r in _filter_renderable_mcqs(rows):
+                total += 1
                 ch = r.get("chapter")
                 if ch and ch.strip():
                     ch = ch.strip()
@@ -12403,27 +13528,28 @@ async def pyq_browse(subject: str, chapter: str, year: int = None, limit: int = 
         if year is not None:
             params["year"] = f"eq.{year}"
         # Paging is opt-in: a caller that never passes limit (savedquestions, tests, chat, the app)
-        # gets the exact same single-shot response as before, byte for byte. Only when limit is
-        # given do we add an explicit order -- without one, Postgres gives no cross-request
-        # ordering guarantee for LIMIT/OFFSET, so two consecutive pages could repeat or skip rows.
-        # id.asc is a stand-in for "today's" order (there was never an explicit ORDER BY to match).
+        # gets the exact same single-shot response as before, byte for byte (now filtered).
         if limit is None:
             response = await async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers=headers, params=params)
             if response.status_code >= 400:
                 return {"error": response.text}
-            return {"questions": response.json()}
-        params["order"] = "id.asc"
-        params["limit"] = limit
-        params["offset"] = offset
-        response = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/pyq", headers={**headers, "Prefer": "count=exact"}, params=params
-        )
+            return {"questions": _filter_renderable_mcqs(response.json())}
+        # Postgres' own LIMIT/OFFSET + count=exact can't know about is_renderable_mcq (it's a
+        # Python-side check, no matching column), so total_count/has_more would silently drift from
+        # what a student can actually open if pagination stayed server-side. Instead this fetches
+        # every matching row once (same unbounded query the no-limit branch above already runs --
+        # chapter-scoped, not the subject-wide scrape the scraping audit was about), filters, then
+        # pages in Python: total_count and has_more are then always exactly the filtered count.
+        response = await async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers=headers, params=params)
         if response.status_code >= 400:
             return {"error": response.text}
-        content_range = response.headers.get("content-range", "")
-        tail = content_range.split("/")[-1] if "/" in content_range else ""
-        total_count = int(tail) if tail.isdigit() else 0
-        questions = response.json()
+        filtered = _filter_renderable_mcqs(response.json())
+        # id.asc is a stand-in for "today's" order (there was never an explicit ORDER BY to match)
+        # -- needed now so repeated calls with increasing offsets see a stable, non-repeating,
+        # non-skipping sequence instead of relying on Postgres' per-request LIMIT/OFFSET ordering.
+        filtered.sort(key=lambda r: r.get("id"))
+        total_count = len(filtered)
+        questions = filtered[offset: offset + limit]
         return {"questions": questions, "total_count": total_count, "has_more": offset + len(questions) < total_count}
     except Exception as e:
         print(f"PYQ BROWSE ERROR (subject={subject}, chapter={chapter}, year={year}, limit={limit}, offset={offset}): {e}", flush=True)
@@ -12478,7 +13604,9 @@ async def _sample_personalised_questions(selections: list, requested_count) -> t
             # gets a chance.
             print(f"PERSONALISED QUESTIONS: pyq fetch failed for subject={sel.subject}: {response.status_code}", flush=True)
             continue
-        pool.extend(response.json())
+        # Filtered before extending the pool, not after -- so `available` (shown to the student)
+        # and the sample drawn from it both already reflect only renderable rows.
+        pool.extend(_filter_renderable_mcqs(response.json()))
     available = len(pool)
     selected = random.sample(pool, min(count, available)) if available else []
     return selected, count, available
@@ -12560,7 +13688,13 @@ async def _catalog_test_questions(subject: str, test_number: int, select: str):
             "select": select
         }
     )
-    return questions_response.json(), rows[0]["title"]
+    # A fixed, curated set -- no pool to refill from, so a broken row just shrinks the count here
+    # rather than being backfilled. Only filtered on success -- an error body here is a dict, not
+    # a row list, same as every other reader of a PostgREST response in this function.
+    questions = questions_response.json()
+    if questions_response.status_code < 400:
+        questions = _filter_renderable_mcqs(questions)
+    return questions, rows[0]["title"]
 
 @app.post("/personalised-catalog-start")
 async def start_personalised_catalog_test(req: PersonalisedCatalogStartRequest, _: None = Depends(rate_limit(20, 60))):
@@ -12604,12 +13738,12 @@ MOCK_TEST_SUBMIT_LIMIT = (30, 600)  # per user: submits (incl. replays) per 10 m
 # pyq/mock_test_questions later can't leak through by default.
 MOCK_TEST_PUBLIC_FIELDS = ("id", "subject", "chapter", "year", "question", "option_a", "option_b", "option_c", "option_d",
                            "difficulty", "diagram_url", "option_a_diagram_url", "option_b_diagram_url",
-                           "option_c_diagram_url", "option_d_diagram_url")
+                           "option_c_diagram_url", "option_d_diagram_url", "question_type")
 # Same per-question shape mockresults.html / personalised-test.html / the app already persist in
 # mock_results.question_details, so scoreboard.html renders server-graded attempts unchanged.
 MOCK_TEST_DETAIL_FIELDS = ("id", "subject", "chapter", "year", "difficulty", "question", "option_a", "option_b",
                            "option_c", "option_d", "correct_answer", "diagram_url", "option_a_diagram_url",
-                           "option_b_diagram_url", "option_c_diagram_url", "option_d_diagram_url")
+                           "option_b_diagram_url", "option_c_diagram_url", "option_d_diagram_url", "question_type")
 MOCK_TEST_SUBJECTS = ("Biology", "Physics", "Chemistry")
 MOCK_TEST_KINDS = {"random": "pyq", "official": "mock_test_questions", "personalised": "pyq", "personalised_catalog": "pyq", "fixed_mock": "pyq"}
 MOCK_TEST_ATTEMPTS_URL = f"{SUPABASE_URL}/rest/v1/mock_test_attempts"
@@ -12734,10 +13868,15 @@ async def _grade_attempt(attempt: dict, answers: dict, submitted_at: datetime) -
     if write.status_code == 409:  # a concurrent retry already wrote this result_id
         existing = await _mock_result_get(attempt["result_id"])
         if existing:
+            await invalidate_context_cache(attempt["user_id"])
             return existing
     if write.status_code >= 400:
         raise RuntimeError(f"result insert failed ({write.status_code})")
-    return write.json()[0]
+    result_row = write.json()[0]
+    # fetch_mock_wrong_rows' cached answer for this student is now stale -- see
+    # invalidate_context_cache's own docstring.
+    await invalidate_context_cache(attempt["user_id"])
+    return result_row
 
 def _mock_test_submit_response(attempt: dict, result: dict, already_submitted: bool) -> dict:
     details = result.get("question_details") or []
@@ -12789,14 +13928,14 @@ async def mock_test_start(req: MockTestStartRequest, _: None = Depends(rate_limi
                 raise HTTPException(status_code=404, detail="Mock test not found")
             if response.status_code >= 400:
                 raise RuntimeError(f"official questions read failed ({response.status_code})")
-            rows = response.json()
+            rows = _filter_renderable_mcqs(response.json())
         elif req.kind == "fixed_mock":
             response = await _fetch_fixed_mock(mock_name)
             if response is None:
                 raise HTTPException(status_code=404, detail="Mock test not found")
             if response.status_code >= 400:
                 raise RuntimeError(f"fixed mock questions read failed ({response.status_code})")
-            rows = response.json()
+            rows = _filter_renderable_mcqs(response.json())
         elif req.kind == "personalised":
             rows, count, available = await _sample_personalised_questions(req.selections, req.count if req.count is not None else 10)
             extra = {"requested": count, "available": available}
@@ -12811,9 +13950,11 @@ async def mock_test_start(req: MockTestStartRequest, _: None = Depends(rate_limi
     except Exception as e:
         print(f"MOCK TEST START ERROR (kind={req.kind}): {type(e).__name__}", flush=True)
         raise HTTPException(status_code=502, detail="Could not load questions. Please try again.")
+    # Every kind above already filters at its own source; this is a kind-agnostic backstop so a
+    # future kind (or a source that forgets the filter) still can't hand a broken MCQ to a student.
     seen, questions = set(), []
-    for row in rows if isinstance(rows, list) else []:
-        if isinstance(row, dict) and row.get("id") is not None and str(row["id"]) not in seen:
+    for row in _filter_renderable_mcqs(rows if isinstance(rows, list) else []):
+        if row.get("id") is not None and str(row["id"]) not in seen:
             seen.add(str(row["id"]))
             questions.append(row)
     questions = questions[:MOCK_TEST_MAX_QUESTIONS]
@@ -13040,52 +14181,314 @@ async def _try_credit_referral_reward(referred_id: str):
         print(f"REFERRAL REWARD CREDIT ERROR: {e}", flush=True)
         return None
 
+# Best-effort audit row for a plan/expiry change -- plan_events may not exist yet on an
+# unmigrated database (see add_plan_expires_at_and_plan_events.sql); logged once per failure and
+# never raises, since losing an audit row is never worth failing the plan change itself.
+async def _write_plan_event(user_id: str, changed_by: str, action: str, old_plan: "str | None",
+                             new_plan: str, old_expires_at, new_expires_at, note: "str | None" = None):
+    try:
+        resp = await async_client.post(
+            f"{SUPABASE_URL}/rest/v1/plan_events", headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+            json={
+                "user_id": user_id, "changed_by": changed_by, "action": action,
+                "old_plan": old_plan, "new_plan": new_plan,
+                "old_expires_at": old_expires_at, "new_expires_at": new_expires_at,
+                "note": note,
+            }
+        )
+        if resp.status_code >= 400:
+            print(f"PLAN EVENT WRITE FAILED (user_id={user_id} action={action}): {resp.status_code} {resp.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"PLAN EVENT WRITE ERROR (user_id={user_id} action={action}): {e}", flush=True)
+
 # Manual stand-in for what a Razorpay success webhook will do automatically later: flip
 # `plan` to "pro"/"max" on payment, back to "free" on cancellation/expiry. For now, set by hand.
-# Also the one place a referral reward can fire -- see the first_paid_at handling below -- so
-# whatever eventually replaces this with a real webhook inherits referral crediting for free as
-# long as it flows through this same function.
+# Shared by admin_set_user_plan (legacy, plan-only) and the date-aware /admin/plan/* endpoints
+# below, so every plan change gets the same first_paid_at/referral handling, the same plan_events
+# audit row, and the same cache invalidation, instead of each endpoint reimplementing its own
+# slightly different copy. touch_expires_at=False leaves plan_expires_at out of the PATCH
+# entirely -- admin_set_user_plan's contract: it has never known about end dates and must not
+# start clearing one a newer /admin/plan/* action set.
+async def _apply_plan_change(user_id: str, new_plan: str, new_expires_at: "datetime | None",
+                              touch_expires_at: bool, changed_by: str, action: str,
+                              note: "str | None" = None) -> dict:
+    existing_row = await _fetch_plan_row(user_id, select_extra="first_paid_at")
+    existing_plan = existing_row.get("plan") or "free"
+    existing_expires_at_raw = existing_row.get("plan_expires_at")
+    was_paid_before = existing_plan in ("pro", "max")
+    already_had_first_paid_at = bool(existing_row.get("first_paid_at"))
+    # The ONLY condition that counts as a genuine first purchase: moving INTO a paid plan from a
+    # non-paid state, AND this account has never been marked paid before. A student set
+    # pro -> free -> pro again must not re-trigger a reward or re-set this timestamp --
+    # first_paid_at is written exactly once per account, ever.
+    is_first_paid_transition = new_plan in ("pro", "max") and not was_paid_before and not already_had_first_paid_at
+
+    patch_body = {"user_id": user_id, "plan": new_plan, "updated_at": datetime.now(timezone.utc).isoformat()}
+    if touch_expires_at:
+        patch_body["plan_expires_at"] = new_expires_at.isoformat() if new_expires_at else None
+    if is_first_paid_transition:
+        patch_body["first_paid_at"] = datetime.now(timezone.utc).isoformat()
+
+    resp = await async_client.post(
+        f"{SUPABASE_URL}/rest/v1/user_plan",
+        headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"},
+        json=patch_body
+    )
+    if resp.status_code >= 400:
+        return {"error": resp.text}
+
+    await invalidate_plan_cache(user_id)
+    final_expires_at = (new_expires_at.isoformat() if new_expires_at else None) if touch_expires_at else existing_expires_at_raw
+    await _write_plan_event(user_id, changed_by, action, existing_plan, new_plan,
+                             existing_expires_at_raw, final_expires_at, note)
+
+    result = {"success": True}
+    if is_first_paid_transition:
+        referral_reward = await _try_credit_referral_reward(user_id)
+        if referral_reward:
+            result["referral_reward"] = referral_reward
+    return result
+
 @app.post("/admin/set-user-plan")
 async def admin_set_user_plan(req: SetUserPlanRequest, _: None = Depends(verify_admin)):
     if req.plan not in ("free", "pro", "max"):
         return {"error": "plan must be 'free', 'pro', or 'max'"}
     try:
-        existing_resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
-            params={"user_id": f"eq.{req.user_id}", "select": "plan,first_paid_at", "limit": 1}
+        return await _apply_plan_change(
+            req.user_id, req.plan, new_expires_at=None, touch_expires_at=False,
+            changed_by="admin", action="legacy_set_plan"
         )
-        existing_rows = existing_resp.json() if existing_resp.status_code == 200 else []
-        existing = existing_rows[0] if existing_rows else None
-        was_paid_before = bool(existing and existing.get("plan") in ("pro", "max"))
-        already_had_first_paid_at = bool(existing and existing.get("first_paid_at"))
-        # The ONLY condition that counts as a genuine first purchase: moving INTO a paid plan
-        # from a non-paid state, AND this account has never been marked paid before. A student
-        # set pro -> free -> pro again must not re-trigger a reward or re-set this timestamp --
-        # first_paid_at is written exactly once per account, ever.
-        is_first_paid_transition = req.plan in ("pro", "max") and not was_paid_before and not already_had_first_paid_at
-
-        patch_body = {"user_id": req.user_id, "plan": req.plan, "updated_at": datetime.now(timezone.utc).isoformat()}
-        if is_first_paid_transition:
-            patch_body["first_paid_at"] = datetime.now(timezone.utc).isoformat()
-
-        resp = await async_client.post(
-            f"{SUPABASE_URL}/rest/v1/user_plan",
-            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"},
-            json=patch_body
-        )
-        if resp.status_code >= 400:
-            return {"error": resp.text}
-
-        _todo_plan_cache_invalidate(req.user_id)
-        result = {"success": True}
-        if is_first_paid_transition:
-            referral_reward = await _try_credit_referral_reward(req.user_id)
-            if referral_reward:
-                result["referral_reward"] = referral_reward
-        return result
     except Exception as e:
         print(f"ADMIN SET USER PLAN ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
+
+# A UUID-shaped identifier is used directly as a user_id, no lookup needed. Otherwise treated as
+# an email and resolved via GoTrue's admin users endpoint -- `filter` does a substring match on
+# email/phone (the same param Supabase Studio's own user search box uses), verified here with an
+# exact, case-insensitive match against every returned row so a partial match is never trusted
+# on its own. Returns (user_id, error_message); exactly one is None.
+async def _find_user_id_by_identifier(identifier: str) -> "tuple[str | None, str | None]":
+    identifier = (identifier or "").strip()
+    if not identifier:
+        return None, "identifier is required"
+    try:
+        uuid.UUID(identifier)
+        return identifier, None
+    except ValueError:
+        pass
+    email = identifier.lower()
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/auth/v1/admin/users", headers=ADMIN_HEADERS,
+            params={"filter": email, "per_page": 200}, timeout=20
+        )
+        if resp.status_code >= 400:
+            return None, "Could not search students"
+        users = resp.json().get("users", [])
+        for u in users:
+            if (u.get("email") or "").strip().lower() == email:
+                return u.get("id"), None
+        return None, "No student found with that email"
+    except Exception as e:
+        print(f"PLAN IDENTIFIER LOOKUP ERROR ({identifier}): {e}", flush=True)
+        return None, "Could not search students"
+
+@app.post("/admin/plan/set")
+async def admin_plan_set(req: AdminPlanSetRequest, _: None = Depends(verify_admin)):
+    if req.plan not in ("free", "pro", "max"):
+        raise HTTPException(status_code=400, detail="plan must be 'free', 'pro', or 'max'")
+    user_id, err = await _find_user_id_by_identifier(req.identifier)
+    if err:
+        raise HTTPException(status_code=404, detail=err)
+
+    new_expires_at = None
+    if req.plan != "free":
+        if bool(req.duration_days) == bool(req.custom_end_date):
+            raise HTTPException(status_code=400, detail="give exactly one of duration_days or custom_end_date for a paid plan")
+        today_ist = datetime.now(timezone.utc).astimezone(IST).date()
+        if req.duration_days:
+            if req.duration_days <= 0:
+                raise HTTPException(status_code=400, detail="duration_days must be positive")
+            end_date = today_ist + timedelta(days=req.duration_days - 1)
+        else:
+            try:
+                end_date = date.fromisoformat(req.custom_end_date)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="custom_end_date must be YYYY-MM-DD")
+        new_expires_at = _plan_end_of_day_ist(end_date)
+
+    try:
+        return await _apply_plan_change(
+            user_id, req.plan, new_expires_at=new_expires_at, touch_expires_at=True,
+            changed_by="admin", action="set", note=req.note
+        )
+    except Exception as e:
+        print(f"ADMIN PLAN SET ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+@app.post("/admin/plan/extend")
+async def admin_plan_extend(req: AdminPlanExtendRequest, _: None = Depends(verify_admin)):
+    if req.days <= 0:
+        raise HTTPException(status_code=400, detail="days must be positive")
+    user_id, err = await _find_user_id_by_identifier(req.identifier)
+    if err:
+        raise HTTPException(status_code=404, detail=err)
+
+    existing_row = await _fetch_plan_row(user_id)
+    existing_plan = existing_row.get("plan") or "free"
+    existing_expires_at = _parse_plan_expires_at(existing_row.get("plan_expires_at"))
+    now = datetime.now(timezone.utc)
+    if existing_expires_at is not None and existing_expires_at > now:
+        new_expires_at = existing_expires_at + timedelta(days=req.days)
+    else:
+        today_ist = now.astimezone(IST).date()
+        new_expires_at = _plan_end_of_day_ist(today_ist + timedelta(days=req.days - 1))
+
+    try:
+        return await _apply_plan_change(
+            user_id, existing_plan, new_expires_at=new_expires_at, touch_expires_at=True,
+            changed_by="admin", action="extend", note=req.note
+        )
+    except Exception as e:
+        print(f"ADMIN PLAN EXTEND ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+# Same Content-Range-based count idiom as _pyq_count -- 0 (not an error) if plan_expires_at
+# doesn't exist yet on an unmigrated database.
+async def _plan_count(params: dict) -> int:
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/user_plan", headers={**ADMIN_HEADERS, "Prefer": "count=exact"},
+            params={**params, "select": "user_id", "limit": 1}
+        )
+        if resp.status_code >= 400:
+            return 0
+        tail = resp.headers.get("content-range", "").split("/")[-1]
+        return int(tail) if tail.isdigit() else 0
+    except Exception:
+        return 0
+
+@app.get("/admin/plan/ending-soon")
+async def admin_plan_ending_soon(_: None = Depends(verify_admin)):
+    now = datetime.now(timezone.utc)
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+            params=[
+                ("plan", "in.(pro,max)"),
+                ("plan_expires_at", f"gte.{now.isoformat()}"),
+                ("plan_expires_at", f"lte.{(now + timedelta(days=7)).isoformat()}"),
+                ("select", "user_id,plan,plan_expires_at"),
+                ("order", "plan_expires_at.asc"),
+                ("limit", "200"),
+            ]
+        )
+        if resp.status_code >= 400:
+            return {"rows": []}
+        return {"rows": resp.json()}
+    except Exception as e:
+        print(f"ADMIN PLAN ENDING SOON ERROR: {e}", flush=True)
+        return {"rows": []}
+
+@app.get("/admin/plan/ended-recently")
+async def admin_plan_ended_recently(_: None = Depends(verify_admin)):
+    now = datetime.now(timezone.utc)
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/user_plan", headers=ADMIN_HEADERS,
+            params=[
+                ("plan", "in.(pro,max)"),
+                ("plan_expires_at", f"gte.{(now - timedelta(days=7)).isoformat()}"),
+                ("plan_expires_at", f"lt.{now.isoformat()}"),
+                ("select", "user_id,plan,plan_expires_at"),
+                ("order", "plan_expires_at.desc"),
+                ("limit", "200"),
+            ]
+        )
+        if resp.status_code >= 400:
+            return {"rows": []}
+        return {"rows": resp.json()}
+    except Exception as e:
+        print(f"ADMIN PLAN ENDED RECENTLY ERROR: {e}", flush=True)
+        return {"rows": []}
+
+@app.get("/admin/plan/no-expiry-count")
+async def admin_plan_no_expiry_count(_: None = Depends(verify_admin)):
+    count = await _plan_count({"plan": "in.(pro,max)", "plan_expires_at": "is.null"})
+    return {"count": count}
+
+@app.get("/admin/plan/lookup")
+async def admin_plan_lookup(identifier: str, _: None = Depends(verify_admin)):
+    user_id, err = await _find_user_id_by_identifier(identifier)
+    if err:
+        raise HTTPException(status_code=404, detail=err)
+    row = await _fetch_plan_row(user_id, select_extra="first_paid_at")
+    events = []
+    try:
+        resp = await async_client.get(
+            f"{SUPABASE_URL}/rest/v1/plan_events", headers=ADMIN_HEADERS,
+            params={"user_id": f"eq.{user_id}", "order": "changed_at.desc", "limit": 20}
+        )
+        if resp.status_code < 400:
+            events = resp.json()
+    except Exception as e:
+        print(f"ADMIN PLAN LOOKUP EVENTS ERROR (user_id={user_id}): {e}", flush=True)
+    return {
+        "user_id": user_id,
+        "plan": row.get("plan") or "free",
+        "plan_expires_at": row.get("plan_expires_at"),
+        "first_paid_at": row.get("first_paid_at"),
+        "events": events,
+    }
+
+# Student-facing plan status -- verified Bearer token only, reading through the same kind of
+# Redis cache get_user_plan itself uses (via _fetch_plan_row_cached), so at most one DB read per
+# cache window, not one per call -- this replaces chat.html's old direct, uncached browser->
+# Supabase plan read, which ran this often (after every doubt, every load) with zero caching at
+# all; caching here keeps that same call frequency from turning into new DB load. Distinct from
+# get_user_plan: that returns just the effective plan string for internal budget/model routing;
+# this also computes the display fields chat.html's plan UI needs (days_left, the just-ended
+# banner) so the IST end-of-day math lives in exactly one place instead of being reimplemented
+# client-side. expires_on/ended_on are pre-converted IST calendar dates ("YYYY-MM-DD") so neither
+# the web app nor neet-ai-mobile needs its own timezone math just to show a date.
+@app.get("/plan/status")
+async def plan_status(verified_user_id: str = Depends(_get_verified_user_id)):
+    if not verified_user_id:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    row = await _fetch_plan_row_cached(verified_user_id)
+    stored_plan = row.get("plan") or "free"
+    expires_at = _parse_plan_expires_at(row.get("plan_expires_at"))
+    now = datetime.now(timezone.utc)
+
+    if expires_at is not None and expires_at <= now:
+        ended_recently = (now - expires_at) <= timedelta(days=7)
+        return {
+            "plan": "free",
+            "expires_at": None,
+            "expires_on": None,
+            "days_left": None,
+            "ended_recently": ended_recently,
+            "ended_plan": stored_plan if ended_recently else None,
+            "ended_on": _plan_last_active_date_ist(expires_at).isoformat() if ended_recently else None,
+        }
+
+    days_left = None
+    expires_on = None
+    if expires_at is not None:
+        last_active_date = _plan_last_active_date_ist(expires_at)
+        today_ist = now.astimezone(IST).date()
+        days_left = (last_active_date - today_ist).days
+        expires_on = last_active_date.isoformat()
+
+    return {
+        "plan": stored_plan,
+        "expires_at": expires_at.isoformat() if expires_at else None,
+        "expires_on": expires_on,
+        "days_left": days_left,
+        "ended_recently": False,
+        "ended_plan": None,
+        "ended_on": None,
+    }
 
 # ---------------- Referral program: student-facing endpoints ----------------
 @app.get("/referral/my-code")
@@ -17273,9 +18676,14 @@ def _chat_upload_path(ref, user_id: str) -> Optional[str]:
         return None
     return f"{owner}/{m['pdfs'] or ''}{m['hex']}{m['thumb'] or ''}.{m['ext']}"
 
-async def _sign_chat_upload_paths(paths) -> Dict[str, tuple]:
+async def _sign_chat_upload_paths(paths, ttl_seconds: int = CHAT_UPLOAD_URL_TTL_SECONDS) -> Dict[str, tuple]:
     """{path: (signed url, expires at)} for every path that exists; missing objects are left out.
-    One Storage call per CHAT_UPLOAD_SIGN_MAX_REFS uncached paths. Raises if Storage itself fails."""
+    One Storage call per CHAT_UPLOAD_SIGN_MAX_REFS uncached paths. Raises if Storage itself fails.
+    ttl_seconds is the signed URL's own lifetime -- defaults to the private-chat-attachment TTL;
+    NCERT figures (admin-curated, reused by every student) pass NCERT_FIGURE_URL_TTL_SECONDS
+    instead. _chat_upload_url_cache is shared across both callers, keyed only by path -- safe
+    since the two path shapes (a user id prefix vs. "ncert-figures/...") never collide, so an
+    entry's own stored expiry always reflects whichever TTL actually signed it."""
     now = time.time()
     out, missing = {}, []
     for path in dict.fromkeys(paths):
@@ -17288,14 +18696,14 @@ async def _sign_chat_upload_paths(paths) -> Dict[str, tuple]:
     for i in range(0, len(missing), CHAT_UPLOAD_SIGN_MAX_REFS):
         resp = await async_client.post(
             f"{SUPABASE_URL}/storage/v1/object/sign/{CHAT_UPLOADS_BUCKET}", headers=STORAGE_HEADERS, timeout=15,
-            json={"expiresIn": CHAT_UPLOAD_URL_TTL_SECONDS, "paths": missing[i:i + CHAT_UPLOAD_SIGN_MAX_REFS]}
+            json={"expiresIn": ttl_seconds, "paths": missing[i:i + CHAT_UPLOAD_SIGN_MAX_REFS]}
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"storage sign: {resp.status_code} {resp.text[:200]}")
         for item in resp.json():
             # A missing object comes back per path as {"error": "...", "signedURL": null}.
             if item.get("signedURL") and not item.get("error"):
-                entry = (f"{SUPABASE_URL}/storage/v1{item['signedURL']}", now + CHAT_UPLOAD_URL_TTL_SECONDS)
+                entry = (f"{SUPABASE_URL}/storage/v1{item['signedURL']}", now + ttl_seconds)
                 _chat_upload_url_cache[item["path"]] = entry
                 _chat_upload_url_cache.move_to_end(item["path"])
                 out[item["path"]] = entry
@@ -17365,19 +18773,22 @@ async def _cleanup_deleted_chat_uploads(user_id: str, deleted_messages: list) ->
     except Exception as e:
         print(f"CHAT UPLOAD CLEANUP WARNING: {type(e).__name__}", flush=True)
 
-async def _store_chat_upload(path: str, file_bytes: bytes, media_type: str) -> dict:
+async def _store_chat_upload(path: str, file_bytes: bytes, media_type: str, cache_control_seconds: int = CHAT_UPLOAD_URL_TTL_SECONDS) -> dict:
     """Writes one attachment to the private bucket and returns what both upload endpoints answer:
     the reference to save on the message, plus a signed URL for app builds from before the move,
-    which only read `url` (they save it, so it works for CHAT_UPLOAD_URL_TTL_SECONDS)."""
+    which only read `url` (they save it, so it works for cache_control_seconds). cache_control_seconds
+    defaults to the private-chat-attachment TTL; admin_ncert_figure_upload passes
+    NCERT_FIGURE_URL_TTL_SECONDS instead, since that content is admin-curated and reused by every
+    student, not a short-lived private upload."""
     response = await async_client.post(
         f"{SUPABASE_URL}/storage/v1/object/{CHAT_UPLOADS_BUCKET}/{path}", timeout=60,
-        headers={**STORAGE_HEADERS, "Content-Type": media_type, "cache-control": f"max-age={CHAT_UPLOAD_URL_TTL_SECONDS}"},
+        headers={**STORAGE_HEADERS, "Content-Type": media_type, "cache-control": f"max-age={cache_control_seconds}"},
         content=file_bytes
     )
     if response.status_code >= 400:
         return {"error": response.text}
     try:
-        signed = await _sign_chat_upload_paths([path])
+        signed = await _sign_chat_upload_paths([path], ttl_seconds=cache_control_seconds)
     except Exception:
         signed = {}
     return {"ref": CHAT_UPLOAD_REF_PREFIX + path, "url": signed[path][0] if path in signed else None}
@@ -17419,6 +18830,15 @@ async def chat_uploads_sign(body: ChatUploadSignRequest, verified_user_id: str =
 # access at all, which can't satisfy the login-required read side below.
 NCERT_FIGURES_PREFIX = "ncert-figures/"
 MAX_NCERT_FIGURE_BYTES = 4 * 1024 * 1024
+# A figure is admin-curated reference content, reused by every student who reads this section for
+# as long as the chapter stays loaded -- unlike a student's own private chat attachment
+# (CHAT_UPLOAD_URL_TTL_SECONDS, 1 hour, tied to that short-lived use), there's no reason to re-sign
+# or re-fetch the same picture every hour. A week-long cache/signed-URL lifetime cuts repeat
+# Storage calls (the shared _chat_upload_url_cache already de-dupes across students/requests
+# within whatever TTL is used to sign) and repeat browser downloads of the exact same bytes, with
+# no real staleness risk: a re-uploaded figure always gets a brand-new uuid4 path (see
+# admin_ncert_figure_upload), so this path's own bytes never change underneath an old cache entry.
+NCERT_FIGURE_URL_TTL_SECONDS = 7 * 24 * 3600
 # A figure is read inline with running text, not in a dedicated zoom view (unlike
 # Q-Daigrams-BIO's own diagrams) -- unlike that bucket's lossless-only, never-resize choice, a
 # reasonable resolution cap here is the right tradeoff: it keeps a raw phone-camera or PDF-page
@@ -17520,7 +18940,7 @@ async def admin_ncert_figure_upload(body: NcertFigureUploadRequest, _: None = De
     if error:
         return {"error": error}
     path = NCERT_FIGURES_PREFIX + uuid.uuid4().hex + "." + ext
-    result = await _store_chat_upload(path, file_bytes, media_type)
+    result = await _store_chat_upload(path, file_bytes, media_type, cache_control_seconds=NCERT_FIGURE_URL_TTL_SECONDS)
     if result.get("error"):
         print(f"NCERT FIGURE UPLOAD ERROR: storage write failed", flush=True)
         return {"error": "Something went wrong saving this image. Try again."}
@@ -17542,7 +18962,7 @@ async def _ncert_figures_sign_core(paths: list) -> dict:
     requested = list(dict.fromkeys(paths))[:CHAT_UPLOAD_SIGN_MAX_REFS]
     safe_paths = {p: _ncert_figure_path_safe(p) for p in requested}
     try:
-        signed = await _sign_chat_upload_paths([p for p in safe_paths.values() if p])
+        signed = await _sign_chat_upload_paths([p for p in safe_paths.values() if p], ttl_seconds=NCERT_FIGURE_URL_TTL_SECONDS)
     except Exception as e:
         print(f"NCERT FIGURE SIGN ERROR: {e}", flush=True)
         raise HTTPException(status_code=502, detail="Could not load figures")
@@ -17550,22 +18970,34 @@ async def _ncert_figures_sign_core(paths: list) -> dict:
     lifetimes = [signed[safe][1] - now for safe in safe_paths.values() if safe and safe in signed]
     return {
         "urls": {orig: signed[safe][0] if safe and safe in signed else None for orig, safe in safe_paths.items()},
-        "expires_in": int(min(lifetimes)) if lifetimes else CHAT_UPLOAD_URL_TTL_SECONDS,
+        "expires_in": int(min(lifetimes)) if lifetimes else NCERT_FIGURE_URL_TTL_SECONDS,
     }
+
+
+NCERT_FIGURE_PLAN_REQUIRED_DETAIL = {"code": "plan_required", "message": "NCERT figures are a Pro/Max feature."}
 
 
 @app.post("/ncert-figures/sign")
 async def ncert_figures_sign(body: NcertFigureSignRequest, verified_user_id: str = Depends(_get_verified_user_id)):
-    """Login-required (any signed-in student, not admin-gated -- this is what lets a figure
-    actually render for whoever is reading the chapter): short-lived signed URLs for
-    "ncert-figures/..." paths. See admin_ncert_figure_sign below for the admin editor's own
-    preview -- deliberately a SEPARATE, verify_admin-gated route rather than this one also
-    accepting an admin key: that would mean checking an arbitrary caller-supplied x-admin-key
+    """Login-required AND Pro/Max-only -- the exact same gate the "From NCERT" quote feature
+    itself applies before a figure is ever attached to a quote (see sections_candidate/
+    plan_for_sections in stream_response()), so a Free account can never fetch a figure even if
+    it somehow learned a path (a shared chat link from a Pro/Max account, a cached message, a
+    replayed request, ...). Checked right after authentication, before the rate limit or any
+    Storage call -- same order _require_todo_plan uses. Re-checked against the LIVE plan on every
+    call, never cached from whenever the figure's own message was generated, so a downgraded
+    account stops seeing figures immediately, consistent with every other Pro/Max gate in this
+    file (see TODO_PLAN_REQUIRED_DETAIL). See admin_ncert_figure_sign below for the admin
+    editor's own preview -- deliberately a SEPARATE, verify_admin-gated route rather than this one
+    also accepting an admin key: that would mean checking an arbitrary caller-supplied x-admin-key
     with no rate limit/lockout at all (verify_admin's own _admin_login_attempts machinery is what
     normally protects ADMIN_PASSWORD from being brute-forced), and this endpoint otherwise has no
     such protection."""
     if not verified_user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    plan = await get_user_plan(verified_user_id)
+    if plan not in ("pro", "max"):
+        raise HTTPException(status_code=403, detail=NCERT_FIGURE_PLAN_REQUIRED_DETAIL)
     await _check_user_rate("ncert-figure-sign", verified_user_id, CHAT_UPLOAD_SIGN_LIMIT)
     return await _ncert_figures_sign_core(body.paths)
 
@@ -17808,7 +19240,7 @@ async def _account_collect_upload_paths(user_id: str) -> Dict[str, set]:
     return {DIAGRAMS_BUCKET: public, CHAT_UPLOADS_BUCKET: private}
 
 @app.post("/account/delete")
-async def account_delete(body: AccountDeleteRequest, _: None = Depends(rate_limit(3, 3600, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
+async def account_delete(body: AccountDeleteRequest, authorization: str = Header(None), _: None = Depends(rate_limit(3, 3600, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
     if not verified_user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
     if body.confirm != "DELETE":
@@ -17872,6 +19304,17 @@ async def account_delete(body: AccountDeleteRequest, _: None = Depends(rate_limi
     except Exception as e:
         print(f"ACCOUNT DELETE FAILED (user_id={user_id}, done so far={summary}): {e}", flush=True)
         raise HTTPException(status_code=500, detail="Could not delete your account. Please try again.")
+    # The user_plan row is already gone (deleted in the ACCOUNT_DELETE_TABLES loop above) -- clear
+    # any cached plan for this id too, so nothing still reads a stale cached plan for an account
+    # that no longer exists. Same reasoning for the student-history cache: saved_questions and
+    # mock_results are already gone (also deleted in that loop), so any cached mistake/mock-wrong
+    # rows for this id must go too.
+    await invalidate_plan_cache(user_id)
+    await invalidate_context_cache(user_id)
+    # The deleted account's own token must not keep resolving to this (now-gone) user id for up
+    # to 60 seconds -- the caller already authenticated this very request with it, so wiping it
+    # is simple (see _wipe_token_cache's own comment).
+    await _wipe_token_cache(_bearer_token(authorization))
     print(f"ACCOUNT DELETED: user_id={user_id} {summary}", flush=True)
     return {"deleted": True}
 
@@ -18102,6 +19545,7 @@ async def admin_diagrams_create(body: DiagramCreate, _: None = Depends(verify_ad
         if response.status_code >= 400:
             return {"error": response.text}
         created = response.json()
+        await bump_diagrams_version()
         return {"diagram": created[0] if created else None}
     except Exception as e:
         print(f"ADMIN DIAGRAMS CREATE ERROR: {e}", flush=True)
@@ -18197,6 +19641,7 @@ async def admin_diagram_update(diagram_id: int, body: DiagramUpdate, _: None = D
         updated = response.json()
         if not updated:
             return {"error": "Row not found"}
+        await bump_diagrams_version()
         return {"updated": updated[0]}
     except Exception as e:
         print(f"ADMIN DIAGRAM UPDATE ERROR: {e}", flush=True)
@@ -18235,6 +19680,7 @@ async def admin_diagram_delete(diagram_id: int, _: None = Depends(verify_admin))
         deleted = del_resp.json()
         if not deleted:
             return {"error": "Row not found"}
+        await bump_diagrams_version()
         return {"success": True}
     except Exception as e:
         print(f"ADMIN DIAGRAM DELETE ERROR: {e}", flush=True)
@@ -18266,6 +19712,8 @@ async def admin_diagrams_backfill_embeddings(_: None = Depends(verify_admin)):
             )
             if patch_resp.status_code < 400:
                 updated += 1
+        if updated:
+            await bump_diagrams_version()
         return {"updated": updated, "total_missing": len(rows)}
     except Exception as e:
         print(f"ADMIN DIAGRAMS BACKFILL EMBEDDINGS ERROR: {e}", flush=True)
@@ -20852,6 +22300,83 @@ async def admin_pyq_chapter_audit_undo(_: None = Depends(verify_admin)):
     _PYQ_CHAPTER_AUDIT_LAST_BULK = None
     return {"count": len(reverted)}
 
+# Full question rows (options/diagram/review status, not just a count) behind one Chapter audit
+# selection -- admin-pyq-preview.html's Review button opens these in a drawer so a human can
+# actually read a question (with its rendered maths/diagram) before deciding to fix, move, keep
+# or delete it, instead of only ever seeing the audit's own aggregate numbers.
+PYQ_CHAPTER_AUDIT_REVIEW_SELECT = (
+    "id,subject,language,chapter,class,year,question,option_a,option_b,option_c,option_d,"
+    "correct_answer,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,"
+    "option_d_diagram_url,review_status,source_pdf_filename,uploader_name,is_active"
+)
+
+@app.get("/admin/pyq-chapter-audit/questions")
+async def admin_pyq_chapter_audit_questions(source_pdf_filename: str = None, chapter: str = None,
+                                             no_chapter: bool = False, exclude_chapter: str = None,
+                                             subject: str = None, review_status: str = None,
+                                             offset: int = 0, limit: int = 20,
+                                             _: None = Depends(verify_admin)):
+    """Three Review entry points, one endpoint: a whole multi-chapter PDF (source_pdf_filename
+    alone), one chapter line within it (+ chapter, or + no_chapter for that PDF's own "(no
+    chapter)" bucket), or the current No-chapter list (no_chapter alone, optionally narrowed by
+    subject/review_status/source_pdf_filename same as /admin/pyq-chapter-audit/no-chapter).
+    exclude_chapter backs the "only show questions NOT in the suggested chapter" toggle.
+
+    source_pdf_filename-scoped requests are fetched whole and filtered/paged here in Python
+    rather than with a PostgREST `or=` filter -- a real chapter name can contain a comma (e.g.
+    "Semiconductor Electronics: Materials, Devices and Simple Circuits"), which that filter
+    syntax's own top-level separator can't safely carry as a dynamic value. The no_chapter-only
+    path (no filename) has no such dynamic value in its `or=` clause, so it stays a normal
+    DB-paginated query, same as /admin/pyq-chapter-audit/no-chapter above."""
+    filename = (source_pdf_filename or "").strip()
+    chapter = (chapter or "").strip()
+    exclude_chapter = (exclude_chapter or "").strip()
+    if sum([bool(chapter), bool(no_chapter), bool(exclude_chapter)]) > 1:
+        return {"error": "Provide at most one of chapter, no_chapter, exclude_chapter"}
+    if not filename and not no_chapter:
+        return {"error": "source_pdf_filename or no_chapter is required"}
+    if subject is not None and subject not in ("Biology", "Physics", "Chemistry"):
+        return {"error": "Invalid subject"}
+    if review_status is not None and review_status not in PYQ_REVIEW_STATUSES:
+        return {"error": "Invalid review_status"}
+    offset = max(0, offset)
+    limit = max(1, min(limit, 100))
+    try:
+        if filename:
+            params = {**_CHAPTER_AUDIT_BASE_FILTER, "source_pdf_filename": f"eq.{filename}"}
+            if subject:
+                params["subject"] = f"eq.{subject}"
+            if review_status:
+                params["review_status"] = f"eq.{review_status}"
+            rows = await _pyq_fetch_all_light(params, PYQ_CHAPTER_AUDIT_REVIEW_SELECT)
+            if chapter:
+                rows = [r for r in rows if (r.get("chapter") or "").strip() == chapter]
+            elif no_chapter:
+                rows = [r for r in rows if not (r.get("chapter") or "").strip()]
+            elif exclude_chapter:
+                rows = [r for r in rows if (r.get("chapter") or "").strip() != exclude_chapter]
+            rows.sort(key=lambda r: r["id"])
+            total = len(rows)
+            page = rows[offset:offset + limit]
+        else:
+            params = {**_CHAPTER_AUDIT_BASE_FILTER, "or": "(chapter.is.null,chapter.eq.)",
+                      "select": PYQ_CHAPTER_AUDIT_REVIEW_SELECT, "order": "id.asc",
+                      "limit": limit, "offset": offset}
+            if subject:
+                params["subject"] = f"eq.{subject}"
+            if review_status:
+                params["review_status"] = f"eq.{review_status}"
+            resp = await async_client.get(f"{SUPABASE_URL}/rest/v1/pyq", headers={**ADMIN_HEADERS, "Prefer": "count=exact"}, params=params)
+            if resp.status_code >= 400:
+                return {"error": resp.text}
+            page = resp.json()
+            content_range = resp.headers.get("content-range", "")
+            total = int(content_range.split("/")[-1]) if "/" in content_range else len(page)
+    except Exception as e:
+        print(f"ADMIN PYQ CHAPTER AUDIT QUESTIONS ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+    return {"rows": page, "total": total, "offset": offset, "limit": limit}
+
 # ---------- Contractor Queue "Duplicates" button ----------
 # Checks the contractor's still-pending uploads against the whole bank AND the rest of the
 # queue, reusing /admin/pyq-duplicates' own 50% token-overlap rule and the per-subject corpus
@@ -21244,12 +22769,35 @@ async def admin_resolve_diagram_reports(diagram_id: int, _: None = Depends(verif
 # the client-sent text is only a fallback for a vote cast before that row has been saved, and is
 # labelled text_source='client' so the admin view can tell the two apart.
 #
+# model is the SAME idea, read off the same stored chats row: chat.html stamps the provider that
+# actually produced an answer straight onto the saved AI message (see ANSWER_MODEL_MARKER_PREFIX),
+# so _feedback_text_from_chat below returns it alongside question/answer and feedback_vote uses it
+# directly, falling back to _infer_feedback_model's provider_usage_log guess only when the stored
+# message predates that marker (model is None there). Either way it is sanitized against
+# KNOWN_FEEDBACK_MODELS before ever reaching the insert -- the stored message came from the
+# student's own browser, which can write anything to its own chats row.
+#
 # Never log question_text/answer_text/comment/admin_note -- these are student conversations.
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 FEEDBACK_ADMIN_PAGE_SIZE = 25
 FEEDBACK_SELECT = "id,user_id,chat_id,msg_index,question_text,answer_text,rating,comment,created_at,reviewed,reviewed_at,admin_note,model,text_source"
 _FEEDBACK_MAX_TEXT = 50000
+
+# The only values response_feedback.model is ever allowed to hold. Mirrors provider_usage_log's
+# own CHECK constraint (alter_provider_usage_log_cache_hits_and_endpoints.sql) minus
+# 'gemini-3.5-flash-lite-cache-storage' (an internal cache-storage cost row, never an answer a
+# student can rate), plus "cached" for an answer served from the shared answer_cache (see
+# ANSWER_MODEL_MARKER_PREFIX's cache-hit use -- there's no real provider name to report there, and
+# no schema change here to teach answer_cache which provider first produced the cached text).
+KNOWN_FEEDBACK_MODELS = {"deepseek-flash", "deepseek-v4-flash", "qwen-flash", "gemini-3.5-flash-lite", "cached"}
+
+def _sanitize_feedback_model(value) -> Optional[str]:
+    """None for anything that isn't an exact, known model name -- including a student-editable
+    value that was never anything close, not just a typo'd one. The admin Feedback page's model
+    filter/column trusts whatever lands in this column, so an unrecognized string is stored as
+    null (same as "no model known yet") rather than passed through verbatim."""
+    return value if isinstance(value, str) and value in KNOWN_FEEDBACK_MODELS else None
 
 def _is_uuid(value) -> bool:
     return isinstance(value, str) and bool(_UUID_RE.match(value))
@@ -21278,8 +22826,12 @@ class FeedbackReviewRequest(BaseModel):
     note: Optional[str] = None
 
 async def _feedback_text_from_chat(user_id: str, chat_id: str, msg_index: int):
-    """(question, answer, ai_message_time) from the student's own stored chat, or None if the row
-    or that message isn't there (yet) / isn't an AI message."""
+    """(question, answer, ai_message_time, ai_model) from the student's own stored chat, or None
+    if the row or that message isn't there (yet) / isn't an AI message. ai_model is whatever
+    chat.html last stamped onto this exact message (None for one saved before that existed, or
+    for a retried message sitting on a version carrying no model of its own) -- feedback_vote
+    sanitizes it before trusting it, same as any other value that ultimately traces back to the
+    student's own browser."""
     try:
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/chats", headers=ADMIN_HEADERS,
@@ -21298,7 +22850,7 @@ async def _feedback_text_from_chat(user_id: str, chat_id: str, msg_index: int):
         return None
     prev = messages[msg_index - 1] if msg_index > 0 else None
     question = prev.get("text") if isinstance(prev, dict) and prev.get("role") == "user" else None
-    return question, ai_msg["text"], ai_msg.get("time")
+    return question, ai_msg["text"], ai_msg.get("time"), ai_msg.get("model")
 
 async def _infer_feedback_model(user_id: str, ai_time: str):
     """Best-effort: the provider of this user's /chat call logged closest to when the rated reply
@@ -21308,16 +22860,15 @@ async def _infer_feedback_model(user_id: str, ai_time: str):
     if not ts:
         return None
     try:
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/provider_usage_log", headers=ADMIN_HEADERS,
-            params=[
-                ("user_id", f"eq.{user_id}"), ("endpoint", "eq./chat"),
-                ("created_at", f"gte.{(ts - timedelta(seconds=60)).isoformat()}"),
-                ("created_at", f"lte.{(ts + timedelta(seconds=60)).isoformat()}"),
-                ("select", "provider,created_at"), ("limit", "20"),
-            ]
-        )
-        rows = resp.json() if resp.status_code == 200 else []
+        # status="ok" only (see _get_provider_usage_rows_ok_only) -- a failed primary-provider
+        # attempt logged right next to the real, successful fallback row must never be the one
+        # this picks as "closest in time" and attributed to the student's rated reply.
+        rows = await _get_provider_usage_rows_ok_only([
+            ("user_id", f"eq.{user_id}"), ("endpoint", "eq./chat"),
+            ("created_at", f"gte.{(ts - timedelta(seconds=60)).isoformat()}"),
+            ("created_at", f"lte.{(ts + timedelta(seconds=60)).isoformat()}"),
+            ("select", "provider,created_at"), ("limit", "20"),
+        ])
     except Exception:
         return None
     best = None
@@ -21369,9 +22920,14 @@ async def feedback_vote(req: FeedbackVoteRequest, verified_user_id: str = Depend
 
         stored = await _feedback_text_from_chat(verified_user_id, req.chat_id, req.msg_index) if req.chat_id else None
         if stored:
-            question, answer, ai_time = stored
+            question, answer, ai_time, ai_model = stored
             text_source = "server"
-            model = await _infer_feedback_model(verified_user_id, ai_time)
+            # Prefer the model chat.html stamped onto this exact answer when it was generated --
+            # the nearest-row provider_usage_log guess is a fallback only, for a message saved
+            # before that marker existed (see ANSWER_MODEL_MARKER_PREFIX/_infer_feedback_model).
+            model = _sanitize_feedback_model(ai_model)
+            if model is None:
+                model = await _infer_feedback_model(verified_user_id, ai_time)
         else:
             question = (req.question_text or "")[:_FEEDBACK_MAX_TEXT] or None
             answer = (req.answer_text or "")[:_FEEDBACK_MAX_TEXT] or None
@@ -21454,16 +23010,20 @@ def _created_at_range_filters(date_from: Optional[str], date_to: Optional[str]) 
 
 @app.get("/admin/feedback")
 async def admin_feedback_list(
-    rating: str = "down", reviewed: str = "false",
+    rating: str = "down", reviewed: str = "false", model: str = "all",
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     page: int = 1, _: None = Depends(verify_admin)
 ):
     """Newest first, 25 per page. date_from/date_to are ISO timestamps (the admin page sends the
-    browser's local midnight boundaries), date_to exclusive."""
+    browser's local midnight boundaries), date_to exclusive. model is one of KNOWN_FEEDBACK_MODELS,
+    "unknown" (model is null -- an older row, or one _infer_feedback_model couldn't match), or
+    "all"."""
     if rating not in ("up", "down", "all"):
         raise HTTPException(status_code=400, detail="rating must be up, down or all")
     if reviewed not in ("true", "false", "all"):
         raise HTTPException(status_code=400, detail="reviewed must be true, false or all")
+    if model != "all" and model != "unknown" and model not in KNOWN_FEEDBACK_MODELS:
+        raise HTTPException(status_code=400, detail="Invalid model")
     if page < 1 or page > 10000:
         raise HTTPException(status_code=400, detail="Invalid page")
     filters = []
@@ -21471,6 +23031,10 @@ async def admin_feedback_list(
         filters.append(("rating", f"eq.{rating}"))
     if reviewed != "all":
         filters.append(("reviewed", f"eq.{reviewed}"))
+    if model == "unknown":
+        filters.append(("model", "is.null"))
+    elif model != "all":
+        filters.append(("model", f"eq.{model}"))
     filters += _created_at_range_filters(date_from, date_to)
     try:
         resp = await async_client.get(
@@ -21784,6 +23348,10 @@ async def report_client_error(request: Request):
 # missing piece as *_available: false instead of a 500). No endpoint here writes anything, changes
 # a rate/cap constant, or returns a full phone/email/name -- admin_top_users_by_cost already masks
 # the phone in SQL.
+#
+# by-provider/by-endpoint rows also carry failed/failure_rate/last_failure_at/last_failure_type
+# (zero-cost "failed:<ExceptionType>" attempts, see log_provider_usage) straight through from the
+# SQL layer -- nothing here computes or reshapes them, so a new field there just appears here.
 ADMIN_DASHBOARD_CACHE_TTL = 60
 _admin_dashboard_cache: dict = {}  # cache key -> (expires_at monotonic seconds, payload)
 
@@ -24580,6 +26148,9 @@ if __name__ == "__main__":
     # timeout_graceful_shutdown: on SIGTERM (a Railway deploy replacing this instance), uvicorn
     # stops accepting new connections but gives in-flight requests -- including a long-running
     # streaming /chat answer -- up to this many seconds to finish before it force-closes them.
+    # 130s (was 25s) -- a media /chat answer can legitimately run up to _GEMINI_MEDIA_STREAM_TIMEOUT_SECS
+    # (120s) on its own before that guard even cuts it off, so the old 25s was cutting a deploy's
+    # in-flight students off mid-answer well before a slow-but-healthy request would ever finish.
     #
     # UVICORN_WORKERS unset or "1" (the default -- nothing on Railway sets this today): behavior
     # is byte-for-byte what it always was, passing the already-built `app` object straight to
@@ -24594,7 +26165,26 @@ if __name__ == "__main__":
     except ValueError:
         workers = 1
     if workers > 1:
+        # timeout_worker_healthcheck (default 5s): on every multi-worker deploy, uvicorn's own
+        # supervisor (uvicorn/supervisors/multiprocess.py) pings each freshly spawned worker on a
+        # background thread and, if it doesn't pong back within this many seconds, SIGKILLs it and
+        # spawns a replacement -- logged as "Child process [N] died" with no Python traceback,
+        # since the supervisor killed it, the worker didn't crash on its own. workers>1 forces
+        # uvicorn to use multiprocessing's "spawn" start method (not fork), so each worker does a
+        # full, cold `import server` -- the pong-responding thread is started before the import
+        # begins (see Process.target in uvicorn's own supervisor), but a long, mostly-synchronous
+        # top-level exec can still starve it of the GIL for the whole duration, so this really is
+        # ~"how long does `import server` take" in practice. Measured locally at ~31s before the
+        # 2026-12-31 cold-startup-time fix (deferred SDK client construction -- anthropic/openai/
+        # google-genai client constructors each cost several hundred ms to ~1.4s PER CALL,
+        # independent of import caching -- to lifespan() instead of module import time; plus
+        # sentry_sdk.init()'s own auto_enabling_integrations scan, ~2.3s, now disabled) -- down to
+        # a measured ~6-7s median after. 60s (was 30s) is kept well above even the OLD ~31s figure
+        # on purpose: real headroom for a slower machine, two workers importing at once right
+        # after a fresh VM boot, or the cold-import time creeping back up later, without
+        # materially slowing detection of a worker that's genuinely hung AFTER startup, where a
+        # ping is normally near-instant.
         uvicorn.run("server:app", host="0.0.0.0", port=port, proxy_headers=False,
-                    timeout_graceful_shutdown=25, workers=workers)
+                    timeout_graceful_shutdown=130, workers=workers, timeout_worker_healthcheck=60)
     else:
-        uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False, timeout_graceful_shutdown=25)
+        uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False, timeout_graceful_shutdown=130)

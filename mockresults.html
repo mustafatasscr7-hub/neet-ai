@@ -13,9 +13,12 @@
   <link rel="stylesheet" href="./scrollbar.css">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
   <link rel="stylesheet" href="./question-images.css">
-  <script src="./question-images.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
-  <script src="./math-format.js"></script>
+  <!-- defer: the one top-level use of katex (renderQuestions('all'), inside the big inline
+       script below) is now wrapped in a DOMContentLoaded listener specifically so these can be
+       deferred -- see that script's own comment at the call site. -->
+  <script src="./question-images.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" defer></script>
+  <script src="./math-format.js" defer></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: 'Inter', sans-serif; background: #0d0d0d; color: #ececec; min-height: 100vh; }
@@ -318,8 +321,14 @@ if (rankBtn) rankBtn.href = `./rank-predictor.html?score=${Math.max(0, data.scor
         `;
       });
 
-      // Question review
-      renderQuestions('all');
+      // Question review -- wrapped in DOMContentLoaded (not called bare, as before) because
+      // katex/question-images.js now load with `defer` on this page: a deferred script finishes
+      // running before DOMContentLoaded fires, so katex is guaranteed to exist by the time this
+      // runs, but calling renderQuestions('all') bare here (synchronously, at parse time, before
+      // either of those scripts has even been fetched) would otherwise throw on "katex is not
+      // defined" on literally the most common load of this page (straight from a just-finished
+      // mock test).
+      document.addEventListener('DOMContentLoaded', () => { renderQuestions('all'); });
     }
 
     async function saveFromResults(i) {
@@ -353,6 +362,7 @@ if (rankBtn) rankBtn.href = `./rank-predictor.html?score=${Math.max(0, data.scor
         if (btn) { btn.textContent = 'Failed, retry'; btn.style.borderColor = '#ef4444'; btn.style.color = '#ef4444'; btn.disabled = false; }
         return;
       }
+      invalidateContextCache(session.access_token);
       if (btn) { btn.textContent = 'Saved'; btn.style.borderColor = '#4ade80'; btn.style.color = '#4ade80'; btn.disabled = true; }
     }
 
@@ -368,8 +378,8 @@ function generateScorecard() {
 
       // Gradient accent top
       const grad = ctx.createLinearGradient(0, 0, 1080, 0);
-      grad.addColorStop(0, '#4f8ef7');
-      grad.addColorStop(1, '#7c3aed');
+      grad.addColorStop(0, '#a9c9fb');
+      grad.addColorStop(1, '#4f8ef7');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, 1080, 8);
 
@@ -975,7 +985,7 @@ function generateScorecard() {
           let cls = 'q-option';
           if (opt === correctAns) cls += ' correct-ans';
           if (opt === userAns && opt !== correctAns) cls += ' wrong-ans';
-          const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-diagram-img q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}">` : '';
+          const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-diagram-img q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}" alt="${escapeHtml(t('common','optionDiagramAlt').replace('{letter}', opt.toUpperCase()))}">` : '';
           return `<div class="${cls}">${opt.toUpperCase()}) ${renderMathInText(q['option_' + opt])}${optImg}</div>`;
         }).join('');
 
@@ -989,7 +999,7 @@ function generateScorecard() {
             ${q.id ? metaActionsHtml(q.difficulty, q.id) : ''}
           </div>
           <div class="q-text">${applySpecialFormattingOnly_ML(q.question)}</div>
-          ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${escapeHtml(q.diagram_url)}">` : ''}
+          ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${escapeHtml(q.diagram_url)}" alt="${escapeHtml(t('common','stemDiagramAlt'))}" data-i18n-alt="common.stemDiagramAlt">` : ''}
           <div class="q-options">${opts}</div>
           ${q.userAnswer ? `<div class="your-answer-note" style="font-size:11px;color:#555;margin-bottom:8px;">${t('mockresults','yourAnswer')} ${q.userAnswer?.toUpperCase()}</div>` : ''}
           <button id="save-${i}" class="save-question-btn" onclick="saveFromResults(${i})">${t('mockresults','saveQuestion')}</button>

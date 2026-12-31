@@ -291,7 +291,7 @@ async function showSettingsSection(section, clickedEl) {
           <div class="account-row-label" data-i18n="chat.displayName">Display Name</div>
           <div id="displayNameInputGroup" style="display:flex;gap:8px;align-items:center;">
             <input id="displayNameInput" type="text" class="account-pill-input" value="${document.querySelector('.profile-name')?.textContent || ''}" oninput="onDisplayNameInput()" />
-            <button id="displayNameSaveBtn" class="dn-save-btn" onclick="saveDisplayName()" style="padding:8px 16px;border-radius:999px;background:linear-gradient(135deg,#4f8ef7,#7c3aed);border:none;color:white;cursor:pointer;font-size:12px;font-family:Inter,sans-serif;flex-shrink:0;">Save</button>
+            <button id="displayNameSaveBtn" class="dn-save-btn" onclick="saveDisplayName()" style="padding:8px 16px;border-radius:999px;background:#4f8ef7;border:none;color:white;cursor:pointer;font-size:12px;font-family:Inter,sans-serif;flex-shrink:0;">Save</button>
           </div>
         </div>
         ${(() => {
@@ -1136,7 +1136,7 @@ async function renderUsageSection(isManualRefresh) {
           <span class="usage-section-stat" style="color:#4ade80;">${t('chat', 'referralBonusActive')}</span>
         </div>
         <div class="usage-bar-track">
-          <div class="usage-bar-fill" style="width:${bonusPercent}%;background:linear-gradient(90deg,#a78bfa,#7c3aed);"></div>
+          <div class="usage-bar-fill" style="width:${bonusPercent}%;background:linear-gradient(90deg,#a9c9fb,#4f8ef7);"></div>
         </div>
         <div class="usage-section-sub">${t('chat', 'referralBonusSub')}</div>
       </div>

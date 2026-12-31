@@ -13,7 +13,7 @@
 .grid-btn.current { border-color: #4f8ef7; background: #4f8ef720; color: #4f8ef7; }
 .grid-btn.answered { background: #4f8ef7; border-color: #4f8ef7; color: white; }
 .grid-btn.marked { background: #f9731620; border-color: #f97316; color: #f97316; }
-.grid-btn.answered.marked { background: #a855f7; border-color: #a855f7; color: white; }
+.grid-btn.answered.marked { background: #64748b; border-color: #64748b; color: white; }
 
 .legend { padding: 12px 16px; border-top: 1px solid #1e1e1e; display: flex; flex-wrap: wrap; gap: 8px; flex-shrink: 0; }
 .legend-item { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #666; }

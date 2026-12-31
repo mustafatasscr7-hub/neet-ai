@@ -15,10 +15,13 @@
   <link rel="stylesheet" href="./settings.css">
   <link rel="stylesheet" href="./test-navigator.css">
   <link rel="stylesheet" href="./question-images.css">
-  <script src="./question-images.js"></script>
+  <!-- defer: no inline script on this page touches katex/question-images.js's globals at parse
+       time -- every real use (checkForResumableMockTest(), loadSavedMocks(), etc.) is inside an
+       async function gated on a Supabase round trip or a confirm-modal/button click first. -->
+  <script src="./question-images.js" defer></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
-  <script src="./math-format.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" defer></script>
+  <script src="./math-format.js" defer></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: 'Inter', sans-serif; background: #0d0d0d; color: #ececec; height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; user-select: none; -webkit-user-select: none; }
@@ -145,7 +148,7 @@
     .choose-test-title { color: #ececec; }
     .choose-test-meta { color: #999; }
     .ctc-blue { --color: #4f8ef7; }
-    .ctc-purple { --color: #8b5cf6; }
+    .ctc-slate { --color: #64748b; }
     body.light-mode .choose-test-card { background: #ffffff !important; border-color: #e3e3ea !important; box-shadow: 0 1px 3px rgba(0,0,0,0.04) !important; }
     body.light-mode .choose-test-card:hover { border-color: var(--color) !important; background: #fafafc !important; }
     body.light-mode .choose-test-title { color: #0d0d0d !important; }
@@ -207,7 +210,7 @@
     body.light-mode .grid-btn.current { border-color: #4f8ef7 !important; background: #4f8ef71a !important; color: #4f8ef7 !important; }
     body.light-mode .grid-btn.answered { background: #4f8ef7 !important; border-color: #4f8ef7 !important; color: #ffffff !important; }
     body.light-mode .grid-btn.marked { background: #f9731618 !important; border-color: #f97316 !important; color: #f97316 !important; }
-    body.light-mode .grid-btn.answered.marked { background: #a855f7 !important; border-color: #a855f7 !important; color: #ffffff !important; }
+    body.light-mode .grid-btn.answered.marked { background: #64748b !important; border-color: #64748b !important; color: #ffffff !important; }
 
     body.light-mode .legend { border-color: #e3e3ea !important; }
     body.light-mode .legend-item { color: #55555f !important; }
@@ -284,7 +287,7 @@
         <div class="logo-icon">
           <img src="assets/logo.svg" alt="NEET-AI" width="24" height="24" />
         </div>
-        <button onclick="toggleSidebar()" style="background:transparent;border:none;color:#666;cursor:pointer;padding:4px;border-radius:6px;display:flex;align-items:center;">
+        <button onclick="toggleSidebar()" aria-label="Open or close sidebar" data-i18n-aria-label="common.openCloseSidebar" title="Open or close sidebar" data-i18n-title="common.openCloseSidebar" style="background:transparent;border:none;color:#666;cursor:pointer;padding:4px;border-radius:6px;display:flex;align-items:center;">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
         </button>
       </div>
@@ -416,7 +419,7 @@
             <div class="choose-test-title" style="font-size:clamp(16px, 4vw, 18px);font-weight:800;margin-bottom:6px;" data-i18n="mocktest.fullMockTest">Full Mock Test</div>
             <div class="choose-test-meta" style="font-size:12.5px;font-weight:400;" data-i18n="mocktest.fullMockMeta">180 Qs · 3h 20m · Max 720 marks</div>
           </button>
-          <button class="choose-test-card ctc-purple" onclick="window.location.href='./personalised-test.html'">
+          <button class="choose-test-card ctc-slate" onclick="window.location.href='./personalised-test.html'">
             <div class="choose-test-title" style="font-size:clamp(16px, 4vw, 18px);font-weight:800;margin-bottom:6px;" data-i18n="mocktest.personalisedTest">Personalised Test</div>
             <div class="choose-test-meta" style="font-size:12.5px;font-weight:400;" data-i18n="mocktest.personalisedMeta">Pick subject, chapter & count</div>
           </button>
@@ -463,7 +466,7 @@
       <div class="legend">
         <div class="legend-item"><div class="legend-dot" style="background:#4f8ef7;"></div> <span data-i18n="mocktest.answered">Answered</span></div>
         <div class="legend-item"><div class="legend-dot" style="background:#f97316;border:1px solid #f97316;"></div> <span data-i18n="mocktest.marked">Marked</span></div>
-        <div class="legend-item"><div class="legend-dot" style="background:#a855f7;"></div> <span data-i18n="mocktest.markedAns">Marked+Ans</span></div>
+        <div class="legend-item"><div class="legend-dot" style="background:#64748b;"></div> <span data-i18n="mocktest.markedAns">Marked+Ans</span></div>
         <div class="legend-item"><div class="legend-dot" style="background:#1a1a1a;border:1px solid #2a2a2a;"></div> <span data-i18n="mocktest.notVisited">Not visited</span></div>
       </div>
       <div class="stats-bar">
@@ -495,6 +498,23 @@
     const SUPABASE_KEY = 'sb_publishable_MhYQksUcHaJur_Yzf5Dj2w_GNPUisxB';
     const { createClient } = supabase;
     const client = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+    // Mirrors server.py's is_renderable_mcq -- kept identical here and in pyqbank.html (the
+    // canonical copy), personalised-test.html, savedquestions.html and chat.html. Last line of
+    // defence: the server already filters a broken MCQ (an approved MCQ row with a blank option
+    // and no diagram for it either) out of every student-facing response, but a question that
+    // still somehow reaches this page -- including an older locally-saved in-progress attempt
+    // from before this filter existed -- must never be rendered with an empty option box.
+    function isRenderableMcq(q) {
+      const qtype = String(q.question_type || 'mcq').trim().toLowerCase();
+      if (qtype !== 'mcq') return true;
+      for (const opt of ['a', 'b', 'c', 'd']) {
+        const text = String(q['option_' + opt] || '').trim();
+        const diagram = String(q['option_' + opt + '_diagram_url'] || '').trim();
+        if (!text && !diagram) return false;
+      }
+      return true;
+    }
 
     let questions = [];
     let currentIndex = 0;
@@ -693,7 +713,11 @@
         const data = await res.json();
         if (res.status === 429) throw new Error(t('mocktest', 'tooManyStarts'));
         if (!res.ok || !data.questions) throw new Error(data.detail || 'Failed to load questions');
-        questions = data.questions;
+        // answers/marked are still empty at this point (a fresh start), so filtering here can
+        // never misalign an index against previously-recorded state the way it could in
+        // resumeMockTestFromStorage above (a resumed attempt's answers/marked are keyed to its
+        // original, unfiltered positions) -- left alone there deliberately for that reason.
+        questions = data.questions.filter(isRenderableMcq);
         currentAttemptId = data.attempt_id;
         pendingSaves = new Set();
         savedQuestions = new Set();
@@ -1253,12 +1277,12 @@ function formatQuestionTextInner(text) {
         <div class="question-meta"><span>${q.subject || ''} • ${q.year || ''}</span>${metaActionsHtml(q.difficulty, q.id)}</div>
         <div class="question-number">${t('mocktest','questionOf').replace('{i}', localizeNum(index + 1)).replace('{n}', localizeNum(questions.length))}</div>
        <div class="question-text">${formatQuestionText(q.question)}</div>
-      ${q.diagram_url ? `<img class="q-img" src="${q.diagram_url}" style="border-radius:8px;margin:12px 0;border:1px solid #2a2a2a;">` : ''}
+      ${q.diagram_url ? `<img class="q-img" src="${q.diagram_url}" alt="${t('common','stemDiagramAlt')}" data-i18n-alt="common.stemDiagramAlt" style="border-radius:8px;margin:12px 0;border:1px solid #2a2a2a;">` : ''}
         <div class="options" id="optionsContainer">
        ${['a','b','c','d'].map(opt => (q['option_' + opt] || q['option_' + opt + '_diagram_url']) ? `
             <div class="option ${selectedAnswer === opt ? 'selected' : ''}" onclick="selectAnswer('${opt}')">
               <div class="option-label">${opt.toUpperCase()}</div>
-              <div class="option-content">${renderMathInText(q['option_' + opt])}${q['option_' + opt + '_diagram_url'] ? `<img class="q-opt-img" src="${q['option_' + opt + '_diagram_url']}" style="border-radius:6px;${q['option_' + opt] ? 'margin-top:8px;' : ''}border:1px solid #2a2a2a;">` : ''}</div>
+              <div class="option-content">${renderMathInText(q['option_' + opt])}${q['option_' + opt + '_diagram_url'] ? `<img class="q-opt-img" src="${q['option_' + opt + '_diagram_url']}" alt="${t('common','optionDiagramAlt').replace('{letter}', opt.toUpperCase())}" style="border-radius:6px;${q['option_' + opt] ? 'margin-top:8px;' : ''}border:1px solid #2a2a2a;">` : ''}</div>
             </div>
           ` : '').join('')}
         </div>
@@ -1400,6 +1424,7 @@ async function saveQuestionFromMock(index) {
             source: 'Mock Test'
           });
         }
+        invalidateContextCache(session.access_token);
       } catch (e) {
         console.log('Saved-question flush error:', e);
       }
@@ -1526,6 +1551,7 @@ async function saveQuestionFromMock(index) {
             source: 'Mistake Journal'
           }, { onConflict: 'user_id,question_id' });
         }
+        if (wrongQuestions.length) invalidateContextCache(session.access_token);
       } catch(e) {
         console.log('Mistake save error:', e);
       }

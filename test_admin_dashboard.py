@@ -87,12 +87,34 @@ SPEND_SUMMARY = {
     "daily": [{"date": "2026-10-01", "cost": 0.001, "input_tokens": 10, "output_tokens": 5, "cache_hit_tokens": 1, "calls": 1}],
 }
 BY_PROVIDER_ROWS = [
+    # Mix of ok, failed (status='failed:TimeoutError'/'failed:RateLimitError') and fallback rows
+    # as admin_spend_by_provider in admin_dashboard_stats.sql would actually emit: deepseek-flash
+    # had 2 failed attempts out of 32 total (2/32 = 6.25% -> rounds to 6.3, red); qwen-flash is
+    # the fallback provider here and had none (0/10 = 0.0%, neutral); gemini-3.5-flash-lite has
+    # ZERO successful calls in range, only failures (fail-only row from the SQL's full outer
+    # join -- calls=0, failed=3, rate=100%).
     {"provider": "deepseek-flash", "calls": 30, "input_tokens": 1500, "output_tokens": 700, "cache_hit_tokens": 100,
-     "cost": 0.12, "peak_count": 5, "output_capped_count": 1},
+     "cost": 0.12, "peak_count": 5, "output_capped_count": 1,
+     "failed": 2, "failure_rate": 6.3, "last_failure_at": "2026-12-30T10:15:00+00:00", "last_failure_type": "TimeoutError"},
     {"provider": "qwen-flash", "calls": 10, "input_tokens": 500, "output_tokens": 300, "cache_hit_tokens": 100,
-     "cost": 0.08, "peak_count": 10, "output_capped_count": 0},
+     "cost": 0.08, "peak_count": 10, "output_capped_count": 0,
+     "failed": 0, "failure_rate": 0.0, "last_failure_at": None, "last_failure_type": None},
+    {"provider": "gemini-3.5-flash-lite", "calls": 0, "input_tokens": 0, "output_tokens": 0, "cache_hit_tokens": 0,
+     "cost": 0, "peak_count": 0, "output_capped_count": 0,
+     "failed": 3, "failure_rate": 100.0, "last_failure_at": "2026-12-30T11:00:00+00:00", "last_failure_type": "RateLimitError"},
 ]
-BY_ENDPOINT_ROWS = [{"endpoint": "/chat", "calls": 35, "input_tokens": 1800, "output_tokens": 900, "cost": 0.18}]
+# Same shape, pre-migration: the status column doesn't exist yet, so admin_dashboard_stats.sql's
+# own undefined_column fallback returns these 4 fields as null -- never 0, which would silently
+# misrepresent "zero failures" as a known fact rather than "unknown".
+BY_PROVIDER_ROWS_NO_STATUS_COLUMN = [
+    {"provider": "deepseek-flash", "calls": 32, "input_tokens": 1500, "output_tokens": 700, "cache_hit_tokens": 100,
+     "cost": 0.12, "peak_count": 5, "output_capped_count": 1,
+     "failed": None, "failure_rate": None, "last_failure_at": None, "last_failure_type": None},
+]
+BY_ENDPOINT_ROWS = [
+    {"endpoint": "/chat", "calls": 35, "input_tokens": 1800, "output_tokens": 900, "cost": 0.18,
+     "failed": 1, "failure_rate": 2.8, "last_failure_at": "2026-12-30T09:00:00+00:00", "last_failure_type": "APIError"},
+]
 USER_STATS = {"total_users": 9, "plan_free": 0, "plan_pro": 5, "plan_max": 4, "new_today": 1, "new_7d": 3,
               "new_per_day": [{"date": "2026-10-30", "count": 1}]}
 ACTIVE_COUNTS = {"last_24h": 3, "last_7d": 7}
@@ -171,17 +193,63 @@ def test_by_provider_and_endpoint():
     tc, _ = setup(full_rpc_responses())
     for rng in ("today", "7d", "30d"):
         res = tc.get(f"/admin/dashboard/by-provider?range={rng}", headers={"X-Admin-Key": ADMIN_KEY})
-        check(f"by-provider range={rng} -> 200 with rows", res.status_code == 200 and len(res.json()["rows"]) == 2)
+        check(f"by-provider range={rng} -> 200 with rows", res.status_code == 200 and len(res.json()["rows"]) == 3)
     res = tc.get("/admin/dashboard/by-provider?range=bogus", headers={"X-Admin-Key": ADMIN_KEY})
     check("invalid range -> 400", res.status_code == 400, res.status_code)
 
     res = tc.get("/admin/dashboard/by-endpoint?range=30d", headers={"X-Admin-Key": ADMIN_KEY})
     check("by-endpoint -> 200 with rows", res.status_code == 200 and res.json()["rows"][0]["endpoint"] == "/chat")
 
-    # Zero rows (empty table) must render as an empty list, not an error.
-    tc2, _ = setup({**full_rpc_responses(), "admin_spend_by_provider": (200, [])})
+    # Zero rows (empty table / a time range with no attempts at all) must render as an empty
+    # list, not an error, for both groupings.
+    tc2, _ = setup({**full_rpc_responses(), "admin_spend_by_provider": (200, []), "admin_spend_by_endpoint": (200, [])})
     res = tc2.get("/admin/dashboard/by-provider?range=30d", headers={"X-Admin-Key": ADMIN_KEY})
     check("zero provider rows -> available true, empty list", res.json() == {"available": True, "rows": []})
+    res = tc2.get("/admin/dashboard/by-endpoint?range=30d", headers={"X-Admin-Key": ADMIN_KEY})
+    check("zero endpoint rows -> available true, empty list", res.json() == {"available": True, "rows": []})
+
+
+def test_failed_call_fields_mix_of_ok_failed_fallback():
+    print("\n# by-provider/by-endpoint: failed/failure_rate/last_failure_at/last_failure_type passthrough")
+    tc, _ = setup(full_rpc_responses())
+    rows = {r["provider"]: r for r in tc.get("/admin/dashboard/by-provider?range=30d", headers={"X-Admin-Key": ADMIN_KEY}).json()["rows"]}
+
+    ok_only = rows["qwen-flash"]  # the fallback provider in this fixture, zero failures
+    check("fallback provider with zero failures: failed=0, not null", ok_only["failed"] == 0)
+    check("zero failures -> failure_rate 0.0, not null (there WERE attempts, just none failed)",
+          ok_only["failure_rate"] == 0.0)
+    check("no failure ever -> last_failure_at is null", ok_only["last_failure_at"] is None)
+
+    mixed = rows["deepseek-flash"]  # some ok, some failed
+    check("mixed provider: calls unaffected by the new fields", mixed["calls"] == 30)
+    check("mixed provider: cost unaffected by the new fields", mixed["cost"] == 0.12)
+    check("mixed provider: failed count passed through", mixed["failed"] == 2)
+    check("mixed provider: failure_rate passed through", mixed["failure_rate"] == 6.3)
+    check("mixed provider: last_failure_type passed through", mixed["last_failure_type"] == "TimeoutError")
+
+    fail_only = rows["gemini-3.5-flash-lite"]  # never once succeeded in range -- a real outage
+    check("a provider with ZERO successful calls still appears in the table (full outer join)",
+          "gemini-3.5-flash-lite" in rows)
+    check("100%-failing provider: calls stays 0 (not inflated by the failed rows)", fail_only["calls"] == 0)
+    check("100%-failing provider: cost stays 0 (failed rows are always logged at $0)", fail_only["cost"] == 0)
+    check("100%-failing provider: failure_rate is 100", fail_only["failure_rate"] == 100.0)
+
+    ep_rows = tc.get("/admin/dashboard/by-endpoint?range=30d", headers={"X-Admin-Key": ADMIN_KEY}).json()["rows"]
+    check("by-endpoint row also carries the 4 new fields", {"failed", "failure_rate", "last_failure_at", "last_failure_type"} <= set(ep_rows[0].keys()))
+    check("by-endpoint failed count passed through", ep_rows[0]["failed"] == 1)
+
+
+def test_failed_call_fields_missing_status_column():
+    print("\n# by-provider: status column not migrated yet -> admin_dashboard_stats.sql's own fallback (nulls, not zeros)")
+    tc, _ = setup({**full_rpc_responses(), "admin_spend_by_provider": (200, BY_PROVIDER_ROWS_NO_STATUS_COLUMN)})
+    res = tc.get("/admin/dashboard/by-provider?range=30d", headers={"X-Admin-Key": ADMIN_KEY})
+    check("never a 500 even though the SQL-side column is missing", res.status_code == 200, res.status_code)
+    row = res.json()["rows"][0]
+    check("calls/cost still reported normally", row["calls"] == 32 and row["cost"] == 0.12)
+    check("failed is null, not 0 or missing -- 'unknown' must not be shown as 'zero failures'", row["failed"] is None)
+    check("failure_rate is null", row["failure_rate"] is None)
+    check("last_failure_at is null", row["last_failure_at"] is None)
+    check("last_failure_type is null", row["last_failure_type"] is None)
 
 
 def test_users_partial_availability():
@@ -243,6 +311,8 @@ def main():
     test_spend()
     test_spend_missing_function()
     test_by_provider_and_endpoint()
+    test_failed_call_fields_mix_of_ok_failed_fallback()
+    test_failed_call_fields_missing_status_column()
     test_users_partial_availability()
     test_top_users_masking_and_no_pii()
     test_near_cap_uses_live_python_constants()

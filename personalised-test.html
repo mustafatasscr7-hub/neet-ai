@@ -14,9 +14,12 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
   <link rel="stylesheet" href="./test-navigator.css">
   <link rel="stylesheet" href="./question-images.css">
-  <script src="./question-images.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
-  <script src="./math-format.js"></script>
+  <!-- defer: no inline script on this page touches katex/question-images.js's globals at parse
+       time -- every real use (loadSubjectCatalog(), loadSuggestedChapters(), etc.) is inside an
+       async function gated on a Supabase round trip or a Generate/Start click first. -->
+  <script src="./question-images.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" defer></script>
+  <script src="./math-format.js" defer></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: 'Inter', sans-serif; background: #0d0d0d; color: #ececec; overflow-x: hidden; user-select: none; -webkit-user-select: none; }
@@ -448,7 +451,7 @@
     body.light-mode .grid-btn.current { border-color: #4f8ef7 !important; background: #4f8ef71a !important; color: #4f8ef7 !important; }
     body.light-mode .grid-btn.answered { background: #4f8ef7 !important; border-color: #4f8ef7 !important; color: #ffffff !important; }
     body.light-mode .grid-btn.marked { background: #f9731618 !important; border-color: #f97316 !important; color: #f97316 !important; }
-    body.light-mode .grid-btn.answered.marked { background: #a855f7 !important; border-color: #a855f7 !important; color: #ffffff !important; }
+    body.light-mode .grid-btn.answered.marked { background: #64748b !important; border-color: #64748b !important; color: #ffffff !important; }
 
     body.light-mode .legend { border-color: #e3e3ea !important; }
     body.light-mode .legend-item { color: #55555f !important; }
@@ -680,7 +683,7 @@
         <div class="legend">
           <div class="legend-item"><div class="legend-dot" style="background:#4f8ef7;"></div> <span data-i18n="mocktest.answered">Answered</span></div>
           <div class="legend-item"><div class="legend-dot" style="background:#f97316;border:1px solid #f97316;"></div> <span data-i18n="mocktest.marked">Marked</span></div>
-          <div class="legend-item"><div class="legend-dot" style="background:#a855f7;"></div> <span data-i18n="mocktest.markedAns">Marked+Ans</span></div>
+          <div class="legend-item"><div class="legend-dot" style="background:#64748b;"></div> <span data-i18n="mocktest.markedAns">Marked+Ans</span></div>
           <div class="legend-item"><div class="legend-dot" style="background:#1a1a1a;border:1px solid #2a2a2a;"></div> <span data-i18n="mocktest.notVisited">Not visited</span></div>
         </div>
         <div class="stats-bar">
@@ -753,6 +756,22 @@
     const SUPABASE_KEY = 'sb_publishable_MhYQksUcHaJur_Yzf5Dj2w_GNPUisxB';
     const { createClient } = supabase;
     const client = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+    // Mirrors server.py's is_renderable_mcq -- kept identical here and in pyqbank.html (the
+    // canonical copy), mocktest.html, savedquestions.html and chat.html. Last line of defence:
+    // the server already filters a broken MCQ (an approved MCQ row with a blank option and no
+    // diagram for it either) out of every student-facing response, but a question that still
+    // somehow reaches this page must never be rendered with an empty option box.
+    function isRenderableMcq(q) {
+      const qtype = String(q.question_type || 'mcq').trim().toLowerCase();
+      if (qtype !== 'mcq') return true;
+      for (const opt of ['a', 'b', 'c', 'd']) {
+        const text = String(q['option_' + opt] || '').trim();
+        const diagram = String(q['option_' + opt + '_diagram_url'] || '').trim();
+        if (!text && !diagram) return false;
+      }
+      return true;
+    }
 
     // ---------- Setup state ----------
     let selectedSubject = null;
@@ -883,7 +902,7 @@
           showSetupError('Could not load this test. Try another one.');
           return;
         }
-        questions = data.questions;
+        questions = data.questions.filter(isRenderableMcq);
         selectedSubject = subject;
         selectedChapters = new Set();
         await ensureDifficulties(questions, 'pyq');
@@ -1366,7 +1385,7 @@
           return;
         }
 
-        questions = data.questions;
+        questions = data.questions.filter(isRenderableMcq);
         await ensureDifficulties(questions, 'pyq');
 
         if (data.available < data.requested) {
@@ -1960,12 +1979,12 @@
         <div class="question-meta"><span>${subjectName(q.subject) || ''}${q.chapter ? ' • ' + escapeHtml(chapterName(q.chapter)) : ''}</span>${metaActionsHtml(q.difficulty, q.id)}</div>
         <div class="question-number">${t('mocktest','questionOf').replace('{i}', localizeNum(index + 1)).replace('{n}', localizeNum(questions.length))}</div>
         <div class="question-text">${formatQuestionText(q.question)}</div>
-        ${q.diagram_url ? `<img class="q-img" src="${q.diagram_url}" style="border-radius:8px;margin:12px 0;border:1px solid #2a2a2a;">` : ''}
+        ${q.diagram_url ? `<img class="q-img" src="${q.diagram_url}" alt="${t('common','stemDiagramAlt')}" data-i18n-alt="common.stemDiagramAlt" style="border-radius:8px;margin:12px 0;border:1px solid #2a2a2a;">` : ''}
         <div class="options" id="optionsContainer">
           ${['a','b','c','d'].map(opt => (q['option_' + opt] || q['option_' + opt + '_diagram_url']) ? `
             <div class="option ${selectedAnswer === opt ? 'selected' : ''}" onclick="selectAnswer('${opt}')">
               <div class="option-label">${opt.toUpperCase()}</div>
-              <div class="option-content">${renderMathInText(q['option_' + opt])}${q['option_' + opt + '_diagram_url'] ? `<img class="q-opt-img" src="${q['option_' + opt + '_diagram_url']}" style="border-radius:6px;${q['option_' + opt] ? 'margin-top:8px;' : ''}border:1px solid #2a2a2a;">` : ''}</div>
+              <div class="option-content">${renderMathInText(q['option_' + opt])}${q['option_' + opt + '_diagram_url'] ? `<img class="q-opt-img" src="${q['option_' + opt + '_diagram_url']}" alt="${t('common','optionDiagramAlt').replace('{letter}', opt.toUpperCase())}" style="border-radius:6px;${q['option_' + opt] ? 'margin-top:8px;' : ''}border:1px solid #2a2a2a;">` : ''}</div>
             </div>
           ` : '').join('')}
         </div>
@@ -2068,6 +2087,7 @@
             source: 'Personalised Test'
           });
         }
+        invalidateContextCache(session.access_token);
       } catch (e) {
         console.log('Saved-question flush error:', e);
       }
@@ -2185,6 +2205,7 @@
             source: 'Mistake Journal'
           }, { onConflict: 'user_id,question_id' });
         }
+        if (wrongQuestions.length) invalidateContextCache(session.access_token);
       } catch (e) {
         console.log('Mistake save error:', e);
       }
@@ -2266,7 +2287,7 @@
           let cls = 'q-option';
           if (opt === correctAns) cls += ' correct-ans';
           if (opt === userAns && opt !== correctAns) cls += ' wrong-ans';
-          const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-diagram-img q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}">` : '';
+          const optImg = q['option_' + opt + '_diagram_url'] ? `<img class="q-diagram-img q-opt-img" src="${escapeHtml(q['option_' + opt + '_diagram_url'])}" alt="${escapeHtml(t('common','optionDiagramAlt').replace('{letter}', opt.toUpperCase()))}">` : '';
           return `<div class="${cls}">${opt.toUpperCase()}) ${renderMathInText(q['option_' + opt])}${optImg}</div>`;
         }).join('');
 
@@ -2280,7 +2301,7 @@
             ${metaActionsHtml(q.difficulty, q.id)}
           </div>
           <div class="q-text">${applySpecialFormattingOnly_ML(q.question)}</div>
-          ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${escapeHtml(q.diagram_url)}">` : ''}
+          ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${escapeHtml(q.diagram_url)}" alt="${escapeHtml(t('common','stemDiagramAlt'))}" data-i18n-alt="common.stemDiagramAlt">` : ''}
           <div class="q-options">${opts}</div>
           ${q.userAnswer ? `<div style="font-size:11px;color:#555;margin-bottom:8px;">${t('mockresults','yourAnswer')} ${q.userAnswer?.toUpperCase()}</div>` : ''}
           <button id="review-save-${i}" class="save-question-btn" onclick="saveFromReview(${i}, '${filter}')">${t('mockresults','saveQuestion')}</button>
@@ -2314,6 +2335,7 @@
         source: 'Personalised Test Results'
       });
       if (error) { alert('Failed to save.'); return; }
+      invalidateContextCache(session.access_token);
       const btn = document.getElementById('review-save-' + i);
       if (btn) { btn.textContent = 'Saved'; btn.style.borderColor = '#4ade80'; btn.style.color = '#4ade80'; btn.disabled = true; }
     }
