@@ -3812,6 +3812,30 @@ let selectedImages = [];
       return t('chat', 'fileLimitNoticeSize').replace('{size}', localizeNum(maxMb));
     }
 
+    // ---------------- /chat 413 message ----------------
+    // Picks the one friendly, translated message for a /chat 413 that isn't the PDF-plan-limit
+    // case (streamAIResponse handles that one separately, via pdfLimitNoticeLine above, since it
+    // also has to undo the optimistic user row). Distinguished by which fields the backend's own
+    // detail object actually carries -- see server.py's validate_doubt_length/validate_pdf_limits
+    // (the "unreadable" branch)/validate_image_limits/_send_413, each of which raises this same
+    // status with a different detail shape. Checked in this order since request_too_large and the
+    // PDF-plan-limit case both carry max_mb.
+    function chat413ErrorMessage(detail) {
+      detail = detail || {};
+      if (detail.max_chars !== undefined) {
+        return t('chat', 'doubtTooLong')
+          .replace('{length}', localizeNum(detail.length ?? ''))
+          .replace('{max}', localizeNum(detail.max_chars ?? ''));
+      }
+      // detail.message is the server's own (English-only) text -- shown directly here once, but
+      // never translated for a Hindi-language student. A dedicated, translated key instead, same
+      // as every other case here.
+      if (detail.unreadable) return t('chat', 'pdfUnreadable');
+      if (detail.max_images !== undefined) return t('chat', 'imageLimitReached').replace('{max}', localizeNum(detail.max_images ?? ''));
+      if (detail.request_too_large) return t('chat', 'fileTooLarge').replace('{size}', localizeNum(detail.max_file_mb ?? detail.max_mb ?? ''));
+      return t('chat', 'genericErrorRetry');
+    }
+
     // Short, specific reason line for the error chip (see kickOffPdfUpload/buildPdfCardEl) --
     // same "always exactly one reason, named plainly" spirit as pdfLimitNoticeLine just above.
     // 'network' is the one reason common enough to deserve its own localized string (a dropped
@@ -12244,30 +12268,7 @@ function plainTextFromMarkdown(text) {
               if (!retryTarget) revertOptimisticUserMessage(aiIndex - 1, options.pendingRevertText);
               showFileLimitNotice([pdfLimitNoticeLine(!!detail.exceeds_size, !!detail.exceeds_pages, detail.max_mb, detail.max_pages)]);
             } else {
-              // The remaining things that can still share this status code, distinguished by
-              // which fields the backend's own detail object actually carries (checked in this
-              // order since request_too_large and the PDF-plan-limit case above both carry
-              // max_mb):
-              //   1. a too-long doubt (max_chars)
-              //   2. a corrupted/password-protected PDF fitz couldn't even open (unreadable) --
-              //      previously fell through to the plan-limit case and showed a garbled
-              //      "exceeds your plan's limit ( MB /  pages)" instead of the real reason
-              //   3. the raw request-body cap itself, hit before any plan check ever ran
-              //      (request_too_large) -- previously the same garbled message as above, since a
-              //      bare string detail has no .max_mb/.max_pages to read
-              let msg;
-              if (detail.max_chars !== undefined) {
-                msg = t('chat', 'doubtTooLong')
-                  .replace('{length}', localizeNum(detail.length ?? ''))
-                  .replace('{max}', localizeNum(detail.max_chars ?? ''));
-              } else if (detail.unreadable) {
-                msg = detail.message || t('chat', 'genericErrorRetry');
-              } else if (detail.request_too_large) {
-                msg = t('chat', 'fileTooLarge').replace('{size}', localizeNum(detail.max_file_mb ?? detail.max_mb ?? ''));
-              } else {
-                msg = t('chat', 'genericErrorRetry');
-              }
-              showErrorBubble(msg, aiIndex, retryTarget);
+              showErrorBubble(chat413ErrorMessage(detail), aiIndex, retryTarget);
             }
           } else {
             showErrorBubble(t('chat', 'genericErrorRetry'), aiIndex, retryTarget);
@@ -13627,6 +13628,16 @@ function plainTextFromMarkdown(text) {
     let shareListLastFetchedAt = 0;
     let shareListFetchPromise = null;
     const SHARE_CACHE_REFRESH_MIN_MS = 8000; // collapses hover+focus+chat-switch firing close together into one request
+    // Set on a failed GET /shares (a 429 above all, but any non-ok status) -- blocks the next
+    // attempt until this time, growing on repeated failures and reset on the next success. Fixes
+    // a real incident (Sentry: one account hit /shares' 429 nineteen times over ~13 minutes):
+    // shareListLastFetchedAt above only ever moves on SUCCESS, so a failure before the first
+    // success left shareListEverLoaded false forever, and the "already fresh enough" throttle
+    // (which only applies once shareListEverLoaded is true) never engaged -- every hover/focus/
+    // chat-switch in between kept firing a brand new request with no backoff at all.
+    let shareListRetryNotBeforeMs = 0;
+    let shareListBackoffMs = 0;
+    const SHARE_LIST_MAX_BACKOFF_MS = 5 * 60 * 1000;
 
     function getShareCacheEntry(chatId) {
       return chatId ? shareStatusCache.get(chatId) || null : null;
@@ -13657,23 +13668,43 @@ function plainTextFromMarkdown(text) {
       shareListLastFetchedAt = Date.now();
     }
 
-    // Deduplicated and throttled: concurrent callers (hover, focus, a chat switch, all firing
-    // close together) share one in-flight request, and a request that just succeeded is good
-    // enough for SHARE_CACHE_REFRESH_MIN_MS rather than firing another immediately. The very
-    // first call always goes through regardless of `force` -- shareListEverLoaded is false then,
-    // which is exactly the one case nothing has ever been fetched to be "fresh enough" yet.
+    // Deduplicated, throttled, and backed off on failure: concurrent callers (hover, focus, a
+    // chat switch, all firing close together) share one in-flight request; a request that just
+    // succeeded is good enough for SHARE_CACHE_REFRESH_MIN_MS rather than firing another
+    // immediately; and a request that just FAILED (a 429 above all) is never retried before
+    // shareListRetryNotBeforeMs, not even by `force` -- a server-imposed backoff must win over
+    // "but this caller really wants fresh data right now". The very first call always goes
+    // through regardless of `force` -- shareListEverLoaded is false then, which is exactly the
+    // one case nothing has ever been fetched to be "fresh enough" yet.
     async function refreshShareList(force) {
       if (shareListFetchPromise) return shareListFetchPromise;
+      if (Date.now() < shareListRetryNotBeforeMs) return;
       if (!force && shareListEverLoaded && Date.now() - shareListLastFetchedAt < SHARE_CACHE_REFRESH_MIN_MS) return;
       const { data: { session } } = await client.auth.getSession();
       if (!session) return;
       shareListFetchPromise = (async () => {
         try {
           const res = await fetch(`${API_BASE}/shares`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
-          if (!res.ok) return;
+          if (!res.ok) {
+            // Honor Retry-After if the server ever sends one; otherwise back off on our own,
+            // doubling on each consecutive failure (capped) so repeated 429s can't turn into a
+            // tight retry loop even under sustained hover/focus/chat-switch activity.
+            const retryAfterSec = parseInt(res.headers.get('Retry-After') || '', 10);
+            shareListBackoffMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? retryAfterSec * 1000
+              : Math.min(Math.max(shareListBackoffMs * 2, SHARE_CACHE_REFRESH_MIN_MS * 2), SHARE_LIST_MAX_BACKOFF_MS);
+            shareListRetryNotBeforeMs = Date.now() + shareListBackoffMs;
+            return;
+          }
           const data = await res.json().catch(() => ({}));
           applyShareListToCache(data.shares || []);
-        } catch (e) { if (window.__sentryCaptureHandled) window.__sentryCaptureHandled(e, 'share_list'); /* best effort -- the cache just stays whatever it already was */ }
+          shareListBackoffMs = 0;
+          shareListRetryNotBeforeMs = 0;
+        } catch (e) {
+          shareListBackoffMs = Math.min(Math.max(shareListBackoffMs * 2, SHARE_CACHE_REFRESH_MIN_MS * 2), SHARE_LIST_MAX_BACKOFF_MS);
+          shareListRetryNotBeforeMs = Date.now() + shareListBackoffMs;
+          if (window.__sentryCaptureHandled) window.__sentryCaptureHandled(e, 'share_list'); /* best effort -- the cache just stays whatever it already was */
+        }
         finally { shareListFetchPromise = null; }
       })();
       return shareListFetchPromise;
@@ -15942,9 +15973,16 @@ function plainTextFromMarkdown(text) {
       if (!session) return;
       try {
         const res = await fetch(`${API_BASE}/shares`, { headers: { 'Authorization': `Bearer ${session.access_token}` } });
+        if (document.getElementById('sharedLinksContainer') !== container) return; // settings tab changed mid-fetch
+        if (!res.ok) {
+          // A failed load (a 429 above all) used to fall through to "No shared chats yet" --
+          // true-looking but wrong, since it never actually confirmed that. Same friendly,
+          // never-scary wording the Share popover itself already uses for this.
+          container.innerHTML = `<div style="font-size:13px;color:#555;padding:16px 0;">${escapeHtml(shareDialogErrorText(res.status))}</div>`;
+          return;
+        }
         const data = await res.json().catch(() => ({}));
         const shares = data.shares || [];
-        if (document.getElementById('sharedLinksContainer') !== container) return; // settings tab changed mid-fetch
 
         if (shares.length === 0) {
           container.innerHTML = `<div style="font-size:13px;color:#555;padding:16px 0;">No shared chats yet</div>`;

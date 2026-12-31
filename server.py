@@ -71,10 +71,22 @@ load_dotenv()
 # a real 5xx or an unhandled exception is. An event still carries enough (endpoint, stack trace, the
 # tags/context set explicitly by _alert_all_providers_down below) to actually debug from.
 SENTRY_DSN = os.getenv("SENTRY_DSN")
-# Railway sets both for every deploy; both are None for a local run, which is fine (environment
-# then falls back to "production" -- matching the browser side -- and a missing release just means
-# Sentry groups events without a release tag instead of per-commit).
-_SENTRY_ENVIRONMENT = os.getenv("RAILWAY_ENVIRONMENT") or "production"
+
+def _compute_sentry_environment(app_env: "str | None", railway_environment: "str | None") -> str:
+    """APP_ENV first, not RAILWAY_ENVIRONMENT: the latter is Railway's own per-project
+    environment name, which a dedicated staging Railway project/service can still report as
+    "production" if its one (and only) Railway environment was never renamed -- unlike APP_ENV,
+    RAILWAY_ENVIRONMENT is never something this app's own deploy docs ask anyone to set, so it's
+    not a reliable signal for "which of our environments is this". APP_ENV is this app's own
+    explicit flag (already required on the staging deploy for the noindex header and
+    /health/ready's "env" field), so wherever it's set it wins; both unset (a local run, or
+    main's own production deploy, which has never needed APP_ENV at all) falls back to the exact
+    old behavior unchanged. Pulled out as a pure function (real env reads happen once, below)
+    purely so this precedence is unit-testable without needing a subprocess/reimport dance."""
+    return app_env or railway_environment or "production"
+
+# A missing release just means Sentry groups events without a release tag instead of per-commit.
+_SENTRY_ENVIRONMENT = _compute_sentry_environment(os.getenv("APP_ENV"), os.getenv("RAILWAY_ENVIRONMENT"))
 _SENTRY_RELEASE = os.getenv("RAILWAY_GIT_COMMIT_SHA") or None
 
 _SENTRY_REDACT_FIELDS = {"message", "text", "content", "answer", "question", "prompt", "password"}
