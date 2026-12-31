@@ -24267,6 +24267,10 @@ async def report_client_error(request: Request):
 # missing piece as *_available: false instead of a 500). No endpoint here writes anything, changes
 # a rate/cap constant, or returns a full phone/email/name -- admin_top_users_by_cost already masks
 # the phone in SQL.
+#
+# by-provider/by-endpoint rows also carry failed/failure_rate/last_failure_at/last_failure_type
+# (zero-cost "failed:<ExceptionType>" attempts, see log_provider_usage) straight through from the
+# SQL layer -- nothing here computes or reshapes them, so a new field there just appears here.
 ADMIN_DASHBOARD_CACHE_TTL = 60
 _admin_dashboard_cache: dict = {}  # cache key -> (expires_at monotonic seconds, payload)
 
