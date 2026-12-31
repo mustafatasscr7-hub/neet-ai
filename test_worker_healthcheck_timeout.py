@@ -65,8 +65,10 @@ def test_timeout_worker_healthcheck_is_60_on_the_multi_worker_run_call():
           "timeout_worker_healthcheck=30" not in call_text, call_text)
     # graceful shutdown is a different, unrelated timeout on the same call -- confirms the regex
     # above is really anchored on the right call site, not some other uvicorn.run elsewhere.
-    check("timeout_graceful_shutdown is still present and unchanged by this fix",
-          "timeout_graceful_shutdown=25" in call_text, call_text)
+    # Raised separately (2026-12-31) from 25 to 130 -- a media /chat answer can legitimately run
+    # up to 120s on its own, so a deploy's graceful-shutdown window has to be well above that.
+    check("timeout_graceful_shutdown=130 (raised from the old 25, above the 120s media-answer cap)",
+          "timeout_graceful_shutdown=130" in call_text, call_text)
 
 
 if __name__ == "__main__":

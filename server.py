@@ -7924,6 +7924,24 @@ GEMINI_CACHE_STORAGE_RATE_PER_HOUR = 1.00
 # automatically on first use after expiry (see _get_gemini_system_cache), not on a timer.
 GEMINI_CACHE_TTL_SECONDS = 3600
 
+# Real 30-day provider_usage_log numbers (checked 2026-12-31): 9 cache creations
+# (/gemini-cache-storage) cost $0.1063 total -- MORE than double the $0.0473 total cost of the 14
+# actual Gemini /chat answers in that same window that this cache exists to make cheaper. SYSTEM_PROMPT
+# is ~13.7K tokens, so one creation's storage cost (cache_tokens * GEMINI_CACHE_STORAGE_RATE_PER_HOUR *
+# (GEMINI_CACHE_TTL_SECONDS/3600) / 1e6) is ~$0.012, and each reuse within that cache's TTL only saves
+# ~$0.0037 (cache_tokens * (GEMINI_FLASH_LITE_RATE["input"] - GEMINI_CACHED_INPUT_RATE) / 1e6) -- so a
+# single cache needs ~3-4 reuses inside one TTL window just to break even. At 14 calls across 9
+# creations, the real average is under 1 reuse per cache: nowhere close. The image/PDF doubt volume
+# this cache serves is simply too low (and too spread out) for an hourly explicit cache to ever pay for
+# itself -- this isn't a TTL-tuning problem (a shorter TTL creates caches more often for the same low
+# reuse rate; a longer one just multiplies each creation's storage cost by the same factor it saves on
+# creation frequency), so disabled by default. Set GEMINI_SYSTEM_CACHE_ENABLED=true to re-enable if
+# this endpoint's call volume ever grows enough to change that math; see _get_gemini_system_cache,
+# whose None-on-disabled return already degrades to today's exact uncached-system_instruction behavior
+# (the same safe fallback it already uses for a real cache-creation failure), so answer quality/content
+# is identical either way -- only whether the input tokens get the cache-hit discount changes.
+GEMINI_SYSTEM_CACHE_ENABLED = _parse_bool_env(os.getenv("GEMINI_SYSTEM_CACHE_ENABLED"))
+
 def _deepseek_cost(cache_miss_tokens: int, cache_hit_tokens: int, output_tokens: int, is_peak: bool) -> float:
     r = DEEPSEEK_RATES["peak" if is_peak else "off_peak"]
     return (cache_miss_tokens * r["cache_miss"] + cache_hit_tokens * r["cache_hit"] + output_tokens * r["output"]) / 1_000_000
@@ -7976,6 +7994,9 @@ async def _get_gemini_system_cache() -> Optional[str]:
     process never serves a stale cached prompt version" is now explicit and testable rather than
     merely assumed."""
     global _gemini_cache_name, _gemini_cache_hash, _gemini_cache_expire_at
+
+    if not GEMINI_SYSTEM_CACHE_ENABLED:
+        return None
 
     def _still_valid(now: datetime) -> bool:
         return bool(
@@ -8705,6 +8726,10 @@ async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: 
     selected_model = "gemini-3.5-flash-lite"
     print(f"MODEL SELECTED: {selected_model}", flush=True)
     sys.stdout.flush()
+    # Set before the try (not just inside it) so the except below can always safely check it, even
+    # for a failure that happens before the inner try ever starts (cache lookup, building the call
+    # args, or establishing the stream).
+    last_usage = None
     # Gemini is the ONLY provider for an image/PDF doubt -- no DeepSeek/Qwen fallback exists for
     # this request shape (there's no cheaper substitute that can see the attachment), so ANY
     # exception escaping this whole function means every option this request had is exhausted.
@@ -8726,7 +8751,6 @@ async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: 
             )
         gemini_stream = await _with_retry_once(_start_stream)
         full_answer = ""
-        last_usage = None
         capped = False
         try:
             async for chunk in gemini_stream:
@@ -8768,6 +8792,17 @@ async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: 
             if full_answer:
                 asyncio.create_task(log_media_doubt(user_id, ip, doubt_type, media_files, full_answer))
     except Exception as e:
+        # Gemini is the only provider for this request shape (see this function's own docstring),
+        # so unlike _stream_with_peak_fallback there's no separate provider to blame this on --
+        # one row, tagged with whichever exception actually ended the request. Skipped when
+        # last_usage is already set: that means the finally block above already logged a normal
+        # (possibly partial) "ok" row for whatever was actually billed before the failure, and this
+        # would otherwise double-count the same request as a second, zero-cost "call".
+        if last_usage is None:
+            try:
+                asyncio.create_task(log_provider_usage("gemini-3.5-flash-lite", False, 0, 0, 0, "/chat", user_id, status=f"failed:{type(e).__name__}"))
+            except Exception:
+                pass
         await _alert_all_providers_down(f"/chat ({doubt_type})", e, user_id)
         raise
 
@@ -8820,6 +8855,42 @@ async def log_provider_usage(provider: str, peak_window: bool, input_tokens: int
                 sentry_sdk.capture_exception(e)
             except Exception:
                 pass
+
+async def _get_provider_usage_rows_ok_only(params: "dict | list") -> list:
+    """GET against provider_usage_log with the given params (a dict, or a list of (key, value)
+    tuples -- a list is needed wherever the same key must repeat, e.g. two created_at bounds),
+    filtering out any row whose status isn't "ok" (a failed/timed-out/exhausted-fallback attempt
+    -- see log_provider_usage's own status param) before returning. Every reader that counts or
+    matches against provider_usage_log rows (usage_summary's doubt count, _infer_feedback_model's
+    nearest-row match) must go through this rather than the raw endpoint, or a logged failure gets
+    mistaken for a second real doubt/answer. The caller's own "select" entry, if any, must not
+    already mention "status" -- this appends it itself.
+
+    Same "the column may not exist yet" fallback as log_provider_usage's own write path (see its
+    docstring): if status's migration (alter_provider_usage_log_status.sql) hasn't run in this
+    environment yet, retries the exact same request without asking for status at all and treats
+    every row as implicitly "ok" -- the only possibility before that column existed.
+
+    Keeps the caller's own params shape (dict stays a dict, list stays a list) rather than
+    normalizing to one -- a dict-params GET and a list-params GET are both valid httpx calls, and
+    callers/tests that inspect the request they sent shouldn't have to care which this helper
+    happens to prefer internally."""
+    url = f"{SUPABASE_URL}/rest/v1/provider_usage_log"
+    if isinstance(params, dict):
+        select = params.get("select", "")
+        params_with_status = {**params, "select": f"{select},status" if select else "status"}
+    else:
+        params = list(params)
+        if any(k == "select" for k, _ in params):
+            params_with_status = [(k, f"{v},status" if k == "select" else v) for k, v in params]
+        else:
+            params_with_status = params + [("select", "status")]
+    resp = await async_client.get(url, headers=ADMIN_HEADERS, params=params_with_status)
+    if resp.status_code >= 400 and "column" in resp.text:
+        resp = await async_client.get(url, headers=ADMIN_HEADERS, params=params)
+        return resp.json() if resp.status_code == 200 else []
+    rows = resp.json() if resp.status_code == 200 else []
+    return [r for r in rows if isinstance(r, dict) and r.get("status", "ok") == "ok"]
 
 # Output-cap bookkeeping shared by every model helper below. Verification calls (/chat-verify)
 # run under their own deliberately small caps, so hitting one says nothing about the answer the
@@ -9145,6 +9216,34 @@ facts, not filler.
 
 Output ONLY the updated summary text, nothing else -- no preamble, no labels."""
 
+# Real audit finding (2026-12-31): 11 of the last 30 /chat-summary calls hit the old 500-token cap
+# (logged as /chat-summary-truncated). Bumped to 900 -- a real worst-case (several exchanges
+# already folded in, each with its own numbers/formulas) comfortably needs more than 500 but has
+# no reason to need anywhere near ANSWER_MAX_TOKENS (this is a compressed summary, not an answer).
+# Deliberately NOT a stricter length instruction in _RUNNING_SUMMARY_SYSTEM instead/as well -- that
+# exact approach was already tried (the old 1-3-sentence cap this prompt replaced) and confirmed
+# live to make the model drop facts to stay short, a worse failure than truncation. Since the
+# summary is strictly additive by design, no FIXED cap can ever rule out truncation forever on an
+# arbitrarily long conversation -- this only needs to stop ROUTINE truncation; see
+# _trim_to_last_complete_sentence below for what still happens on the rare cap hit.
+_RUNNING_SUMMARY_MAX_TOKENS = 900
+
+# English/Hindi sentence-ending punctuation (. ! ? and the Hindi danda/double danda U+0964/U+0965).
+_SENTENCE_END_RE = re.compile(r"[.!?\u0964\u0965]")
+
+def _trim_to_last_complete_sentence(text: str) -> Optional[str]:
+    """Cuts text back to end right after its LAST sentence-ending punctuation mark, so a summary
+    that got cut off mid-sentence never ends on a dangling clause -- this text goes straight into
+    the NEXT turn's system prompt verbatim (see "[Earlier in this conversation...]" in
+    stream_response), so a half-formed fragment there would read like a confusing, cut-off
+    instruction to the model, not just a cosmetic issue. Returns None (not the original text) if
+    there's no sentence-ending punctuation anywhere -- the whole thing is one unfinished sentence
+    with nothing safe to salvage."""
+    matches = list(_SENTENCE_END_RE.finditer(text))
+    if not matches:
+        return None
+    return text[:matches[-1].end()].strip()
+
 async def _update_running_summary(prev_summary: str, dropped_question: str, dropped_answer: str, user_id: str, ip: str, language: str = "en") -> Optional[str]:
     """Fire-and-forget (always called via asyncio.create_task, never awaited before the main
     answer) -- fails SAFE: any error here (DeepSeek down, malformed output, timeout) returns
@@ -9173,16 +9272,8 @@ async def _update_running_summary(prev_summary: str, dropped_question: str, drop
             if language == "hi" else ""
         )
         is_peak = _is_deepseek_peak_hour()
-        # Bumped from 150 -- the old 1-3-sentence cap is gone (see _RUNNING_SUMMARY_SYSTEM's own
-        # comment on why: it was the thing nudging the model to drop old facts to stay short), so
-        # a summary that's already folded in several exchanges needs more headroom to keep every
-        # fact without getting cut off mid-sentence. 300 was tried first and confirmed live to
-        # not always be enough: a real 3rd-overflow call in a 6-turn test session landed at
-        # output_tokens=300 exactly (the cap itself), the classic signature of truncation rather
-        # than a generation that happened to stop there on its own -- a cut-off summary drops
-        # facts the exact same way the original bug did, just mechanically instead of by choice.
         resp = await deepseek_async_client.messages.create(
-            model=DEEPSEEK_MODEL, max_tokens=500, thinking={"type": "disabled"},
+            model=DEEPSEEK_MODEL, max_tokens=_RUNNING_SUMMARY_MAX_TOKENS, thinking={"type": "disabled"},
             system=summary_system, messages=[{"role": "user", "content": user_msg}],
         )
         new_summary = "".join(b.text for b in resp.content if hasattr(b, "text")).strip()
@@ -9202,6 +9293,12 @@ async def _update_running_summary(prev_summary: str, dropped_question: str, drop
         truncated = getattr(resp, "stop_reason", None) == "max_tokens"
         if truncated:
             print(f"TRUNCATED RUNNING SUMMARY: user_id={user_id or 'unknown'} output_tokens={usage.output_tokens} (hit max_tokens cap -- summary was cut off mid-generation, facts may be missing)", flush=True)
+            # Never return a summary that ends mid-sentence -- see _trim_to_last_complete_sentence's
+            # own docstring for why this matters beyond cosmetics (it's injected verbatim into the
+            # NEXT turn's system prompt). None here (no sentence-ending punctuation found anywhere)
+            # falls through to the same "nothing to report" return at the bottom of this function --
+            # the client just keeps the summary it already had, exactly like any other failure here.
+            new_summary = _trim_to_last_complete_sentence(new_summary)
         try:
             await log_provider_usage(DEEPSEEK_MODEL, is_peak, cache_miss + cache_hit, usage.output_tokens, cost, "/chat-summary-truncated" if truncated else "/chat-summary", user_id, cache_hit_tokens=cache_hit, output_capped=truncated)
         except Exception:
@@ -9337,12 +9434,12 @@ async def _stream_with_peak_fallback(system: str, messages: list, user_id: str, 
             primary = _stream_qwen(system, messages, user_id, ip, endpoint, billing_context, max_tokens=max_tokens)
             primary_provider, primary_peak_window = "qwen-flash", True
             fallback_factory = lambda: _stream_deepseek(system, messages, user_id, ip, is_peak, endpoint, billing_context, max_tokens=max_tokens)
-            fallback_label = "DEEPSEEK"
+            fallback_provider, fallback_peak_window, fallback_label = DEEPSEEK_MODEL, is_peak, "DEEPSEEK"
         else:
             primary = _stream_deepseek(system, messages, user_id, ip, False, endpoint, billing_context, max_tokens=max_tokens)
             primary_provider, primary_peak_window = DEEPSEEK_MODEL, False
             fallback_factory = lambda: _stream_qwen(system, messages, user_id, ip, endpoint, billing_context, max_tokens=max_tokens)
-            fallback_label = "QWEN"
+            fallback_provider, fallback_peak_window, fallback_label = "qwen-flash", True, "QWEN"
         sent_any = False
         try:
             async for chunk in _first_token_timeout_guard(primary, label=primary_provider):
@@ -9357,8 +9454,26 @@ async def _stream_with_peak_fallback(system: str, messages: list, user_id: str, 
                 asyncio.create_task(log_provider_usage(primary_provider, primary_peak_window, 0, 0, 0, endpoint, user_id, status=f"failed:{type(e).__name__}"))
             except Exception:
                 pass
-        async for chunk in _first_token_timeout_guard(fallback_factory(), label=f"{fallback_label.lower()}_fallback"):
-            yield chunk
+        # The fallback is the LAST text provider there is -- if it also fails before its own first
+        # token, there's nowhere else to go (the exception below propagates to the outer except,
+        # which alerts and re-raises), but that attempt still deserves its own provider_usage_log
+        # row for the same reason the primary's does: otherwise a fully-exhausted request (both
+        # providers down) leaves NO row in provider_usage_log at all, even though two real attempts
+        # were made. Guarded the same way as the primary's (fallback_sent_any, not just "any
+        # exception") so a fallback that already streamed real content before failing mid-answer
+        # -- unretriable either way -- isn't mislabeled as a clean failed attempt.
+        fallback_sent_any = False
+        try:
+            async for chunk in _first_token_timeout_guard(fallback_factory(), label=f"{fallback_label.lower()}_fallback"):
+                fallback_sent_any = True
+                yield chunk
+        except Exception as e:
+            if not fallback_sent_any:
+                try:
+                    asyncio.create_task(log_provider_usage(fallback_provider, fallback_peak_window, 0, 0, 0, endpoint, user_id, status=f"failed:{type(e).__name__}"))
+                except Exception:
+                    pass
+            raise
     except Exception as e:
         await _alert_all_providers_down(endpoint, e, user_id)
         raise
@@ -13312,7 +13427,7 @@ async def update_share(share_id: str, _: None = Depends(rate_limit(30, 3600, by=
         raise _share_db_error("UPDATE", verified_user_id, e)
 
 @app.get("/shares")
-async def list_shares(_: None = Depends(rate_limit(60, 3600, by="account")),
+async def list_shares(_: None = Depends(rate_limit(300, 3600, by="account")),
                        verified_user_id: str = Depends(_get_verified_user_id)):
     if not verified_user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -13694,14 +13809,16 @@ async def usage_summary(verified_user_id: str = Depends(_get_verified_user_id)):
         blocked = tokens_used >= budget_for_plan
 
         window_start_iso = (datetime.now(timezone.utc) - timedelta(days=USAGE_PROVIDER_BREAKDOWN_DAYS)).isoformat()
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/provider_usage_log", headers=ADMIN_HEADERS,
-            # Only /chat and /solve rows are doubts -- titles, summaries, alternate methods,
-            # verification passes etc. log their own rows to this table too.
-            params={"user_id": f"eq.{user_id}", "created_at": f"gte.{window_start_iso}", "endpoint": "in.(/chat,/solve)",
-                    "select": "provider,created_at", "order": "created_at.asc"}
+        # status="ok" only (see _get_provider_usage_rows_ok_only) -- a failed primary-provider
+        # attempt that then succeeded on its fallback (or a request where every provider failed)
+        # logs its own zero-cost row too (see _stream_with_peak_fallback/_stream_gemini_media),
+        # which must never be counted as a second doubt alongside the real one.
+        rows = await _get_provider_usage_rows_ok_only(
+            {"user_id": f"eq.{user_id}", "created_at": f"gte.{window_start_iso}", "endpoint": "in.(/chat,/solve)",
+             # Only /chat and /solve rows are doubts -- titles, summaries, alternate methods,
+             # verification passes etc. log their own rows to this table too.
+             "select": "provider,created_at", "order": "created_at.asc"}
         )
-        rows = resp.json() if resp.status_code == 200 else []
 
         today_start_utc = _ist_today_start_utc_iso()
         doubts_today = sum(1 for r in rows if r["created_at"] >= today_start_utc)
@@ -23675,16 +23792,15 @@ async def _infer_feedback_model(user_id: str, ai_time: str):
     if not ts:
         return None
     try:
-        resp = await async_client.get(
-            f"{SUPABASE_URL}/rest/v1/provider_usage_log", headers=ADMIN_HEADERS,
-            params=[
-                ("user_id", f"eq.{user_id}"), ("endpoint", "eq./chat"),
-                ("created_at", f"gte.{(ts - timedelta(seconds=60)).isoformat()}"),
-                ("created_at", f"lte.{(ts + timedelta(seconds=60)).isoformat()}"),
-                ("select", "provider,created_at"), ("limit", "20"),
-            ]
-        )
-        rows = resp.json() if resp.status_code == 200 else []
+        # status="ok" only (see _get_provider_usage_rows_ok_only) -- a failed primary-provider
+        # attempt logged right next to the real, successful fallback row must never be the one
+        # this picks as "closest in time" and attributed to the student's rated reply.
+        rows = await _get_provider_usage_rows_ok_only([
+            ("user_id", f"eq.{user_id}"), ("endpoint", "eq./chat"),
+            ("created_at", f"gte.{(ts - timedelta(seconds=60)).isoformat()}"),
+            ("created_at", f"lte.{(ts + timedelta(seconds=60)).isoformat()}"),
+            ("select", "provider,created_at"), ("limit", "20"),
+        ])
     except Exception:
         return None
     best = None
@@ -26947,6 +27063,9 @@ if __name__ == "__main__":
     # timeout_graceful_shutdown: on SIGTERM (a Railway deploy replacing this instance), uvicorn
     # stops accepting new connections but gives in-flight requests -- including a long-running
     # streaming /chat answer -- up to this many seconds to finish before it force-closes them.
+    # 130s (was 25s) -- a media /chat answer can legitimately run up to _GEMINI_MEDIA_STREAM_TIMEOUT_SECS
+    # (120s) on its own before that guard even cuts it off, so the old 25s was cutting a deploy's
+    # in-flight students off mid-answer well before a slow-but-healthy request would ever finish.
     #
     # UVICORN_WORKERS unset or "1" (the default -- nothing on Railway sets this today): behavior
     # is byte-for-byte what it always was, passing the already-built `app` object straight to
@@ -26981,6 +27100,6 @@ if __name__ == "__main__":
         # materially slowing detection of a worker that's genuinely hung AFTER startup, where a
         # ping is normally near-instant.
         uvicorn.run("server:app", host="0.0.0.0", port=port, proxy_headers=False,
-                    timeout_graceful_shutdown=25, workers=workers, timeout_worker_healthcheck=60)
+                    timeout_graceful_shutdown=130, workers=workers, timeout_worker_healthcheck=60)
     else:
-        uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False, timeout_graceful_shutdown=25)
+        uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False, timeout_graceful_shutdown=130)

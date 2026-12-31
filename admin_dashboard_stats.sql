@@ -15,6 +15,14 @@
 -- Safe to run multiple times in the Supabase SQL editor (every CREATE is OR REPLACE / preceded by
 -- a matching DROP IF EXISTS for the table-returning ones, whose column list could otherwise not be
 -- changed in place by a future edit).
+--
+-- Requires alter_provider_usage_log_status.sql to have been run FIRST -- every count(*) ("calls")
+-- below now excludes status <> 'ok' rows (a logged failed/timed-out/exhausted-fallback attempt,
+-- see server.py's log_provider_usage/_stream_with_peak_fallback/_stream_gemini_media), which
+-- would otherwise double-count a request whose primary provider failed before its fallback
+-- succeeded. cost/token sums were never affected (those rows are always logged with 0 of both),
+-- only the raw call counts were. If this file is (re-)run before that column exists, every CREATE
+-- FUNCTION below referencing `status` fails outright (not silently) -- run that migration first.
 
 
 -- ---------- Spend summary: today / 7d / 30d / this month + a zero-filled 30-day daily series ----------
@@ -38,7 +46,7 @@ begin
            sum(cost) as cost, sum(input_tokens) as input_tokens, sum(output_tokens) as output_tokens,
            sum(cache_hit_tokens) as cache_hit_tokens, count(*) as calls
     from public.provider_usage_log
-    where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 29
+    where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 29 and status = 'ok'
     group by 1
   )
   select jsonb_agg(jsonb_build_object(
@@ -52,22 +60,22 @@ begin
   select jsonb_build_object('cost', coalesce(sum(cost), 0), 'input_tokens', coalesce(sum(input_tokens), 0),
            'output_tokens', coalesce(sum(output_tokens), 0), 'cache_hit_tokens', coalesce(sum(cache_hit_tokens), 0),
            'calls', coalesce(count(*), 0))
-  into v_today from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date = v_ist_today;
+  into v_today from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date = v_ist_today and status = 'ok';
 
   select jsonb_build_object('cost', coalesce(sum(cost), 0), 'input_tokens', coalesce(sum(input_tokens), 0),
            'output_tokens', coalesce(sum(output_tokens), 0), 'cache_hit_tokens', coalesce(sum(cache_hit_tokens), 0),
            'calls', coalesce(count(*), 0))
-  into v_7d from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 6;
+  into v_7d from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 6 and status = 'ok';
 
   select jsonb_build_object('cost', coalesce(sum(cost), 0), 'input_tokens', coalesce(sum(input_tokens), 0),
            'output_tokens', coalesce(sum(output_tokens), 0), 'cache_hit_tokens', coalesce(sum(cache_hit_tokens), 0),
            'calls', coalesce(count(*), 0))
-  into v_30d from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 29;
+  into v_30d from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_ist_today - 29 and status = 'ok';
 
   select jsonb_build_object('cost', coalesce(sum(cost), 0), 'input_tokens', coalesce(sum(input_tokens), 0),
            'output_tokens', coalesce(sum(output_tokens), 0), 'cache_hit_tokens', coalesce(sum(cache_hit_tokens), 0),
            'calls', coalesce(count(*), 0))
-  into v_month from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_month_start;
+  into v_month from public.provider_usage_log where (created_at at time zone 'Asia/Kolkata')::date >= v_month_start and status = 'ok';
 
   return jsonb_build_object('today', v_today, 'last_7d', v_7d, 'last_30d', v_30d, 'month', v_month, 'daily', coalesce(v_daily, '[]'::jsonb));
 end $$;
@@ -87,7 +95,7 @@ language sql security definer set search_path = public, pg_temp as $$
          coalesce(sum(cache_hit_tokens), 0)::bigint, coalesce(sum(cost), 0)::numeric,
          coalesce(sum(peak_window::int), 0)::bigint, coalesce(sum(output_capped::int), 0)::bigint
   from public.provider_usage_log
-  where created_at >= p_since
+  where created_at >= p_since and status = 'ok'
   group by provider
   order by sum(cost) desc;
 $$;
@@ -104,7 +112,7 @@ language sql security definer set search_path = public, pg_temp as $$
   select endpoint, count(*)::bigint, coalesce(sum(input_tokens), 0)::bigint, coalesce(sum(output_tokens), 0)::bigint,
          coalesce(sum(cost), 0)::numeric
   from public.provider_usage_log
-  where created_at >= p_since
+  where created_at >= p_since and status = 'ok'
   group by endpoint
   order by sum(cost) desc;
 $$;
@@ -269,7 +277,7 @@ begin
   with agg as (
     select pul.user_id as uid, sum(pul.cost) as total_cost, count(*) as total_calls
     from public.provider_usage_log pul
-    where pul.created_at >= p_since and pul.user_id is not null
+    where pul.created_at >= p_since and pul.user_id is not null and pul.status = 'ok'
     group by pul.user_id
     order by sum(pul.cost) desc
     limit p_limit
