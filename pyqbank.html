@@ -540,6 +540,22 @@
     const { createClient } = supabase;
     const client = createClient(SUPABASE_URL, SUPABASE_KEY);
 
+    // Mirrors server.py's is_renderable_mcq -- kept identical here (the canonical copy) and in
+    // mocktest.html, personalised-test.html, savedquestions.html and chat.html. Last line of
+    // defence: the server already filters a broken MCQ (an approved MCQ row with a blank option
+    // and no diagram for it either) out of every student-facing response, but a question that
+    // still somehow reaches this page must never be rendered with an empty option box.
+    function isRenderableMcq(q) {
+      const qtype = String(q.question_type || 'mcq').trim().toLowerCase();
+      if (qtype !== 'mcq') return true;
+      for (const opt of ['a', 'b', 'c', 'd']) {
+        const text = String(q['option_' + opt] || '').trim();
+        const diagram = String(q['option_' + opt + '_diagram_url'] || '').trim();
+        if (!text && !diagram) return false;
+      }
+      return true;
+    }
+
     let selectedSubject = null;
     let selectedClass = null;
     let selectedChapter = null;
@@ -1526,7 +1542,7 @@ function handleBack() {
         return;
       }
 
-      currentChapterQuestions = firstPage.questions;
+      currentChapterQuestions = firstPage.questions.filter(isRenderableMcq);
       currentChapterTotalCount = firstPage.total_count;
       currentChapterHasMore = firstPage.has_more;
       currentChapterAllYears = [...new Set(currentChapterQuestions.map(q => q.year).filter(Boolean))].sort((a, b) => b - a);
@@ -1565,9 +1581,11 @@ function handleBack() {
           break;
         }
         const coveredFrom = currentChapterQuestions.length;
-        currentChapterQuestions.push(...page.questions);
+        currentChapterQuestions.push(...page.questions.filter(isRenderableMcq));
         currentChapterTotalCount = page.total_count;
         currentChapterHasMore = page.has_more;
+        // Raw (unfiltered) length -- offset tracks the server's own row position for the next
+        // fetch, independent of how many of this page's rows just got filtered on display.
         offset += page.questions.length;
         refreshYearDropdownOptions();
         if (currentQuestionIndex >= coveredFrom) {
@@ -1796,7 +1814,7 @@ ${q.diagram_url ? `<img class="q-diagram-img q-img" src="${q.diagram_url}">` : '
   const firstPage = await fetchPyqPage(subject, chapter, yearNum, PYQ_FIRST_PAGE_SIZE, 0, signal);
   if (token !== pyqLoadToken) return; // superseded by another chapter/filter switch meanwhile
   if (!firstPage || firstPage.questions.length === 0) return; // same guard as before: leave the current view untouched
-  currentChapterQuestions = firstPage.questions;
+  currentChapterQuestions = firstPage.questions.filter(isRenderableMcq);
   currentChapterTotalCount = firstPage.total_count;
   currentChapterHasMore = firstPage.has_more;
   currentYearFilter = year;
