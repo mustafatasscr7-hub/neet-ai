@@ -69,11 +69,15 @@
     .report-deleted-note { color: #ef4444; font-style: italic; font-size: 12px; margin-bottom: 10px; }
 
     /* Stats */
-    .stats-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 20px; }
+    .stats-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 20px; }
     .stat-card { background: #111; border: 1px solid #1e1e1e; border-radius: 10px; padding: 16px; }
     .stat-card .num { font-size: 26px; font-weight: 700; color: #4f8ef7; }
     .stat-card.warn .num { color: #f97316; }
     .stat-card .label { font-size: 11px; color: #666; margin-top: 4px; }
+    .stat-card .label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
+    .stat-card .fill-now-btn { background: #4f8ef7; border: none; color: white; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; font-family: 'Inter', sans-serif; white-space: nowrap; }
+    .stat-card .fill-now-btn:hover { background: #3b7de8; }
+    .stat-card .fill-now-btn:disabled { opacity: 0.6; cursor: default; }
 
     /* Filters */
     .filter-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; background: #111; border: 1px solid #1e1e1e; border-radius: 10px; padding: 12px; }
@@ -424,6 +428,13 @@
       <div class="stat-card"><div class="num" id="statTotalActive">–</div><div class="label">Total Active Rows</div></div>
       <div class="stat-card warn"><div class="num" id="statEmptyAnswer">–</div><div class="label">Missing correct_answer</div></div>
       <div class="stat-card warn"><div class="num" id="statEmptyChapter">–</div><div class="label">Missing chapter</div></div>
+      <div class="stat-card warn">
+        <div class="num" id="statMissingEmbedding">–</div>
+        <div class="label-row">
+          <div class="label">Questions without embedding</div>
+          <button type="button" class="fill-now-btn" id="fillEmbeddingsBtn" onclick="fillMissingEmbeddings()">Fill now</button>
+        </div>
+      </div>
     </div>
 
     <div class="filter-bar">
@@ -728,6 +739,30 @@
         document.getElementById('statEmptyAnswer').textContent = data.empty_correct_answer ?? '–';
         document.getElementById('statEmptyChapter').textContent = data.empty_chapter ?? '–';
       } catch (e) {}
+      loadEmbeddingStatus();
+    }
+
+    async function loadEmbeddingStatus() {
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-embeddings/status`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        document.getElementById('statMissingEmbedding').textContent = data.missing_total ?? '–';
+      } catch (e) {}
+    }
+
+    async function fillMissingEmbeddings() {
+      const btn = document.getElementById('fillEmbeddingsBtn');
+      btn.disabled = true;
+      btn.textContent = 'Filling...';
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-embeddings/backfill`, { method: 'POST', headers: authHeaders() });
+        if (res.status === 401) return logout();
+        await res.json();
+      } catch (e) {}
+      await loadEmbeddingStatus();
+      btn.disabled = false;
+      btn.textContent = 'Fill now';
     }
 
     async function onSubjectChange() {
