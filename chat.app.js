@@ -3090,6 +3090,8 @@ let selectedImages = [];
       closeBtn.textContent = '✕';
       closeBtn.setAttribute('aria-label', t('chat', 'mermaidModalClose'));
       closeBtn.setAttribute('data-i18n-aria-label', 'chat.mermaidModalClose');
+      closeBtn.setAttribute('title', t('chat', 'mermaidModalClose'));
+      closeBtn.setAttribute('data-i18n-title', 'chat.mermaidModalClose');
       closeBtn.style.cssText = 'background:none;border:none;color:#888;font-size:20px;cursor:pointer;flex-shrink:0;';
       closeBtn.onclick = () => modal.remove();
       header.appendChild(closeBtn);
@@ -3857,6 +3859,8 @@ let selectedImages = [];
       closeBtn2.textContent = '✕';
       closeBtn2.setAttribute('aria-label', t('chat', 'pyqModalClose'));
       closeBtn2.setAttribute('data-i18n-aria-label', 'chat.pyqModalClose');
+      closeBtn2.setAttribute('title', t('chat', 'pyqModalClose'));
+      closeBtn2.setAttribute('data-i18n-title', 'chat.pyqModalClose');
       closeBtn2.className = 'pyq-modal-close';
       closeBtn2.style.cssText = 'background:none;border:none;color:#888;font-size:20px;cursor:pointer;';
       closeBtn2.onclick = () => modal.remove();
@@ -4348,6 +4352,8 @@ let selectedImages = [];
       closeBtn.textContent = '✕';
       closeBtn.setAttribute('aria-label', t('chat', 'diagramModalClose'));
       closeBtn.setAttribute('data-i18n-aria-label', 'chat.diagramModalClose');
+      closeBtn.setAttribute('title', t('chat', 'diagramModalClose'));
+      closeBtn.setAttribute('data-i18n-title', 'chat.diagramModalClose');
       closeBtn.style.cssText = 'background:none;border:none;color:#888;font-size:20px;cursor:pointer;flex-shrink:0;';
       closeBtn.onclick = closeDiagramModal;
       rightGroup.appendChild(closeBtn);
@@ -13944,7 +13950,7 @@ function openSettings() {
         <div class="settings-modal-panel">
 
           <!-- Close button -->
-          <button class="settings-modal-close" onclick="closeSettingsModal()" aria-label="${t('chat', 'settingsModalClose')}" data-i18n-aria-label="chat.settingsModalClose" style="position:absolute;top:16px;right:16px;width:36px;height:36px;display:flex;align-items:center;justify-content:center;background:transparent;border:none;color:#666;cursor:pointer;font-size:20px;z-index:10;">✕</button>
+          <button class="settings-modal-close" onclick="closeSettingsModal()" aria-label="${t('chat', 'settingsModalClose')}" data-i18n-aria-label="chat.settingsModalClose" title="${t('chat', 'settingsModalClose')}" data-i18n-title="chat.settingsModalClose" style="position:absolute;top:16px;right:16px;width:36px;height:36px;display:flex;align-items:center;justify-content:center;background:transparent;border:none;color:#666;cursor:pointer;font-size:20px;z-index:10;">✕</button>
 
           <!-- Left sidebar: desktop only now (mobile uses .settings-mobile-list/.settings-mobile-back-header below instead) -->
           <div class="settings-sidebar">
