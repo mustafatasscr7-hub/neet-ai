@@ -548,8 +548,11 @@ def test_image_lightbox_close_label_i18n_coverage():
     check("at least one language was actually checked (en/hi both carry pdfPanelClose today)", len(checked_langs) >= 2, checked_langs)
     # chat.html's overlay itself reads the key via t('chat', 'imageLightboxClose'), never a
     # hardcoded string -- see showImageLightbox's own aria-label line.
-    with open(os.path.join(base, "chat.html"), encoding="utf-8") as f:
-        chat_html = f.read()
+    # chat.html's big inline <script> block now lives in chat.app.js (see
+    # tools/extract_chat_inline.py) -- this stitches it back in at the same position so the check
+    # below still finds the same text it always did.
+    from conftest import read_chat_html_combined
+    chat_html = read_chat_html_combined(base)
     check("chat.html's close button reads the key through t(), not a hardcoded 'Close'", "t('chat', 'imageLightboxClose')" in chat_html, "aria-label" in chat_html)
 
 

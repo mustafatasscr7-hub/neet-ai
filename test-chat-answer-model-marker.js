@@ -15,7 +15,10 @@ const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
 
-const html = fs.readFileSync(path.join(__dirname, 'chat.html'), 'utf8');
+// chat.html's big inline <script>/<style> blocks now live in chat.app.js/chat.app.css (see
+// tools/extract_chat_inline.py) -- this stitches them back in at the same positions so every
+// marker below still finds the same text it always did.
+const html = require('./test-html-helpers').readChatHtmlCombined(__dirname);
 const startMarker = '        let inRunningSummaryMarker = false;';
 const endMarker = '        // Writes a refreshed uri/expiry onto every message in requestConversation whose own .pdf';
 const startIdx = html.indexOf(startMarker);

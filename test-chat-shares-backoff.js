@@ -25,7 +25,10 @@ function extractBlock(html, startMarker, endMarker) {
   return html.slice(startIdx, endIdx);
 }
 
-const HTML = fs.readFileSync(path.join(__dirname, 'chat.html'), 'utf8');
+// chat.html's big inline <script>/<style> blocks now live in chat.app.js/chat.app.css (see
+// tools/extract_chat_inline.py) -- this stitches them back in at the same positions so every
+// marker below still finds the same text it always did.
+const HTML = require('./test-html-helpers').readChatHtmlCombined(__dirname);
 const SOURCE = extractBlock(
   HTML,
   '// ---------- Share status cache: instant Share popover, no loading spinner once warm ----------',

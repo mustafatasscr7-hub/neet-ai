@@ -705,8 +705,11 @@ def test_public_owner_fields(client, fake):
 def test_share_mode_in_chat_html_static():
     print("\n# the read-only view lives inside chat.html itself now, not a separate share.html")
     base = os.path.dirname(os.path.abspath(__file__))
-    with open(os.path.join(base, "chat.html"), encoding="utf-8") as f:
-        chat_html = f.read()
+    # chat.html's big inline <script>/<style> blocks now live in chat.app.js/chat.app.css (see
+    # tools/extract_chat_inline.py) -- this stitches them back in at the same positions so every
+    # check below still finds the same text it always did.
+    from conftest import read_chat_html_combined
+    chat_html = read_chat_html_combined(base)
     with open(os.path.join(base, "vercel.json"), encoding="utf-8") as f:
         vercel_json = f.read()
 

@@ -17,7 +17,12 @@ const vm = require('vm');
 const assert = require('assert');
 
 function loadSafeDisplayName(filename) {
-  const src = fs.readFileSync(path.join(__dirname, filename), 'utf8');
+  // chat.html's big inline <script> block now lives in chat.app.js (see
+  // tools/extract_chat_inline.py) -- stitched back in at the same position so the marker below
+  // still finds the same text it always did. sidebar.js is untouched by that move.
+  const src = filename === 'chat.html'
+    ? require('./test-html-helpers').readChatHtmlCombined(__dirname)
+    : fs.readFileSync(path.join(__dirname, filename), 'utf8');
   const startMarker = 'function safeDisplayName(user) {';
   const startIdx = src.indexOf(startMarker);
   assert(startIdx !== -1, `could not find safeDisplayName in ${filename} -- did it move/get renamed?`);

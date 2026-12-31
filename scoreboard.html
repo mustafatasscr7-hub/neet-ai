@@ -16,10 +16,12 @@
   <link rel="stylesheet" href="./settings.css">
   <link rel="stylesheet" href="./tint-buttons.css">
   <link rel="stylesheet" href="./question-images.css">
-  <script src="./question-images.js"></script>
+  <!-- defer: no inline script on this page touches katex/question-images.js's globals at parse
+       time -- loadScoreboard() (the one top-level call) awaits a Supabase round trip first. -->
+  <script src="./question-images.js" defer></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
-  <script src="./math-format.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" defer></script>
+  <script src="./math-format.js" defer></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: 'Inter', sans-serif; background: #08080c; color: #ececec; min-height: 100vh; user-select: none; -webkit-user-select: none; }

@@ -22,7 +22,10 @@ function extractBlock(html, startMarker, endMarker) {
 }
 
 const I18N_SOURCE = fs.readFileSync(path.join(__dirname, 'i18n.js'), 'utf8');
-const CHAT_HTML = fs.readFileSync(path.join(__dirname, 'chat.html'), 'utf8');
+// chat.html's big inline <script>/<style> blocks now live in chat.app.js/chat.app.css (see
+// tools/extract_chat_inline.py) -- this stitches them back in at the same positions so every
+// marker below still finds the same text it always did.
+const CHAT_HTML = require('./test-html-helpers').readChatHtmlCombined(__dirname);
 const MESSAGE_FN_SOURCE = extractBlock(
   CHAT_HTML,
   '// ---------------- /chat 413 message ----------------',

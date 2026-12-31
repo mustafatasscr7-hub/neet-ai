@@ -32,9 +32,12 @@ def extract_balanced_block(text, start_brace_index):
 
 
 def check_chat_html():
-    path = os.path.join(ROOT, "chat.html")
-    with open(path, encoding="utf-8") as f:
-        html = f.read()
+    # chat.html's big inline <script> block now lives in chat.app.js (see
+    # tools/extract_chat_inline.py) -- this stitches it back in at the same position so the
+    # t('chat','disclaimer...') JS-call counts below still see the same text they always did.
+    sys.path.insert(0, ROOT)
+    from conftest import read_chat_html_combined
+    html = read_chat_html_combined(ROOT)
 
     mistakes_attr = html.count('data-i18n="chat.disclaimerMistakes"')
     source_attr = html.count('data-i18n="chat.disclaimerSource"')

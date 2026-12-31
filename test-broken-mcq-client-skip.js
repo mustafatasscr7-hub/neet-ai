@@ -16,7 +16,12 @@ const vm = require('vm');
 const assert = require('assert');
 
 function extractIsRenderableMcq(filename, endMarker) {
-  const html = fs.readFileSync(path.join(__dirname, filename), 'utf8');
+  // chat.html's big inline <script> block now lives in chat.app.js (see
+  // tools/extract_chat_inline.py) -- stitched back in at the same position so the marker below
+  // still finds the same text it always did. The other 4 files are untouched by that move.
+  const html = filename === 'chat.html'
+    ? require('./test-html-helpers').readChatHtmlCombined(__dirname)
+    : fs.readFileSync(path.join(__dirname, filename), 'utf8');
   const startMarker = 'function isRenderableMcq(q)';
   const startIdx = html.indexOf(startMarker);
   const endIdx = html.indexOf(endMarker, startIdx);
