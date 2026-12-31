@@ -200,7 +200,12 @@ async def lifespan(app: FastAPI):
     # _repair_stuck_processed_pdfs's own docstring for why this matters beyond the Processed PDFs
     # list's own read-time "Interrupted" computation.
     _spawn_background(_repair_stuck_processed_pdfs())
+    # Started here, not awaited -- see PYQ_EMBEDDING_SWEEP_ENABLED's own section far below for why
+    # this never blocks startup or a request, and is cancelled cleanly (same pattern as geoip_task/
+    # keepalive_task right below) on the SIGTERM/shutdown path.
+    pyq_embed_sweep_task = asyncio.create_task(_pyq_embedding_sweep_loop())
     yield
+    pyq_embed_sweep_task.cancel()
     geoip_task.cancel()
     keepalive_task.cancel()
     await async_client.aclose()
@@ -13984,6 +13989,11 @@ async def admin_pyq_review(body: PyqReviewRequest, _: None = Depends(verify_admi
         select_cols = "id,review_status,review_note,reviewed_at,reviewed"
         if fix_cycle_on:
             select_cols += ",fix_count,resubmitted_at"
+        # Approving is the single most common way a row goes live -- carry back enough columns to
+        # fill in a still-NULL embedding right now (_spawn_pyq_embedding_if_missing below) rather
+        # than leaving it for the sweep up to PYQ_EMBEDDING_SWEEP_INTERVAL_SECONDS later.
+        if body.status == "approved":
+            select_cols += ",embedding,question,chapter,option_a,option_b,option_c,option_d"
         if fix_cycle_on and body.status == "needs_fix":
             # fix_count increments per-row, so a bulk PATCH with one literal value can't do it --
             # read each row's current count first, then PATCH one at a time. Real usage is one id
@@ -14018,6 +14028,9 @@ async def admin_pyq_review(body: PyqReviewRequest, _: None = Depends(verify_admi
         action = "Approve" if body.status == "approved" else "Send to fix"
         updated, err = await _patch_pyq_batched(ids, fields, select_cols, action)
         _invalidate_processed_pdfs_cache()  # review_status changed -- affects every Processed PDFs count
+        if body.status == "approved":
+            for row in updated:
+                _spawn_pyq_embedding_if_missing(row)
         if err:
             return {"error": err, "updated": updated}
         return {"updated": updated}
@@ -14690,11 +14703,18 @@ async def _auto_check_row(row: dict, corpora: dict, now_iso: str, allow_approve:
                            "reviewed_by": "auto", "reviewed_at": now_iso})
     return fields
 
-async def _auto_check_and_patch_rows(rows: list, allow_approve: bool = True) -> dict:
+async def _auto_check_and_patch_rows(rows: list, allow_approve: bool = True, ensure_embedding: bool = False) -> dict:
     """Checks every row, PATCHes each one's own result fields, and returns per-batch counts.
     Fields differ per row (different reasons, some approved, some not), so this is one PATCH per
     row rather than a single bulk update -- same as every other per-row-field admin update in
-    this file (e.g. _log_pyq_upload, admin_pyq_reject)."""
+    this file (e.g. _log_pyq_upload, admin_pyq_reject).
+
+    ensure_embedding=True (only /admin/pyq-auto-check passes this) fills in a still-NULL embedding
+    the moment a row this call just auto-approved goes live. Left False for the bulk-create hook
+    (_auto_check_new_rows_background): that caller's own rows are already being embedded by
+    admin_pyq_bulk_create's own _embed_pyq_row_background call, started concurrently -- checking
+    `row.get("embedding")` here would almost always still read the pre-embed NULL and fire a
+    wasteful second embed attempt racing the first."""
     if not rows:
         return {"checked": 0, "passed": 0, "failed": 0, "auto_approved": 0, "auto_sampled": 0}
     pairs = sorted({(r["subject"], r.get("language") or "en") for r in rows if r.get("subject")})
@@ -14717,6 +14737,9 @@ async def _auto_check_and_patch_rows(rows: list, allow_approve: bool = True) -> 
             )
         except Exception as e:
             print(f"PYQ AUTO-CHECK PATCH FAILED id={row.get('id')}: {e}", flush=True)
+            return
+        if ensure_embedding and fields.get("review_status") == "approved":
+            _spawn_pyq_embedding_if_missing(row)
 
     await asyncio.gather(*(process(r) for r in rows))
     return counts
@@ -14742,7 +14765,7 @@ async def _auto_check_new_rows_background(rows: list):
 PYQ_AUTO_CHECK_SELECT = (
     "id,subject,chapter,question,option_a,option_b,option_c,option_d,language,"
     "has_diagram,diagram_url,option_a_diagram_url,option_b_diagram_url,"
-    "option_c_diagram_url,option_d_diagram_url,review_status"
+    "option_c_diagram_url,option_d_diagram_url,review_status,embedding"
 )
 
 def _pyq_duplicate_flagged(row: dict) -> bool:
@@ -14875,7 +14898,7 @@ async def admin_pyq_auto_check(recheck: bool = False, offset: int = 0, _: None =
             return {"error": resp.text}
         page = resp.json()
         rows = [r for r in page if (r.get("language") or "en") == "en"] if recheck else page
-        counts = await _auto_check_and_patch_rows(rows, allow_approve=not recheck)
+        counts = await _auto_check_and_patch_rows(rows, allow_approve=not recheck, ensure_embedding=not recheck)
         if counts["checked"]:
             _invalidate_processed_pdfs_cache()
         if recheck:
@@ -14914,16 +14937,25 @@ async def admin_pyq_auto_approve_all(body: PyqAutoApproveAllRequest, _: None = D
         ids_resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
             params={"review_status": "eq.pending", "auto_pass": "eq.true", "source": "eq.pyq",
-                    "select": "id", "limit": 5000}
+                    "select": "id,question,chapter,option_a,option_b,option_c,option_d,embedding", "limit": 5000}
         )
         if ids_resp.status_code >= 400:
             return {"error": ids_resp.text}
-        ids = [r["id"] for r in ids_resp.json()]
+        # Kept from the pre-approve read (text can't change between here and the PATCH below),
+        # so the only reason to need it here instead of re-fetching after is to know each row's
+        # CURRENT embedding -- _spawn_pyq_embedding_if_missing below is a no-op for one that
+        # already has one.
+        rows_by_id = {r["id"]: r for r in ids_resp.json()}
+        ids = list(rows_by_id)
         updated, err = await _patch_pyq_batched(
             ids, {"review_status": "approved", "auto_approved": True, "reviewed_by": "auto-bulk", "reviewed_at": now},
             "id", "Approve all"
         )
         _invalidate_processed_pdfs_cache()
+        for row in updated:
+            full = rows_by_id.get(row["id"])
+            if full:
+                _spawn_pyq_embedding_if_missing(full)
         if err:
             return {"error": err, "approved": len(updated)}
         return {"approved": len(updated)}
@@ -15402,7 +15434,7 @@ async def admin_pyq_update(pyq_id: str, body: AdminPyqUpdate, _: None = Depends(
             params={"id": f"eq.{pyq_id}", "select": "id,subject,chapter,question,option_a,option_b,option_c,"
                     "option_d,correct_answer,is_active,year,source_tag,class,has_diagram,diagram_url,"
                     "option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,option_d_diagram_url,"
-                    "reviewed,created_at,language"},
+                    "reviewed,created_at,language,review_status,embedding"},
             json=update_fields
         )
         if response.status_code >= 400:
@@ -15412,6 +15444,17 @@ async def admin_pyq_update(pyq_id: str, body: AdminPyqUpdate, _: None = Depends(
             return {"error": "Row not found"}
         _invalidate_processed_pdfs_cache()  # an edit can change is_active/subject/diagram urls etc.
         row = updated[0]
+        # Text just changed -- the existing embedding (if any) is stale either way, so this
+        # always regenerates, never just "if missing". Separate from the is_active branch below:
+        # a question/option/chapter edit must refresh the embedding regardless of whether the row
+        # is currently live, so a later approve (admin_pyq_review) finds it already fresh.
+        if {"question", "option_a", "option_b", "option_c", "option_d", "chapter"} & set(update_fields):
+            _spawn_background(_embed_pyq_row_background(
+                row["id"], row.get("question"), row.get("chapter"),
+                row.get("option_a"), row.get("option_b"), row.get("option_c"), row.get("option_d")
+            ))
+        elif body.is_active is True and row.get("review_status") == "approved":
+            _spawn_pyq_embedding_if_missing(row)
         if body.is_active is False:
             # Soft-deactivating this row can clear some other pending row's stale "duplicate"
             # flag. The cache invalidation is synchronous; the actual recheck is bounded,
@@ -15437,7 +15480,14 @@ async def admin_pyq_bulk_update(body: AdminPyqBulkUpdate, _: None = Depends(veri
         return {"error": "No fields to update"}
     try:
         id_list = ",".join(str(i) for i in body.ids)
-        select_fields = "id,subject,language" if body.is_active is False else "id"
+        # Chapter is part of build_pyq_embedding_text, and either field can flip is_active live --
+        # always pull back every column either embedding follow-up below might need (a chapter
+        # refresh needs question/options/chapter; an is_active flip to true needs embedding/
+        # review_status to decide whether to ensure one exists), regardless of which combination
+        # of fields this particular call touches -- chapter and is_active=False can be sent in the
+        # same request, and a select scoped to only one branch's needs would starve the other.
+        select_fields = ("id,subject,language,review_status,embedding,question,chapter,"
+                          "option_a,option_b,option_c,option_d")
         response = http_requests.patch(
             f"{SUPABASE_URL}/rest/v1/pyq",
             headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
@@ -15448,6 +15498,15 @@ async def admin_pyq_bulk_update(body: AdminPyqBulkUpdate, _: None = Depends(veri
             return {"error": response.text}
         updated = response.json()
         _invalidate_processed_pdfs_cache()  # chapter/is_active changes can affect per-PDF counts
+        if body.chapter is not None:
+            # Chapter just changed for every row here -- the existing embedding (if any) is stale
+            # either way, so this always regenerates, same bounded-concurrency helper the Chapter
+            # audit tool's own bulk-set already uses for exactly this.
+            await _pyq_chapter_audit_refresh_embeddings(updated)
+        elif body.is_active is True:
+            for row in updated:
+                if row.get("review_status") == "approved":
+                    _spawn_pyq_embedding_if_missing(row)
         if body.is_active is False:
             pairs = {(r.get("subject"), r.get("language")) for r in updated if r.get("subject")}
             if pairs:
@@ -18264,7 +18323,7 @@ async def admin_pyq_backfill_embeddings(batch_size: int = 200, _: None = Depends
 # failed row here needs no separate failure-tracking table, it's just picked up by the next
 # backfill run. Still printed clearly (PYQ EMBEDDING FAILED) so a failure is visible in a Railway
 # log scan rather than only discoverable by noticing it during a backfill.
-async def _embed_pyq_row_background(row_id, question, chapter, option_a, option_b, option_c, option_d):
+async def _embed_pyq_row_background(row_id, question, chapter, option_a, option_b, option_c, option_d) -> bool:
     try:
         embed_text = build_pyq_embedding_text(question, chapter, option_a, option_b, option_c, option_d)
         embedding = await get_embedding(embed_text)
@@ -18276,8 +18335,183 @@ async def _embed_pyq_row_background(row_id, question, chapter, option_a, option_
         )
         if patch_resp.status_code >= 400:
             print(f"PYQ EMBEDDING FAILED (write) id={row_id}: {patch_resp.status_code} {patch_resp.text[:200]}", flush=True)
+            return False
+        return True
     except Exception as e:
         print(f"PYQ EMBEDDING FAILED (generation) id={row_id}: {e}", flush=True)
+        return False
+
+def _spawn_pyq_embedding_if_missing(row: dict):
+    """Fire-and-forget: (re)generates this row's embedding only when it's still NULL -- for a
+    path that makes an already-saved row live (or re-live) WITHOUT itself having changed its
+    question/option/chapter text, so a row whose original write-time embed attempt silently
+    failed (a provider timeout/rate-limit -- see _embed_pyq_row_background above) gets one more
+    chance the moment it matters, rather than waiting up to PYQ_EMBEDDING_SWEEP_INTERVAL_SECONDS
+    for the next scheduled sweep below to catch it. A path that DID just change the text instead
+    calls _embed_pyq_row_background directly and unconditionally (the existing embedding, if any,
+    is stale either way) -- this helper is only for the "text unchanged, status changed" case."""
+    if row.get("embedding") is not None:
+        return
+    _spawn_background(_embed_pyq_row_background(
+        row["id"], row.get("question"), row.get("chapter"),
+        row.get("option_a"), row.get("option_b"), row.get("option_c"), row.get("option_d")
+    ))
+
+# ---------- PYQ embedding safety net (every live row must end up with a non-null embedding) ----------
+# Write-time (admin_pyq_review, _auto_check_row, admin_pyq_auto_approve_all, admin_pyq_update,
+# admin_pyq_bulk_update, admin_pyq_undo_send_to_review, admin_approve_question_report -- see each
+# of their own comments) already tries to embed a row the moment it goes live or its text changes.
+# This is the backstop for whatever that still misses -- a provider failure on one of those calls,
+# or any row from before write-time embedding existed at all (admin_pyq_bulk_create's own embed
+# hook was added well after this table did) -- run periodically from the app lifespan below.
+PYQ_EMBEDDING_SWEEP_ENABLED = os.getenv("PYQ_EMBEDDING_SWEEP_ENABLED", "true").lower() != "false"
+PYQ_EMBEDDING_SWEEP_INTERVAL_SECONDS = 30 * 60
+PYQ_EMBEDDING_SWEEP_BATCH_SIZE = 50
+PYQ_EMBEDDING_BACKFILL_MAX_LIMIT = 200
+# Small, deliberate pause between each provider call in a sweep batch -- real rate-limit
+# friendliness, not just a cosmetic throttle: _embed_pyq_row_background's own get_embedding call
+# has no retry of its own, so a burst of 50 back-to-back calls is exactly what risks a 429.
+PYQ_EMBEDDING_SWEEP_CALL_DELAY_SECONDS = 0.5
+# After this many CONSECUTIVE failures within one batch, stop early rather than burn through the
+# rest of the batch against a provider that's clearly down/rate-limited right now -- the next
+# scheduled tick (or a manual Fill-now) retries everything this batch didn't get to.
+PYQ_EMBEDDING_SWEEP_MAX_CONSECUTIVE_ERRORS = 3
+
+# Cross-WORKER lock (UVICORN_WORKERS>1 means a second uvicorn worker is a different OS process --
+# an asyncio.Lock in this one can't see it). Same SET NX EX idiom as _acquire_session_feedback_lock
+# above, reusing its generic compare-and-delete release script. TTL deliberately shorter than the
+# sweep interval, so a worker that crashed mid-batch without releasing never blocks the next tick
+# for longer than that.
+_REDIS_PYQ_EMBED_SWEEP_LOCK_KEY = "neet:pyq_embed_sweep_lock:"
+_PYQ_EMBED_SWEEP_LOCK_TTL_SECONDS = 25 * 60
+# Same-PROCESS guard, checked unconditionally (Redis configured or not) -- stops the scheduled
+# loop and an admin's manual "Fill now" click from ever double-processing the same rows on this
+# one worker. This is what "at most one worker via an in-process guard" (the no-Redis fallback)
+# actually resolves to: with Redis down/unset there is no way to coordinate the TWO real uvicorn
+# workers against each other, so the accepted, documented gap is that both of them may each run
+# their own sweep at once -- never a correctness problem (writing the same deterministic embedding
+# for the same text twice is harmless, just wasted provider cost), only a missed cost-saving.
+_pyq_embed_sweep_local_lock = asyncio.Lock()
+_PYQ_EMBED_SWEEP_LAST_RUN: Optional[dict] = None  # set by every run; read by /admin/pyq-embeddings/status
+
+async def _acquire_pyq_embed_sweep_redis_lock():
+    """Returns a release token, or the sentinel "no-redis" when Redis is unset/unreachable (the
+    caller then relies on the in-process lock alone), or None when another worker already holds
+    the real lock (the caller must skip this run)."""
+    if not _redis_available(time.monotonic()):
+        return "no-redis"
+    try:
+        token = secrets.token_hex(16)
+        acquired = await redis_client.set(_REDIS_PYQ_EMBED_SWEEP_LOCK_KEY, token, nx=True, ex=_PYQ_EMBED_SWEEP_LOCK_TTL_SECONDS)
+        _redis_on_success()
+        return token if acquired else None
+    except Exception as exc:
+        _redis_on_failure(exc)
+        return "no-redis"
+
+async def _release_pyq_embed_sweep_redis_lock(token: str):
+    if token == "no-redis" or not _redis_available(time.monotonic()):
+        return
+    try:
+        await redis_client.eval(_SESSION_FEEDBACK_UNLOCK_SCRIPT, 1, _REDIS_PYQ_EMBED_SWEEP_LOCK_KEY, token)
+        _redis_on_success()
+    except Exception as exc:
+        _redis_on_failure(exc)
+
+async def _run_pyq_embedding_sweep_batch(limit: int, source: str = "scheduled") -> dict:
+    """Finds up to `limit` LIVE pyq rows (PYQ_STUDENT_VISIBLE -- is_active, review_status=approved,
+    language=en, source=pyq) with a NULL embedding and fills them in, one at a time with a small
+    delay between provider calls, stopping early after too many calls in a row fail. Never touches
+    any column but `embedding` (via _embed_pyq_row_background, unchanged). Used both by the
+    scheduled loop below and by POST /admin/pyq-embeddings/backfill ("Fill now")."""
+    global _PYQ_EMBED_SWEEP_LAST_RUN
+    if _pyq_embed_sweep_local_lock.locked():
+        return {"source": source, "skipped": "already_running"}
+    async with _pyq_embed_sweep_local_lock:
+        redis_token = await _acquire_pyq_embed_sweep_redis_lock()
+        if redis_token is None:
+            return {"source": source, "skipped": "locked_by_another_worker"}
+        try:
+            resp = await async_client.get(
+                f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+                params={**PYQ_STUDENT_VISIBLE, "embedding": "is.null",
+                        "select": "id,question,chapter,option_a,option_b,option_c,option_d",
+                        "order": "id.asc", "limit": limit}
+            )
+            if resp.status_code >= 400:
+                result = {"source": source, "candidates": 0, "filled": 0, "failed": 0, "error": resp.text}
+                _PYQ_EMBED_SWEEP_LAST_RUN = {**result, "at": datetime.now(timezone.utc).isoformat()}
+                return result
+            rows = resp.json()
+            filled = failed = consecutive_errors = 0
+            stopped_early = False
+            for i, row in enumerate(rows):
+                if i > 0:
+                    await asyncio.sleep(PYQ_EMBEDDING_SWEEP_CALL_DELAY_SECONDS)
+                ok = await _embed_pyq_row_background(
+                    row["id"], row.get("question"), row.get("chapter"),
+                    row.get("option_a"), row.get("option_b"), row.get("option_c"), row.get("option_d")
+                )
+                if ok:
+                    filled += 1
+                    consecutive_errors = 0
+                else:
+                    failed += 1
+                    consecutive_errors += 1
+                    if consecutive_errors >= PYQ_EMBEDDING_SWEEP_MAX_CONSECUTIVE_ERRORS:
+                        stopped_early = True
+                        break
+            result = {"source": source, "candidates": len(rows), "filled": filled, "failed": failed, "stopped_early": stopped_early}
+            _PYQ_EMBED_SWEEP_LAST_RUN = {**result, "at": datetime.now(timezone.utc).isoformat()}
+            return result
+        except Exception as e:
+            print(f"PYQ EMBEDDING SWEEP ERROR: {e}", flush=True)
+            result = {"source": source, "error": "Something went wrong"}
+            _PYQ_EMBED_SWEEP_LAST_RUN = {**result, "at": datetime.now(timezone.utc).isoformat()}
+            return result
+        finally:
+            await _release_pyq_embed_sweep_redis_lock(redis_token)
+
+async def _pyq_embedding_sweep_loop():
+    while True:
+        if PYQ_EMBEDDING_SWEEP_ENABLED:
+            try:
+                await _run_pyq_embedding_sweep_batch(PYQ_EMBEDDING_SWEEP_BATCH_SIZE, source="scheduled")
+            except Exception as e:
+                print(f"PYQ EMBEDDING SWEEP LOOP ERROR: {e}", flush=True)
+        await asyncio.sleep(PYQ_EMBEDDING_SWEEP_INTERVAL_SECONDS)
+
+# admin-dashboard.html's "Questions without embedding" counter + its "Fill now" button --
+# verify_admin only, like every other PYQ data-management endpoint in this section (never
+# verify_admin_or_contractor_pdf: a contractor key has no business seeing or triggering this).
+@app.get("/admin/pyq-embeddings/status")
+async def admin_pyq_embeddings_status(_: None = Depends(verify_admin)):
+    try:
+        live_total = await _pyq_count(PYQ_STUDENT_VISIBLE)
+        missing_by_subject = {}
+        for subject in ("Biology", "Physics", "Chemistry"):
+            missing_by_subject[subject] = await _pyq_count(
+                {**PYQ_STUDENT_VISIBLE, "embedding": "is.null", "subject": f"eq.{subject}"}
+            )
+        return {
+            "live_total": live_total,
+            "missing_total": sum(missing_by_subject.values()),
+            "missing_by_subject": missing_by_subject,
+            "sweep_enabled": PYQ_EMBEDDING_SWEEP_ENABLED,
+            "last_sweep": _PYQ_EMBED_SWEEP_LAST_RUN,
+        }
+    except Exception as e:
+        print(f"ADMIN PYQ EMBEDDINGS STATUS ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+@app.post("/admin/pyq-embeddings/backfill")
+async def admin_pyq_embeddings_backfill(limit: int = PYQ_EMBEDDING_SWEEP_BATCH_SIZE, _: None = Depends(verify_admin)):
+    limit = max(1, min(limit, PYQ_EMBEDDING_BACKFILL_MAX_LIMIT))
+    try:
+        return await _run_pyq_embedding_sweep_batch(limit, source="manual")
+    except Exception as e:
+        print(f"ADMIN PYQ EMBEDDINGS BACKFILL ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
 
 PYQ_REVIEW_STATUSES = ("pending", "approved", "needs_fix", "rejected")
 PYQ_UPLOADERS = ("admin", "contractor")
@@ -20240,7 +20474,7 @@ async def admin_pyq_undo_send_to_review(_: None = Depends(verify_admin)):
                 headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
                 params={"id": f"in.({','.join(chunk)})", "review_status": "eq.pending",
                         "uploaded_by": "eq.contractor", "uploader_name": f"eq.{CONTRACTOR_UPLOADER_NAME}",
-                        "select": "id"},
+                        "select": "id,question,chapter,option_a,option_b,option_c,option_d,embedding"},
                 json=fields,
             )
             if resp.status_code >= 400:
@@ -20250,6 +20484,11 @@ async def admin_pyq_undo_send_to_review(_: None = Depends(verify_admin)):
         print(f"ADMIN PYQ UNDO SEND TO REVIEW ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
     _invalidate_processed_pdfs_cache()
+    # Every row here was just set back to review_status="approved" above -- live again, so a
+    # still-NULL embedding (its original write-time attempt could have failed before this row was
+    # even sent to review) gets one more chance right now.
+    for row in reverted:
+        _spawn_pyq_embedding_if_missing(row)
     _PYQ_REVIEW_GATE_LAST_SEND = None
     return {"count": len(reverted)}
 
@@ -20890,12 +21129,19 @@ async def admin_approve_question_report(pyq_id: str, _: None = Depends(verify_ad
 
         reactivate_resp = await async_client.patch(
             f"{SUPABASE_URL}/rest/v1/pyq",
-            headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
-            params={"id": f"eq.{pyq_id}"},
+            headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
+            params={"id": f"eq.{pyq_id}",
+                    "select": "id,question,chapter,option_a,option_b,option_c,option_d,embedding,review_status"},
             json={"is_active": True}
         )
         if reactivate_resp.status_code >= 400:
             return {"error": reactivate_resp.text}
+        reactivated = reactivate_resp.json()
+        # Back live (is_active flipped true) without any text change -- a still-NULL embedding
+        # (its original write-time attempt could have failed before this row was ever reported)
+        # gets one more chance right now, same as every other "goes live" path in this file.
+        if reactivated and reactivated[0].get("review_status") == "approved":
+            _spawn_pyq_embedding_if_missing(reactivated[0])
 
         resolve_resp = await async_client.patch(
             f"{SUPABASE_URL}/rest/v1/question_reports",
