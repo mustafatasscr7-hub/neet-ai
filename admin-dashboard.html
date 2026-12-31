@@ -203,6 +203,9 @@
     .fb-dates input { background: var(--fb-surface-2); border: 1px solid var(--fb-border-strong); border-radius: 7px; padding: 5px 8px; color: var(--fb-text); font: 12px 'Inter', sans-serif; color-scheme: dark; }
     body.light-mode .fb-dates input { color-scheme: light; }
     .fb-dates input:focus, .fb-note:focus { outline: none; border-color: var(--fb-accent); }
+    .fb-select-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--fb-muted); }
+    .fb-select { background: var(--fb-surface-2); border: 1px solid var(--fb-border-strong); border-radius: 7px; padding: 5px 8px; color: var(--fb-text); font: 12px 'Inter', sans-serif; cursor: pointer; }
+    .fb-select:focus { outline: none; border-color: var(--fb-accent); }
     .fb-link-btn { background: none; border: none; color: var(--fb-accent-text); font: 500 12px 'Inter', sans-serif; cursor: pointer; padding: 4px; }
     .fb-link-btn:hover { text-decoration: underline; }
     .fb-total { margin-left: auto; font-size: 12px; color: var(--fb-muted); white-space: nowrap; }
@@ -219,6 +222,7 @@
     .fb-row.down svg { color: var(--fb-down); }
     .fb-row-preview, .fb-row-date { display: block; }
     .fb-row-preview { font-size: 13px; color: var(--fb-text); line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .fb-row-model { font-size: 10.5px; color: var(--fb-accent-text); background: var(--fb-accent-soft); border-radius: 5px; padding: 1px 6px; display: inline-block; margin-top: 3px; }
     .fb-row-date { font-size: 11px; color: var(--fb-muted); margin-top: 3px; }
     .fb-state { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 20px; white-space: nowrap; border: 1px solid var(--fb-border-strong); color: var(--fb-muted); }
     .fb-state.done { color: var(--fb-up); border-color: transparent; background: color-mix(in srgb, var(--fb-up) 14%, transparent); }
@@ -524,6 +528,17 @@
           <button type="button" data-rating="up" aria-pressed="false">Thumbs up</button>
         </div>
         <label class="fb-check"><input type="checkbox" id="fbUnreviewed" checked/> Unreviewed only</label>
+        <label class="fb-select-label" for="fbModelFilter">Model
+          <select class="fb-select" id="fbModelFilter">
+            <option value="all">All</option>
+            <option value="deepseek-flash">DeepSeek Flash</option>
+            <option value="deepseek-v4-flash">DeepSeek V4 Flash</option>
+            <option value="qwen-flash">Qwen Flash</option>
+            <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
+            <option value="cached">Shared cache</option>
+            <option value="unknown">Unknown</option>
+          </select>
+        </label>
         <div class="fb-dates">
           <label for="fbFrom">From</label><input type="date" id="fbFrom"/>
           <label for="fbTo">to</label><input type="date" id="fbTo"/>
@@ -1114,8 +1129,8 @@
     };
     document.querySelectorAll('[data-fb-icon]').forEach(el => { el.innerHTML = FB_ICONS[el.dataset.fbIcon]; });
 
-    const MODEL_LABELS = { 'deepseek-flash': 'DeepSeek Flash', 'deepseek-v4-flash': 'DeepSeek V4 Flash', 'qwen-flash': 'Qwen Flash', 'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite' };
-    const fbState = { rating: 'down', unreviewedOnly: true, from: '', to: '', page: 1, total: 0, pageSize: 25, items: [], selectedId: null, counts: null };
+    const MODEL_LABELS = { 'deepseek-flash': 'DeepSeek Flash', 'deepseek-v4-flash': 'DeepSeek V4 Flash', 'qwen-flash': 'Qwen Flash', 'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite', 'cached': 'Shared cache' };
+    const fbState = { rating: 'down', unreviewedOnly: true, model: 'all', from: '', to: '', page: 1, total: 0, pageSize: 25, items: [], selectedId: null, counts: null };
 
     // Same parseWithMath/renderSolutionStepsHtml as chat.html (copied, kept in step with it) so a
     // reply looks here exactly as the student saw it.
@@ -1216,6 +1231,7 @@
       const params = new URLSearchParams({
         rating: fbState.rating,
         reviewed: fbState.unreviewedOnly ? 'false' : 'all',
+        model: fbState.model,
         page: String(fbState.page)
       });
       if (fbState.from) params.set('date_from', fbDayBoundary(fbState.from, 0));
@@ -1252,9 +1268,10 @@
       }
       const rows = fbState.items.map(item => {
         const preview = (item.question_text || '').replace(/\s+/g, ' ').trim() || '(no question text)';
+        const modelTag = escapeHtml(item.model ? (MODEL_LABELS[item.model] || item.model) : 'Unknown');
         return `<button type="button" class="fb-row ${item.rating}" data-id="${escapeHtml(item.id)}" aria-current="${item.id === fbState.selectedId}">
           <span aria-label="${item.rating === 'up' ? 'Thumbs up' : 'Thumbs down'}" role="img">${FB_ICONS[item.rating]}</span>
-          <span style="min-width:0;"><span class="fb-row-preview">${escapeHtml(preview.slice(0, 200))}</span><span class="fb-row-date">${escapeHtml(fbFormatDate(item.created_at))}</span></span>
+          <span style="min-width:0;"><span class="fb-row-preview">${escapeHtml(preview.slice(0, 200))}</span><span class="fb-row-date">${escapeHtml(fbFormatDate(item.created_at))}</span><span class="fb-row-model">${modelTag}</span></span>
           <span class="fb-state ${item.reviewed ? 'done' : ''}">${item.reviewed ? 'Reviewed' : 'Unreviewed'}</span>
         </button>`;
       }).join('');
@@ -1280,7 +1297,7 @@
         pane.innerHTML = '<div class="fb-detail-empty">Select a rating to see the full exchange.</div>';
         return;
       }
-      const model = item.model ? `${escapeHtml(MODEL_LABELS[item.model] || item.model)} <span title="Matched from provider_usage_log by user and time">(inferred)</span>` : 'Unknown';
+      const model = item.model ? `${escapeHtml(MODEL_LABELS[item.model] || item.model)} <span title="Recorded with the answer when it was generated, or (for an older message) best-effort matched afterward from provider logs by user and time">(?)</span>` : 'Unknown';
       const source = item.text_source === 'server' ? 'Saved chat'
         : item.text_source === 'client' ? '<span class="fb-source-warn" title="The chat was not saved yet when the vote was cast, so this is the text the app sent">Sent by app</span>'
         : '<span class="fb-source-warn" title="Recorded before server-side capture existed">Legacy snapshot</span>';
@@ -1368,6 +1385,7 @@
       loadFeedback();
     }));
     document.getElementById('fbUnreviewed').addEventListener('change', e => { fbState.unreviewedOnly = e.target.checked; fbState.page = 1; loadFeedback(); });
+    document.getElementById('fbModelFilter').addEventListener('change', e => { fbState.model = e.target.value; fbState.page = 1; loadFeedback(); });
     document.getElementById('fbFrom').addEventListener('change', e => { fbState.from = e.target.value; fbState.page = 1; loadFeedback(); });
     document.getElementById('fbTo').addEventListener('change', e => { fbState.to = e.target.value; fbState.page = 1; loadFeedback(); });
     document.getElementById('fbClearDates').addEventListener('click', () => {

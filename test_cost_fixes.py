@@ -288,7 +288,12 @@ def test_cache_flow():
     hit_row = {"answer": "cached osmosis answer", "alternate_method": None}
     with Harness(get_rows={"answer_cache": [hit_row]}) as h:
         out = chat("What is osmosis?", personalize=False)
-        check("hit: cached answer served, no model call, no store", out == "cached osmosis answer" and not h.calls and not h.client.posts_to("answer_cache"))
+        # The visible text is still served byte-for-byte from the cache; the "cached" sentinel
+        # trailing it is server.py's ANSWER_MODEL_MARKER_PREFIX (2026-12-31 feedback-model-
+        # attribution fix) -- chat.html strips it before ever rendering/saving the answer text,
+        # same as every other out-of-band trailer (RUNNING_SUMMARY/NCERT_SECTIONS/OUTPUT_CAPPED).
+        expected = "cached osmosis answer" + server._encode_answer_model_marker("cached")
+        check("hit: cached answer served, no model call, no store", out == expected and not h.calls and not h.client.posts_to("answer_cache"), out)
         check("hit logged, as a guest", h.cache_events() == [("hit", None)] and h.client.posts_to("answer_cache_log")[0].json[0]["is_guest"] is True)
 
     history = [{"role": "user", "text": "what is krebs cycle"}, {"role": "ai", "text": "VISUAL_INTENT: no\n...\nWant the steps?"}]
