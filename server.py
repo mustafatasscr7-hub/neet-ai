@@ -7099,6 +7099,25 @@ OUTPUT_CAPPED_MARKER_SUFFIX = "\x00"
 def _encode_output_capped_marker() -> str:
     return f"{OUTPUT_CAPPED_MARKER_PREFIX}{OUTPUT_CAPPED_MARKER_SUFFIX}"
 
+# Same out-of-band-trailer design as RUNNING_SUMMARY_MARKER_PREFIX/OUTPUT_CAPPED_MARKER_PREFIX
+# above -- appended once, at the very end of a /chat text-doubt stream (or right after a cache-hit
+# serve), carrying whichever provider actually produced the visible answer text. chat.html decodes
+# it straight onto the saved AI message's own `model` field (decodeAnswerModelMarker), so POST
+# /feedback can read the real provider off the exact message being rated instead of guessing
+# afterward from provider_usage_log -- see _infer_feedback_model's own docstring for why that guess
+# is unreliable (a race against its own fire-and-forget log_provider_usage write, and no row to
+# match at all for an answer_cache hit, which never calls a provider in the first place).
+# _infer_feedback_model stays in use as a fallback only, for messages saved before this marker
+# existed. "cached" is not a real provider name -- see the answer_cache lookup branch, which emits
+# it in place of a real one since the cache itself was never taught which provider originally
+# produced the stored text (no schema change to answer_cache for this).
+ANSWER_MODEL_MARKER_PREFIX = "\n\x00AIMODEL\x00"
+ANSWER_MODEL_MARKER_SUFFIX = "\x00"
+
+def _encode_answer_model_marker(provider: str) -> str:
+    encoded = base64.b64encode(provider.encode("utf-8")).decode("ascii")
+    return f"{ANSWER_MODEL_MARKER_PREFIX}{encoded}{ANSWER_MODEL_MARKER_SUFFIX}"
+
 # Real per-provider pricing used only to compute provider_usage_log's `cost` column -- update
 # these constants directly if a provider changes pricing; nothing else needs to change.
 # DeepSeek's rates are the Flash column of api-docs.deepseek.com/quick_start/pricing, fetched
@@ -7815,6 +7834,11 @@ async def _stream_gemini_media(media_parts: list, doubt_type: str, media_files: 
                 cost = _gemini_cost(cache_miss_tokens, cache_hit_tokens, last_usage.candidates_token_count)
                 if capped:
                     _note_output_cap("gemini-3.5-flash-lite", "/chat", 1024, last_usage.candidates_token_count or 0)
+                # See _stream_qwen's identical line -- marks this request as having produced the
+                # visible answer, for the feedback-attribution fix (stream_response's media branch
+                # emits ANSWER_MODEL_MARKER_PREFIX from this, right alongside its PDFINFO trailer).
+                if charge_sink is not None:
+                    charge_sink["provider"] = "gemini-3.5-flash-lite"
                 asyncio.create_task(log_provider_usage("gemini-3.5-flash-lite", False, last_usage.prompt_token_count, last_usage.candidates_token_count, cost, "/chat", user_id, cache_hit_tokens=cache_hit_tokens, output_capped=capped))
                 media_tokens = last_usage.prompt_token_count + last_usage.candidates_token_count
                 if charge_sink is not None:
@@ -8053,6 +8077,11 @@ async def _stream_qwen(system: str, messages: list, user_id: str, ip: str, endpo
             cost = _qwen_cost(cache_miss_tokens, cache_hit_tokens, output_tokens)
             if capped:
                 _note_output_cap("qwen-flash", endpoint, max_tokens, output_tokens, billing_context)
+            # Real usage means this attempt is the one that actually produced the visible answer --
+            # see ANSWER_MODEL_MARKER_PREFIX's own comment for why this (not provider_usage_log) is
+            # what the feedback-attribution fix reads at the end of stream_response.
+            if billing_context is not None:
+                billing_context["provider"] = "qwen-flash"
             asyncio.create_task(log_provider_usage("qwen-flash", True, input_tokens, output_tokens, cost, endpoint, user_id, cache_hit_tokens=cache_hit_tokens, output_capped=capped))
             if billing_context is None or billing_context.get("bill", True):
                 # Cache-hit input tokens are left out of the student's daily budget, exactly as
@@ -8107,6 +8136,10 @@ async def _stream_deepseek(system: str, messages: list, user_id: str, ip: str, i
                 capped = getattr(final_message, "stop_reason", None) == "max_tokens"
                 if capped:
                     _note_output_cap(DEEPSEEK_MODEL, endpoint, max_tokens, usage.output_tokens, billing_context)
+                # See _stream_qwen's identical line above -- marks this attempt as the one that
+                # actually produced the visible answer, for the feedback-attribution fix.
+                if billing_context is not None:
+                    billing_context["provider"] = DEEPSEEK_MODEL
                 asyncio.create_task(log_provider_usage(DEEPSEEK_MODEL, is_peak, cache_miss_tokens + cache_hit_tokens, usage.output_tokens, cost, endpoint, user_id, cache_hit_tokens=cache_hit_tokens, output_capped=capped))
                 if billing_context is None or billing_context.get("bill", True):
                     # Same rule as _stream_qwen: cache-miss input + output, cache hits never
@@ -10142,6 +10175,10 @@ async def stream_response(text: str, history: list = [], images: list = [], pdf:
             # the key_points setting isn't part of cache_key, so a student with it OFF still gets
             # a cache hit here; strip the section back out before it's ever sent to them.
             yield cached_row["answer"] if key_points else _strip_key_points_section(cached_row["answer"])
+            # No provider call happened for this turn -- there is no real model name to report (and
+            # no schema change here to let answer_cache remember the one that first produced it), so
+            # this sentinel is what a feedback vote on a cache hit records instead of a guess or null.
+            yield _encode_answer_model_marker("cached")
             return
         _cache_log("miss")
     else:
@@ -10618,6 +10655,8 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                 yield f"\n\n_Note: {resolved_images.dropped_count} earlier {noun} left out of this answer._"
             if resolved_pdfs and resolved_pdfs.file_info_updates:
                 yield _encode_pdf_file_info_marker(resolved_pdfs.file_info_updates)
+            if media_charge_sink.get("provider"):
+                yield _encode_answer_model_marker(media_charge_sink["provider"])
             return
         else:
             # Running-summary layer -- fired here, as early as possible (before the main model
@@ -11085,6 +11124,8 @@ options in the question, ignore this instruction entirely.""" if (images or pdf)
                     new_summary = None
                 if new_summary:
                     yield _encode_running_summary_marker(new_summary)
+            if billing_context.get("provider"):
+                yield _encode_answer_model_marker(billing_context["provider"])
             if billing_context.get("output_capped"):
                 yield _encode_output_capped_marker()
     except Exception as e:
@@ -22408,12 +22449,35 @@ async def admin_resolve_diagram_reports(diagram_id: int, _: None = Depends(verif
 # the client-sent text is only a fallback for a vote cast before that row has been saved, and is
 # labelled text_source='client' so the admin view can tell the two apart.
 #
+# model is the SAME idea, read off the same stored chats row: chat.html stamps the provider that
+# actually produced an answer straight onto the saved AI message (see ANSWER_MODEL_MARKER_PREFIX),
+# so _feedback_text_from_chat below returns it alongside question/answer and feedback_vote uses it
+# directly, falling back to _infer_feedback_model's provider_usage_log guess only when the stored
+# message predates that marker (model is None there). Either way it is sanitized against
+# KNOWN_FEEDBACK_MODELS before ever reaching the insert -- the stored message came from the
+# student's own browser, which can write anything to its own chats row.
+#
 # Never log question_text/answer_text/comment/admin_note -- these are student conversations.
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 FEEDBACK_ADMIN_PAGE_SIZE = 25
 FEEDBACK_SELECT = "id,user_id,chat_id,msg_index,question_text,answer_text,rating,comment,created_at,reviewed,reviewed_at,admin_note,model,text_source"
 _FEEDBACK_MAX_TEXT = 50000
+
+# The only values response_feedback.model is ever allowed to hold. Mirrors provider_usage_log's
+# own CHECK constraint (alter_provider_usage_log_cache_hits_and_endpoints.sql) minus
+# 'gemini-3.5-flash-lite-cache-storage' (an internal cache-storage cost row, never an answer a
+# student can rate), plus "cached" for an answer served from the shared answer_cache (see
+# ANSWER_MODEL_MARKER_PREFIX's cache-hit use -- there's no real provider name to report there, and
+# no schema change here to teach answer_cache which provider first produced the cached text).
+KNOWN_FEEDBACK_MODELS = {"deepseek-flash", "deepseek-v4-flash", "qwen-flash", "gemini-3.5-flash-lite", "cached"}
+
+def _sanitize_feedback_model(value) -> Optional[str]:
+    """None for anything that isn't an exact, known model name -- including a student-editable
+    value that was never anything close, not just a typo'd one. The admin Feedback page's model
+    filter/column trusts whatever lands in this column, so an unrecognized string is stored as
+    null (same as "no model known yet") rather than passed through verbatim."""
+    return value if isinstance(value, str) and value in KNOWN_FEEDBACK_MODELS else None
 
 def _is_uuid(value) -> bool:
     return isinstance(value, str) and bool(_UUID_RE.match(value))
@@ -22442,8 +22506,12 @@ class FeedbackReviewRequest(BaseModel):
     note: Optional[str] = None
 
 async def _feedback_text_from_chat(user_id: str, chat_id: str, msg_index: int):
-    """(question, answer, ai_message_time) from the student's own stored chat, or None if the row
-    or that message isn't there (yet) / isn't an AI message."""
+    """(question, answer, ai_message_time, ai_model) from the student's own stored chat, or None
+    if the row or that message isn't there (yet) / isn't an AI message. ai_model is whatever
+    chat.html last stamped onto this exact message (None for one saved before that existed, or
+    for a retried message sitting on a version carrying no model of its own) -- feedback_vote
+    sanitizes it before trusting it, same as any other value that ultimately traces back to the
+    student's own browser."""
     try:
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/chats", headers=ADMIN_HEADERS,
@@ -22462,7 +22530,7 @@ async def _feedback_text_from_chat(user_id: str, chat_id: str, msg_index: int):
         return None
     prev = messages[msg_index - 1] if msg_index > 0 else None
     question = prev.get("text") if isinstance(prev, dict) and prev.get("role") == "user" else None
-    return question, ai_msg["text"], ai_msg.get("time")
+    return question, ai_msg["text"], ai_msg.get("time"), ai_msg.get("model")
 
 async def _infer_feedback_model(user_id: str, ai_time: str):
     """Best-effort: the provider of this user's /chat call logged closest to when the rated reply
@@ -22532,9 +22600,14 @@ async def feedback_vote(req: FeedbackVoteRequest, verified_user_id: str = Depend
 
         stored = await _feedback_text_from_chat(verified_user_id, req.chat_id, req.msg_index) if req.chat_id else None
         if stored:
-            question, answer, ai_time = stored
+            question, answer, ai_time, ai_model = stored
             text_source = "server"
-            model = await _infer_feedback_model(verified_user_id, ai_time)
+            # Prefer the model chat.html stamped onto this exact answer when it was generated --
+            # the nearest-row provider_usage_log guess is a fallback only, for a message saved
+            # before that marker existed (see ANSWER_MODEL_MARKER_PREFIX/_infer_feedback_model).
+            model = _sanitize_feedback_model(ai_model)
+            if model is None:
+                model = await _infer_feedback_model(verified_user_id, ai_time)
         else:
             question = (req.question_text or "")[:_FEEDBACK_MAX_TEXT] or None
             answer = (req.answer_text or "")[:_FEEDBACK_MAX_TEXT] or None
@@ -22617,16 +22690,20 @@ def _created_at_range_filters(date_from: Optional[str], date_to: Optional[str]) 
 
 @app.get("/admin/feedback")
 async def admin_feedback_list(
-    rating: str = "down", reviewed: str = "false",
+    rating: str = "down", reviewed: str = "false", model: str = "all",
     date_from: Optional[str] = None, date_to: Optional[str] = None,
     page: int = 1, _: None = Depends(verify_admin)
 ):
     """Newest first, 25 per page. date_from/date_to are ISO timestamps (the admin page sends the
-    browser's local midnight boundaries), date_to exclusive."""
+    browser's local midnight boundaries), date_to exclusive. model is one of KNOWN_FEEDBACK_MODELS,
+    "unknown" (model is null -- an older row, or one _infer_feedback_model couldn't match), or
+    "all"."""
     if rating not in ("up", "down", "all"):
         raise HTTPException(status_code=400, detail="rating must be up, down or all")
     if reviewed not in ("true", "false", "all"):
         raise HTTPException(status_code=400, detail="reviewed must be true, false or all")
+    if model != "all" and model != "unknown" and model not in KNOWN_FEEDBACK_MODELS:
+        raise HTTPException(status_code=400, detail="Invalid model")
     if page < 1 or page > 10000:
         raise HTTPException(status_code=400, detail="Invalid page")
     filters = []
@@ -22634,6 +22711,10 @@ async def admin_feedback_list(
         filters.append(("rating", f"eq.{rating}"))
     if reviewed != "all":
         filters.append(("reviewed", f"eq.{reviewed}"))
+    if model == "unknown":
+        filters.append(("model", "is.null"))
+    elif model != "all":
+        filters.append(("model", f"eq.{model}"))
     filters += _created_at_range_filters(date_from, date_to)
     try:
         resp = await async_client.get(

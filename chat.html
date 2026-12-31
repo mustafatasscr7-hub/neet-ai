@@ -8683,7 +8683,7 @@ function plainTextFromMarkdown(text) {
     // first retry instead of throwing.
     function ensureVersions(msg) {
       if (msg.versions) return;
-      msg.versions = [{ text: msg.text, diagram: msg.diagram, feedback: msg.feedback, feedbackId: msg.feedbackId }];
+      msg.versions = [{ text: msg.text, diagram: msg.diagram, model: msg.model, feedback: msg.feedback, feedbackId: msg.feedbackId }];
       msg.activeVersionIndex = 0;
     }
 
@@ -9162,6 +9162,7 @@ function plainTextFromMarkdown(text) {
       const v = msg.versions[newIndex];
       msg.text = v.text;
       msg.diagram = v.diagram;
+      msg.model = v.model;
       // Each version keeps its own vote -- switching must show THIS version's feedback, not
       // whichever version happened to be on screen when the student last clicked thumbs up/down.
       msg.feedback = v.feedback || null;
@@ -12436,6 +12437,20 @@ function plainTextFromMarkdown(text) {
         function decodeOutputCappedMarker() {
           return /\u0000CAPPED\u0000/.test(runningSummaryMarkerBuffer);
         }
+        // Carries whichever provider actually produced the visible answer text (server.py's
+        // ANSWER_MODEL_MARKER_PREFIX) -- same out-of-band trailer mechanism as RSUM/NCSEC/PDFINFO/
+        // CAPPED above. Saved onto the message's own `model` field below so a later thumbs up/down
+        // can read the real provider straight off this exact answer (POST /feedback re-reads the
+        // saved chats row server-side) instead of guessing afterward from provider_usage_log by
+        // timing -- see server.py's _infer_feedback_model for why that guess is unreliable.
+        function decodeAnswerModelMarker() {
+          const m = runningSummaryMarkerBuffer.match(/\u0000AIMODEL\u0000([A-Za-z0-9+/=]+)\u0000?/);
+          if (!m) return null;
+          try {
+            const bytes = Uint8Array.from(atob(m[1]), c => c.charCodeAt(0));
+            return new TextDecoder('utf-8').decode(bytes) || null;
+          } catch (e) { return null; }
+        }
         // Writes a refreshed uri/expiry onto every message in requestConversation whose own .pdf
         // ref matches -- mutates the SAME objects the next client.from('chats').update(...) call
         // already persists verbatim, so this needs no save of its own; it just has to run before
@@ -12761,6 +12776,7 @@ function plainTextFromMarkdown(text) {
         const newRunningSummary = inRunningSummaryMarker ? decodeRunningSummaryMarker() : null;
         const newNcertSectionsQuotes = inRunningSummaryMarker ? decodeNcertSectionsMarker() : null;
         const answerWasCapped = inRunningSummaryMarker ? decodeOutputCappedMarker() : false;
+        const newAnswerModel = inRunningSummaryMarker ? decodeAnswerModelMarker() : null;
         // Applied here, before any of the persistence branches below -- every one of them ends
         // in a client.from('chats').update({ messages: requestConversation }) that must already
         // see these refreshed uri/expiry values on whichever message(s) they belong to.
@@ -13036,7 +13052,7 @@ function plainTextFromMarkdown(text) {
         // the DOM the live stream built, never in the data that actually gets persisted
         // (localStorage and the `chats.messages` JSONB column both just serialize whatever shape
         // this object is, so adding a field here needs no migration on either side).
-        const newVersion = { text: fullText, diagram: isAutoEmbed ? diagramPrefetch : undefined, ncertQuotes: newNcertSectionsQuotes || undefined };
+        const newVersion = { text: fullText, diagram: isAutoEmbed ? diagramPrefetch : undefined, ncertQuotes: newNcertSectionsQuotes || undefined, model: newAnswerModel || undefined };
         let aiMsg;
         if (retryTarget) {
           // Same message, new version -- append to its history rather than pushing a second,
@@ -13053,6 +13069,7 @@ function plainTextFromMarkdown(text) {
             aiMsg.activeVersionIndex = aiMsg.versions.length - 1;
             aiMsg.text = newVersion.text;
             aiMsg.diagram = newVersion.diagram;
+            aiMsg.model = newVersion.model;
             // A retry is genuinely new content -- newVersion carries no feedback of its own, so
             // this correctly clears any vote/highlight left over from the version being replaced.
             aiMsg.feedback = null;
@@ -13070,7 +13087,7 @@ function plainTextFromMarkdown(text) {
             // "Something went wrong" row right underneath the answer that had just rendered
             // successfully. Starting fresh as the first version is exactly what the non-retry
             // branch below already does for a brand-new message -- there's nothing to version.
-            aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString(), fileSummary: isFileSummary || undefined };
+            aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, model: newVersion.model, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString(), fileSummary: isFileSummary || undefined };
             requestConversation[aiIndex] = aiMsg;
           }
           // The existing actions row (copy/retry/share/version-nav) already lives in
@@ -13085,7 +13102,7 @@ function plainTextFromMarkdown(text) {
           const keepTimeStr = aiMsg.time ? new Date(aiMsg.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : (oldActions.querySelector('.message-time')?.textContent || aiTimeStr);
           oldActions.replaceWith(buildActionsDiv('ai', keepTimeStr, aiMsg));
         } else {
-          aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString(), fileSummary: isFileSummary || undefined };
+          aiMsg = { role: 'ai', text: newVersion.text, diagram: newVersion.diagram, model: newVersion.model, versions: [newVersion], activeVersionIndex: 0, time: aiNow.toISOString(), fileSummary: isFileSummary || undefined };
           requestConversation.push(aiMsg);
           aiRow.querySelector('.message-content').appendChild(buildActionsDiv('ai', aiTimeStr, aiMsg));
         }
