@@ -1575,9 +1575,7 @@ const TRANSLATIONS = {
       neetYearCovers: 'Covers {days} days, until your NEET {year} exam',
       neetYearMinNote: '(minimum coverage period)',
       neetYearTbdNote: 'Date coming soon - flat annual pricing shown instead.',
-      footerNotePrefix: '*Prices in INR. NRI students see ',
-      footerNoteLink: 'international pricing',
-      footerNoteSuffix: '. No commitment - cancel anytime.',
+      footerNote: '*Prices in INR. No commitment - cancel anytime.',
       paymentsComingSoon: "Payments coming soon! We'll notify you."
     },
     hi: {
@@ -1634,9 +1632,7 @@ const TRANSLATIONS = {
       neetYearCovers: '{days} दिनों को कवर करता है, आपकी NEET {year} परीक्षा तक',
       neetYearMinNote: '(न्यूनतम कवरेज अवधि)',
       neetYearTbdNote: 'तारीख जल्द आ रही है - इसके बजाय फ्लैट वार्षिक मूल्य दिखाया गया है।',
-      footerNotePrefix: '*कीमतें INR में हैं। NRI छात्रों के लिए ',
-      footerNoteLink: 'अंतरराष्ट्रीय मूल्य निर्धारण',
-      footerNoteSuffix: ' देखें। कोई प्रतिबद्धता नहीं - कभी भी रद्द करें।',
+      footerNote: '*कीमतें INR में हैं। कोई प्रतिबद्धता नहीं - कभी भी रद्द करें।',
       paymentsComingSoon: 'भुगतान जल्द आ रहे हैं! हम आपको सूचित करेंगे।'
     }
   },

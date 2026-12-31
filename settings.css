@@ -93,7 +93,7 @@ body.light-mode #settingsModal .settings-nav-item.active { color: #0d0d0d !impor
 .account-row-label { font-size: 14px; color: #ececec; font-weight: 400; }
 .account-row-sub { font-size: 12px; color: #6b6b76; margin-top: 3px; }
 .account-pill-input { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.1); border-radius: 999px; padding: 8px 16px; color: #ececec; font-size: 13px; font-family: 'Inter', sans-serif; outline: none; transition: border-color 0.15s ease, background 0.15s ease; }
-.account-pill-input:focus { border-color: #7c3aed; background: rgba(255,255,255,0.06); }
+.account-pill-input:focus { border-color: #4f8ef7; background: rgba(255,255,255,0.06); }
 .account-pill-value { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 999px; padding: 8px 16px; color: #9a9aa5; font-size: 13px; font-family: 'Inter', sans-serif; }
 .account-pill-btn { background: transparent; border: 1px solid rgba(255,255,255,0.14); border-radius: 999px; padding: 8px 18px; color: #ccc; cursor: pointer; font-size: 12.5px; font-family: 'Inter', sans-serif; transition: background 0.15s ease, border-color 0.15s ease; white-space: nowrap; flex-shrink: 0; }
 .account-pill-btn:hover { background: rgba(255,255,255,0.07); border-color: rgba(255,255,255,0.24); }
@@ -102,7 +102,7 @@ body.light-mode .account-row { border-bottom-color: rgba(0,0,0,0.08) !important;
 body.light-mode .account-row-label { color: #16161d !important; }
 body.light-mode .account-row-sub { color: #8a8a94 !important; }
 body.light-mode .account-pill-input { background: #f5f5f7 !important; border-color: #d5d5dd !important; color: #16161d !important; }
-body.light-mode .account-pill-input:focus { border-color: #7c3aed !important; }
+body.light-mode .account-pill-input:focus { border-color: #4f8ef7 !important; }
 body.light-mode .account-pill-value { background: #f5f5f7 !important; border-color: #e0e0e5 !important; color: #6b6b76 !important; }
 body.light-mode .account-pill-btn { border-color: #d5d5dd !important; color: #3a3a42 !important; }
 body.light-mode .account-pill-btn:hover { background: #ececf0 !important; }
