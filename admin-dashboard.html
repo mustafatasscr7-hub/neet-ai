@@ -332,6 +332,9 @@
     .uc-table-wrap tr:last-child td { border-bottom: none; }
     .uc-table-wrap code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--fb-text-2); }
     .uc-rupee-note { color: var(--fb-muted); font-size: 11px; }
+    .uc-fail-warn { color: var(--fb-warn); }
+    .uc-fail-danger { color: var(--fb-down); }
+    .uc-last-failure { color: var(--fb-muted); font-size: 11px; }
     .uc-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
     .uc-plan-split { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
     .uc-plan-chip { background: var(--fb-surface-2); border: 1px solid var(--fb-border-strong); border-radius: 8px; padding: 8px 14px; font-size: 12px; color: var(--fb-text-2); }
@@ -1590,16 +1593,46 @@
       wrap.innerHTML = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="Daily spend, last 30 days">${bars}</svg>`;
     }
 
+    // ---------- Failed-call stats (Calls panel: Failed / fail rate / last failure) ----------
+    // failed/failure_rate/last_failure_at/last_failure_type come straight from
+    // admin_spend_by_provider/admin_spend_by_endpoint in admin_dashboard_stats.sql. A row's
+    // failed is null in exactly one case: the status column doesn't exist in this environment
+    // yet (admin_dashboard_stats.sql's own undefined_column fallback), rendered as "-" throughout.
+    // Otherwise failed is always a real (possibly zero) count, and failure_rate is
+    // failed / (calls+failed) * 100 to one decimal.
+    function ucFailureRateClass(rate) {
+      if (rate === null || rate === undefined) return '';
+      if (rate >= 5) return 'uc-fail-danger';
+      if (rate >= 2) return 'uc-fail-warn';
+      return '';
+    }
+
+    function ucFormatFailed(row) {
+      return (row.failed === null || row.failed === undefined) ? '–' : String(row.failed);
+    }
+
+    function ucFormatFailureRate(rate) {
+      return (rate === null || rate === undefined) ? '–' : rate.toFixed(1) + '%';
+    }
+
+    function ucFormatLastFailure(row) {
+      if (row.failed === null || row.failed === undefined) return '–';
+      if (!row.failed || !row.last_failure_at) return 'none';
+      const when = new Date(row.last_failure_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      return `${when} · ${escapeHtml(row.last_failure_type || 'error')}`;
+    }
+    // ---------- end failed-call stats ----------
+
     function ucRenderProviderTable(data) {
       const el = document.getElementById('ucProviderTable');
       if (!data || data.available === false) { el.innerHTML = '<div class="uc-empty">Not available yet — run admin_dashboard_stats.sql.</div>'; return; }
       const rows = data.rows || [];
       if (!rows.length) { el.innerHTML = '<div class="uc-empty">No calls in this range.</div>'; return; }
-      el.innerHTML = `<table><thead><tr><th>Provider / model</th><th>Calls</th><th>In</th><th>Out</th><th>Cached</th><th>Cost</th><th>Fallback</th><th>Capped</th></tr></thead><tbody>${
+      el.innerHTML = `<table><thead><tr><th>Provider / model</th><th>Calls</th><th>In</th><th>Out</th><th>Cached</th><th>Cost</th><th>Fallback</th><th>Capped</th><th>Failed</th><th>Fail rate</th><th>Last failure</th></tr></thead><tbody>${
         rows.map(r => {
           const fallbackPct = r.calls ? ((r.peak_count || 0) / r.calls * 100) : 0;
           const cappedPct = r.calls ? ((r.output_capped_count || 0) / r.calls * 100) : 0;
-          return `<tr><td>${escapeHtml(r.provider)}</td><td>${r.calls}</td><td>${formatTokens(r.input_tokens)}</td><td>${formatTokens(r.output_tokens)}</td><td>${formatTokens(r.cache_hit_tokens)}</td><td>${formatCost(r.cost)}</td><td>${fallbackPct.toFixed(0)}%</td><td>${cappedPct.toFixed(0)}%</td></tr>`;
+          return `<tr><td>${escapeHtml(r.provider)}</td><td>${r.calls}</td><td>${formatTokens(r.input_tokens)}</td><td>${formatTokens(r.output_tokens)}</td><td>${formatTokens(r.cache_hit_tokens)}</td><td>${formatCost(r.cost)}</td><td>${fallbackPct.toFixed(0)}%</td><td>${cappedPct.toFixed(0)}%</td><td>${ucFormatFailed(r)}</td><td class="${ucFailureRateClass(r.failure_rate)}">${ucFormatFailureRate(r.failure_rate)}</td><td class="uc-last-failure">${ucFormatLastFailure(r)}</td></tr>`;
         }).join('')
       }</tbody></table>`;
     }
@@ -1609,8 +1642,8 @@
       if (!data || data.available === false) { el.innerHTML = '<div class="uc-empty">Not available yet — run admin_dashboard_stats.sql.</div>'; return; }
       const rows = data.rows || [];
       if (!rows.length) { el.innerHTML = '<div class="uc-empty">No calls in this range.</div>'; return; }
-      el.innerHTML = `<table><thead><tr><th>Endpoint</th><th>Calls</th><th>In</th><th>Out</th><th>Cost</th></tr></thead><tbody>${
-        rows.map(r => `<tr><td>${escapeHtml(r.endpoint)}</td><td>${r.calls}</td><td>${formatTokens(r.input_tokens)}</td><td>${formatTokens(r.output_tokens)}</td><td>${formatCost(r.cost)}</td></tr>`).join('')
+      el.innerHTML = `<table><thead><tr><th>Endpoint</th><th>Calls</th><th>In</th><th>Out</th><th>Cost</th><th>Failed</th><th>Fail rate</th><th>Last failure</th></tr></thead><tbody>${
+        rows.map(r => `<tr><td>${escapeHtml(r.endpoint)}</td><td>${r.calls}</td><td>${formatTokens(r.input_tokens)}</td><td>${formatTokens(r.output_tokens)}</td><td>${formatCost(r.cost)}</td><td>${ucFormatFailed(r)}</td><td class="${ucFailureRateClass(r.failure_rate)}">${ucFormatFailureRate(r.failure_rate)}</td><td class="uc-last-failure">${ucFormatLastFailure(r)}</td></tr>`).join('')
       }</tbody></table>`;
     }
 
