@@ -145,7 +145,7 @@
     .choose-test-title { color: #ececec; }
     .choose-test-meta { color: #999; }
     .ctc-blue { --color: #4f8ef7; }
-    .ctc-purple { --color: #8b5cf6; }
+    .ctc-slate { --color: #64748b; }
     body.light-mode .choose-test-card { background: #ffffff !important; border-color: #e3e3ea !important; box-shadow: 0 1px 3px rgba(0,0,0,0.04) !important; }
     body.light-mode .choose-test-card:hover { border-color: var(--color) !important; background: #fafafc !important; }
     body.light-mode .choose-test-title { color: #0d0d0d !important; }
@@ -207,7 +207,7 @@
     body.light-mode .grid-btn.current { border-color: #4f8ef7 !important; background: #4f8ef71a !important; color: #4f8ef7 !important; }
     body.light-mode .grid-btn.answered { background: #4f8ef7 !important; border-color: #4f8ef7 !important; color: #ffffff !important; }
     body.light-mode .grid-btn.marked { background: #f9731618 !important; border-color: #f97316 !important; color: #f97316 !important; }
-    body.light-mode .grid-btn.answered.marked { background: #a855f7 !important; border-color: #a855f7 !important; color: #ffffff !important; }
+    body.light-mode .grid-btn.answered.marked { background: #64748b !important; border-color: #64748b !important; color: #ffffff !important; }
 
     body.light-mode .legend { border-color: #e3e3ea !important; }
     body.light-mode .legend-item { color: #55555f !important; }
@@ -416,7 +416,7 @@
             <div class="choose-test-title" style="font-size:clamp(16px, 4vw, 18px);font-weight:800;margin-bottom:6px;" data-i18n="mocktest.fullMockTest">Full Mock Test</div>
             <div class="choose-test-meta" style="font-size:12.5px;font-weight:400;" data-i18n="mocktest.fullMockMeta">180 Qs · 3h 20m · Max 720 marks</div>
           </button>
-          <button class="choose-test-card ctc-purple" onclick="window.location.href='./personalised-test.html'">
+          <button class="choose-test-card ctc-slate" onclick="window.location.href='./personalised-test.html'">
             <div class="choose-test-title" style="font-size:clamp(16px, 4vw, 18px);font-weight:800;margin-bottom:6px;" data-i18n="mocktest.personalisedTest">Personalised Test</div>
             <div class="choose-test-meta" style="font-size:12.5px;font-weight:400;" data-i18n="mocktest.personalisedMeta">Pick subject, chapter & count</div>
           </button>
@@ -463,7 +463,7 @@
       <div class="legend">
         <div class="legend-item"><div class="legend-dot" style="background:#4f8ef7;"></div> <span data-i18n="mocktest.answered">Answered</span></div>
         <div class="legend-item"><div class="legend-dot" style="background:#f97316;border:1px solid #f97316;"></div> <span data-i18n="mocktest.marked">Marked</span></div>
-        <div class="legend-item"><div class="legend-dot" style="background:#a855f7;"></div> <span data-i18n="mocktest.markedAns">Marked+Ans</span></div>
+        <div class="legend-item"><div class="legend-dot" style="background:#64748b;"></div> <span data-i18n="mocktest.markedAns">Marked+Ans</span></div>
         <div class="legend-item"><div class="legend-dot" style="background:#1a1a1a;border:1px solid #2a2a2a;"></div> <span data-i18n="mocktest.notVisited">Not visited</span></div>
       </div>
       <div class="stats-bar">

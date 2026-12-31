@@ -410,7 +410,7 @@
     .account-row-label { font-size: 14px; color: #ececec; font-weight: 400; }
     .account-row-sub { font-size: 12px; color: #6b6b76; margin-top: 3px; }
     .account-pill-input { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.1); border-radius: 999px; padding: 8px 16px; color: #ececec; font-size: 13px; font-family: 'Inter', sans-serif; outline: none; transition: border-color 0.15s ease, background 0.15s ease; }
-    .account-pill-input:focus { border-color: #7c3aed; background: rgba(255,255,255,0.06); }
+    .account-pill-input:focus { border-color: #4f8ef7; background: rgba(255,255,255,0.06); }
     .account-pill-value { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 999px; padding: 8px 16px; color: #9a9aa5; font-size: 13px; font-family: 'Inter', sans-serif; }
     .account-pill-btn { background: transparent; border: 1px solid rgba(255,255,255,0.14); border-radius: 999px; padding: 8px 18px; color: #ccc; cursor: pointer; font-size: 12.5px; font-family: 'Inter', sans-serif; transition: background 0.15s ease, border-color 0.15s ease; white-space: nowrap; flex-shrink: 0; }
     .account-pill-btn:hover { background: rgba(255,255,255,0.07); border-color: rgba(255,255,255,0.24); }
@@ -419,7 +419,7 @@
     body.light-mode .account-row-label { color: #16161d !important; }
     body.light-mode .account-row-sub { color: #8a8a94 !important; }
     body.light-mode .account-pill-input { background: #f5f5f7 !important; border-color: #d5d5dd !important; color: #16161d !important; }
-    body.light-mode .account-pill-input:focus { border-color: #7c3aed !important; }
+    body.light-mode .account-pill-input:focus { border-color: #4f8ef7 !important; }
     body.light-mode .account-pill-value { background: #f5f5f7 !important; border-color: #e0e0e5 !important; color: #6b6b76 !important; }
     body.light-mode .account-pill-btn { border-color: #d5d5dd !important; color: #3a3a42 !important; }
 
@@ -1570,7 +1570,7 @@
     body.light-mode .inline-diagram-caption { color: #55555f !important; }
     body.light-mode .diagram-skeleton { background: linear-gradient(100deg, #ececf0 30%, #f7f7fa 50%, #ececf0 70%) !important; background-size: 200% 100% !important; }
     body.light-mode .diagram-modal-box { background: #ffffff !important; }
-    body.light-mode .diagram-modal-title { color: #7c3aed !important; }
+    body.light-mode .diagram-modal-title { color: #4f8ef7 !important; }
     body.light-mode .diagram-modal-close { color: #7a7a85 !important; }
     body.light-mode .diagram-modal-imgframe { background: #f5f5f7 !important; }
     body.light-mode .diagram-modal-caption { color: #55555f !important; }
@@ -1970,10 +1970,10 @@
     body.light-mode .quoted-context-box { background: rgba(0,0,0,0.04) !important; color: #777 !important; }
     /* "Explain simply" quotes get a distinct accent so multiple stacked quote boxes (multi-quote
        support, 2026-09-22) are visually distinguishable by mode at a glance, not just by text. */
-    .quoted-context-box.quoted-context-explain { border-left-color: #a78bfa; }
-    .quoted-context-box .quote-mode-label { color: #a78bfa; font-weight: 600; }
-    body.light-mode .quoted-context-box .quote-mode-label { color: #7c3aed !important; }
-    /* Cross-page handoff from pyqbank.html's "Ask AI" chip -- blue site accent, not purple, to
+    .quoted-context-box.quoted-context-explain { border-left-color: #c4c4cc; }
+    .quoted-context-box .quote-mode-label { color: #c4c4cc; font-weight: 600; }
+    body.light-mode .quoted-context-box .quote-mode-label { color: #5a5a66 !important; }
+    /* Cross-page handoff from pyqbank.html's "Ask AI" chip -- blue site accent, to
        stay visually distinct from the "Explain simply" mode above. */
     .quoted-context-box.quoted-context-pyq { border-left-color: #4f8ef7; }
     .quoted-context-box.quoted-context-pyq .quote-mode-label { color: #4f8ef7; }
@@ -2043,11 +2043,11 @@
     .pyq-btn:hover { filter: brightness(1.15); }
     .pyq-btn:active { transform: scale(0.97); }
     body.light-mode .pyq-btn { background: #4f8ef71a !important; color: #2f6bd1 !important; }
-    .diagram-btn { margin: 0; background: #a78bfa1c; border: none; color: #a78bfa; padding: 8px 16px; border-radius: 9px; cursor: pointer; font-size: 12px; font-weight: 600; font-family: 'Inter', sans-serif; transition: filter 0.15s ease, transform 0.1s ease; }
+    .diagram-btn { margin: 0; background: #8a8a941c; border: none; color: #b5b5bd; padding: 8px 16px; border-radius: 9px; cursor: pointer; font-size: 12px; font-weight: 600; font-family: 'Inter', sans-serif; transition: filter 0.15s ease, transform 0.1s ease; }
     .diagram-btn:hover:not(:disabled) { filter: brightness(1.15); }
     .diagram-btn:active:not(:disabled) { transform: scale(0.97); }
     .diagram-btn:disabled { cursor: default; opacity: 0.6; }
-    body.light-mode .diagram-btn { background: #a78bfa1a !important; color: #7c3aed !important; }
+    body.light-mode .diagram-btn { background: #8a8a941a !important; color: #5a5a66 !important; }
     .alt-method-wrap { margin-top: 10px; }
     .alt-method-toggle { margin: 0; background: transparent; border: none; color: #888; padding: 4px 0; cursor: pointer; font-size: 12px; font-family: 'Inter', sans-serif; text-decoration: underline; text-underline-offset: 2px; }
     .alt-method-toggle:hover { color: #ccc; }
@@ -2706,7 +2706,7 @@
         </div>
        <div id="limitBanner" style="display:none;border-bottom:1px solid #1e1e1e;padding:10px 6px;margin-bottom:6px;align-items:center;justify-content:space-between;gap:12px;">
           <span id="limitBannerText" style="font-size:12px;color:#666;" data-i18n="chat.dailyLimitReached">Daily limit reached - resets at midnight</span>
-          <button id="limitBannerBtn" onclick="window.location.href='/pricing.html'" style="background:linear-gradient(135deg,#4f8ef7,#7c3aed);border:none;color:white;padding:5px 14px;border-radius:6px;cursor:pointer;font-size:11px;font-weight:600;font-family:Inter,sans-serif;white-space:nowrap;flex-shrink:0;" data-i18n="chat.upgradeToPro">Upgrade to Pro →</button>
+          <button id="limitBannerBtn" onclick="window.location.href='/pricing.html'" style="background:#4f8ef7;border:none;color:white;padding:5px 14px;border-radius:6px;cursor:pointer;font-size:11px;font-weight:600;font-family:Inter,sans-serif;white-space:nowrap;flex-shrink:0;" data-i18n="chat.upgradeToPro">Upgrade to Pro →</button>
         </div>
         <div id="longChatNudge" style="display:none;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 10px;padding:8px 12px;margin-bottom:8px;border-radius:10px;background:#141c26;border:1px solid #1d3550;">
           <span style="font-size:12px;color:#9cc3f0;min-width:0;flex:1 1 auto;" data-i18n="chat.longChatNudge">Long chat. A new chat gives faster answers.</span>
@@ -6980,7 +6980,7 @@ let selectedImages = [];
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;width:100%;';
       const title = document.createElement('h3');
       title.className = 'diagram-modal-title';
-      title.style.cssText = 'margin:0;color:#a78bfa;font-size:15px;';
+      title.style.cssText = 'margin:0;color:#4f8ef7;font-size:15px;';
       title.textContent = diagramDisplayName(diagram);
       header.appendChild(title);
 
@@ -15831,7 +15831,7 @@ function plainTextFromMarkdown(text) {
               <span class="usage-section-stat" style="color:#4ade80;">${t('chat', 'referralBonusActive')}</span>
             </div>
             <div class="usage-bar-track">
-              <div class="usage-bar-fill" style="width:${bonusPercent}%;background:linear-gradient(90deg,#a78bfa,#7c3aed);"></div>
+              <div class="usage-bar-fill" style="width:${bonusPercent}%;background:linear-gradient(90deg,#a9c9fb,#4f8ef7);"></div>
             </div>
             <div class="usage-section-sub">${t('chat', 'referralBonusSub')}</div>
           </div>
@@ -16554,7 +16554,7 @@ function openSettings() {
               <div class="account-row-label" data-i18n="chat.displayName">Display Name</div>
               <div id="displayNameInputGroup" style="display:flex;gap:8px;align-items:center;">
                 <input id="displayNameInput" type="text" class="account-pill-input" value="${document.querySelector('.profile-name')?.textContent || ''}" oninput="onDisplayNameInput()" />
-                <button id="displayNameSaveBtn" class="dn-save-btn" onclick="saveDisplayName()" style="padding:8px 16px;border-radius:999px;background:linear-gradient(135deg,#4f8ef7,#7c3aed);border:none;color:white;cursor:pointer;font-size:12px;font-family:Inter,sans-serif;flex-shrink:0;">Save</button>
+                <button id="displayNameSaveBtn" class="dn-save-btn" onclick="saveDisplayName()" style="padding:8px 16px;border-radius:999px;background:#4f8ef7;border:none;color:white;cursor:pointer;font-size:12px;font-family:Inter,sans-serif;flex-shrink:0;">Save</button>
               </div>
             </div>
             ${(() => {
