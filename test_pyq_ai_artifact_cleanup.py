@@ -75,6 +75,19 @@ def test_citation_mid_sentence_and_multiple_citations():
     check("case-insensitive marker", has_ai_leak_artifacts("Something [CITE: 9] here"))
 
 
+def test_cite_start_marker_is_cleaned():
+    print("\n# The colon-less \"[cite_start]\" marker (no id list) is also stripped")
+    check("detected", has_ai_leak_artifacts("Something [cite_start]is cited here."))
+    check("stripped", strip_ai_leak_artifacts("Something [cite_start]is cited here.")
+          == "Something is cited here.")
+    check("case-insensitive", has_ai_leak_artifacts("[CITE_START]leading marker"))
+    check("paired with a trailing [cite: N] in the same sentence",
+          strip_ai_leak_artifacts("[cite_start]The mitochondria is the powerhouse. [cite: 5]")
+          == "The mitochondria is the powerhouse.")
+    check("an unrelated bracket is never touched",
+          not has_ai_leak_artifacts("[citeword] and [citation needed] are not this marker"))
+
+
 def test_code_fence_alone_is_cleaned():
     print("\n# A stray code fence (with or without a language tag) is stripped, content inside kept")
     check("bare fence", has_ai_leak_artifacts("before ``` after"))
@@ -106,6 +119,7 @@ def test_every_vision_prompt_now_warns_against_citations_and_fences():
     }
     for name, prompt in prompts.items():
         check(f"{name} mentions [cite: ...]", "[cite:" in prompt, prompt)
+        check(f"{name} mentions [cite_start]", "[cite_start]" in prompt, prompt)
         check(f"{name} forbids code fences", "```" in prompt, prompt)
 
 
@@ -284,6 +298,7 @@ def test_pyq_search_warning_flags_a_row_with_a_leftover_artifact():
 def main():
     test_real_example_is_cleaned_to_the_intended_value()
     test_citation_mid_sentence_and_multiple_citations()
+    test_cite_start_marker_is_cleaned()
     test_code_fence_alone_is_cleaned()
     test_clean_text_is_never_touched()
     test_empty_and_none_are_safe()

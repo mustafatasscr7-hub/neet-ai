@@ -114,6 +114,7 @@
      own accent color rather than the orange contractor-pdf-review.html uses for the same badge. */
   #needsFixBtn.has-items { border-color: #4f8ef780; color: #4f8ef7; }
   .nf-badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #4f8ef720; color: #4f8ef7; }
+  .nf-uploader { font-size: 11px; color: #888; }
   .nf-note { font-size: 12px; line-height: 1.5; padding: 10px 12px; border-radius: 8px; background: #4f8ef714; border: 1px solid #4f8ef750; color: #ececec; margin: 10px 0 12px; white-space: pre-wrap; }
   .nf-note b { color: #4f8ef7; }
   .nf-fix-count { display: inline-block; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #4f8ef720; color: #4f8ef7; margin-top: 8px; }
@@ -386,6 +387,7 @@
       <div id="needsFixCardsView" style="display:none;">
         <button type="button" class="action-btn" style="margin-bottom:10px;" onclick="needsFixBackToPicker()">&larr; All mocks</button>
         <div class="mock-subject-tabs" id="needsFixSubjectTabs" style="margin-bottom:10px;"></div>
+        <div class="mock-subject-tabs" id="needsFixUploaderTabs" style="margin-bottom:10px;"></div>
         <div id="needsFixCardsSummary" style="font-size:12px;color:#888;margin-bottom:10px;"></div>
         <button type="button" class="action-btn primary" id="needsFixSaveAllBtn" style="margin-bottom:12px;" onclick="saveAllNeedsFix()">Save all</button>
         <div id="needsFixList"></div>
@@ -564,6 +566,8 @@
   let nfImages = {};            // row id -> {diagram_url, option_a_diagram_url, ...}, kept in sync with uploads
   let nfSelectedMock = null;    // null = picker view, else the mock_name drilled into
   let nfSubjectFilter = '';     // '' (All) | 'Physics' | 'Chemistry' | 'Biology', scoped to nfSelectedMock
+  let nfUploaderFilter = '';    // '' (All) | an uploader_name value, scoped to nfSelectedMock -- admin sees every
+                                 // uploader's rows here by design, this just narrows the view to one at a time
 
   // Uploaded mocks (read-only browse + add-in-between) -- same two-step picker/cards shape as
   // the Needs fix queue above, against the existing GET /admin/mock-exams-status (picker) and
@@ -4375,6 +4379,7 @@
   function selectNeedsFixMock(encodedName) {
     nfSelectedMock = decodeURIComponent(encodedName);
     nfSubjectFilter = '';
+    nfUploaderFilter = '';
     renderNeedsFixView();
   }
 
@@ -4385,6 +4390,15 @@
 
   function needsFixRowsForSelectedMock() {
     return nfRows.filter(r => r.mock_name === nfSelectedMock);
+  }
+
+  // Both filters combined -- the single helper every card-producing/saving spot below uses, so
+  // the subject and uploader filters always narrow the same way instead of three independently
+  // maintained .filter() chains drifting apart.
+  function needsFixVisibleRows() {
+    return needsFixRowsForSelectedMock()
+      .filter(r => !nfSubjectFilter || r.subject === nfSubjectFilter)
+      .filter(r => !nfUploaderFilter || (nfUploaderFilter === '__unknown__' ? !r.uploader_name : r.uploader_name === nfUploaderFilter));
   }
 
   function renderNeedsFixSubjectTabs() {
@@ -4403,13 +4417,38 @@
     renderNeedsFixCardsView();
   }
 
+  // Admin sees every uploader's needs_fix rows here by design (unlike the contractor's own
+  // scoped queue) -- this tab row is just a view filter, never a server-side restriction, built
+  // from whatever uploader_name values are actually present for this mock (so it still works if
+  // a new uploader ever shows up, without a hardcoded name list).
+  function renderNeedsFixUploaderTabs() {
+    const rows = needsFixRowsForSelectedMock();
+    const names = [...new Set(rows.map(r => r.uploader_name).filter(Boolean))].sort();
+    const hasUnknown = rows.some(r => !r.uploader_name);
+    const tabs = [['', 'All uploaders', rows.length],
+                  ...names.map(n => [n, n, rows.filter(r => r.uploader_name === n).length])];
+    if (hasUnknown) tabs.push(['__unknown__', '(unknown)', rows.filter(r => !r.uploader_name).length]);
+    const tabsEl = document.getElementById('needsFixUploaderTabs');
+    if (tabs.length <= 2) { tabsEl.innerHTML = ''; return; } // only one real uploader for this mock -- nothing to filter
+    tabsEl.innerHTML = tabs.map(([value, label, count]) =>
+      `<button type="button" class="mock-subject-tab${nfUploaderFilter === value ? ' active' : ''}" onclick="selectNeedsFixUploaderTab('${value}')">${escapeHtml(label)} <span class="mock-subject-tab-approved">${count}</span></button>`
+    ).join('');
+  }
+
+  function selectNeedsFixUploaderTab(uploader) {
+    nfUploaderFilter = uploader;
+    renderNeedsFixCardsView();
+  }
+
   function renderNeedsFixCardsView() {
     renderNeedsFixSubjectTabs();
-    const rows = needsFixRowsForSelectedMock()
-      .filter(r => !nfSubjectFilter || r.subject === nfSubjectFilter)
+    renderNeedsFixUploaderTabs();
+    const rows = needsFixVisibleRows()
       .sort((a, b) => (a.mock_position ?? 9999) - (b.mock_position ?? 9999));
+    const filterLabel = [nfSubjectFilter, nfUploaderFilter === '__unknown__' ? '(unknown)' : nfUploaderFilter]
+      .filter(Boolean).join(' - ');
     document.getElementById('needsFixCardsSummary').textContent =
-      `${rows.length} question(s) in ${nfSelectedMock}${nfSubjectFilter ? ' - ' + nfSubjectFilter : ''}.`;
+      `${rows.length} question(s) in ${nfSelectedMock}${filterLabel ? ' - ' + filterLabel : ''}.`;
     const listEl = document.getElementById('needsFixList');
     if (!rows.length) { listEl.innerHTML = '<div class="empty-hint">Nothing to fix here.</div>'; return; }
     listEl.innerHTML = rows.map(nfCardHtml).join('');
@@ -4448,6 +4487,7 @@
         <div class="q-block-header">
           <span class="q-number">${mockQNumberLabel(r.mock_position)}</span>
           <span class="nf-badge">Needs fix</span>
+          <span class="nf-uploader">Uploaded by ${escapeHtml(r.uploader_name || 'Unknown uploader')}</span>
         </div>
         ${r.fix_count ? `<div class="nf-fix-count${r.fix_count >= 2 ? ' nf-fix-count-strong' : ''}">Sent for fix ${r.fix_count} time${r.fix_count === 1 ? '' : 's'}</div>` : ''}
         <div class="nf-note"><b>Reviewer's note:</b> ${escapeHtml(r.review_note || '(no note)')}</div>
@@ -4667,10 +4707,13 @@
       delete nfImages[id];
       recomputeNfMocksFromRows();
       updateNeedsFixButton();
-      const remaining = needsFixRowsForSelectedMock().filter(r => !nfSubjectFilter || r.subject === nfSubjectFilter);
+      const remaining = needsFixVisibleRows();
+      const filterLabel = [nfSubjectFilter, nfUploaderFilter === '__unknown__' ? '(unknown)' : nfUploaderFilter]
+        .filter(Boolean).join(' - ');
       document.getElementById('needsFixCardsSummary').textContent =
-        `${remaining.length} question(s) in ${nfSelectedMock}${nfSubjectFilter ? ' - ' + nfSubjectFilter : ''}.`;
+        `${remaining.length} question(s) in ${nfSelectedMock}${filterLabel ? ' - ' + filterLabel : ''}.`;
       renderNeedsFixSubjectTabs();
+      renderNeedsFixUploaderTabs();
       setTimeout(() => {
         cardEl.remove();
         if (!remaining.length) document.getElementById('needsFixList').innerHTML = '<div class="empty-hint">Nothing to fix here.</div>';
@@ -4687,7 +4730,7 @@
 
   async function saveAllNeedsFix() {
     const btn = document.getElementById('needsFixSaveAllBtn');
-    const ids = needsFixRowsForSelectedMock().filter(r => !nfSubjectFilter || r.subject === nfSubjectFilter).map(r => r.id);
+    const ids = needsFixVisibleRows().map(r => r.id);
     if (!ids.length) return;
     const originalLabel = btn.textContent;
     btn.disabled = true;

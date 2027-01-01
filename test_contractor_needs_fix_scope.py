@@ -153,6 +153,26 @@ def test_own_row_is_listed_with_its_note():
     check("the audit note is present", rows[0].get("review_note") == "auto: blank option without picture (audit 2026-12-31)", rows)
 
 
+def test_needs_fix_counts_cover_both_sources_regardless_of_requested_source():
+    print("\n# needs_fix_count_pyq/needs_fix_count_mock are both reported, whichever source was requested")
+    fake = setup()
+    fake.tables["pyq"] = [
+        pyq_row(uploader_name=CONTRACTOR_NAME, source="pyq", question="own pyq 1"),
+        pyq_row(uploader_name=CONTRACTOR_NAME, source="pyq", question="own pyq 2"),
+        pyq_row(uploader_name=CONTRACTOR_NAME, source="mock", mock_name="Mock 1", question="own mock 1"),
+        # Another uploader's rows (both sources) must never inflate either count.
+        pyq_row(uploader_name="Admin", uploaded_by="admin", source="pyq", question="admin pyq"),
+        pyq_row(uploader_name="Admin", uploaded_by="admin", source="mock", mock_name="Mock 1", question="admin mock"),
+    ]
+    tc = TestClient(server.app)
+    data_pyq = tc.get("/contractor/pyq-needs-fix", headers=CONTRACTOR).json()
+    check("default (source=pyq) request still reports both counts",
+          data_pyq.get("needs_fix_count_pyq") == 2 and data_pyq.get("needs_fix_count_mock") == 1, data_pyq)
+    data_mock = tc.get("/contractor/pyq-needs-fix?source=mock", headers=CONTRACTOR).json()
+    check("source=mock request reports the identical pair of counts",
+          data_mock.get("needs_fix_count_pyq") == 2 and data_mock.get("needs_fix_count_mock") == 1, data_mock)
+
+
 def test_another_uploaders_row_is_never_listed_or_editable():
     print("\n# Another uploader's needs_fix row (e.g. Admin's) never appears, and can't be fixed from here")
     fake = setup()
@@ -221,6 +241,7 @@ def test_contractor_key_still_gets_401_on_admin_only_routes():
 
 def main():
     test_own_row_is_listed_with_its_note()
+    test_needs_fix_counts_cover_both_sources_regardless_of_requested_source()
     test_another_uploaders_row_is_never_listed_or_editable()
     test_send_back_resets_status_to_pending()
     test_contractor_key_still_gets_401_on_admin_only_routes()

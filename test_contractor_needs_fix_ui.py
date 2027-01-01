@@ -1,7 +1,8 @@
 """UI test for contractor-pdf-review.html's "Needs fix" tab: the header button shows a count
 badge as soon as the page loads (not just after opening the panel), the panel lists the
-contractor's own needs_fix row with the admin's note shown prominently, and the "Done - send
-back for review" button posts the fix and resubmits it.
+contractor's own needs_fix row with the admin's note shown prominently, the "Done - send
+back for review" button posts the fix and resubmits it, and the badge reports PYQ and Mock
+counts side by side rather than only whichever source is currently active.
 
 Drives the real contractor-pdf-review.html entirely offline, same harness as
 test_admin_pyq_review_gate_ui.py/test_pyq_mark_duplicate_ui.py: a background static file server,
@@ -56,7 +57,11 @@ MOCK_FETCH = """(initialState) => {
         if (path === '/api/contractor-pdf-review/verify') return json({ uploader_names: ['Mr. Md Moniruzzaman'] });
         if (path === '/api/admin/pdf-review-config') return json({ hindi_uploads_enabled: true });
         if (path === '/api/contractor/pyq-needs-fix') {
-            return json({ rows: window.__state.needsFixRows, pending_count: 0, resubmitted_count: 0 });
+            return json({
+                rows: window.__state.needsFixRows, pending_count: 0, resubmitted_count: 0,
+                needs_fix_count_pyq: window.__state.needsFixCountPyq ?? 0,
+                needs_fix_count_mock: window.__state.needsFixCountMock ?? 0,
+            });
         }
         if (path.startsWith('/api/contractor/pyq-fix/')) return json(window.__state.fixResponse);
         return json({});
@@ -126,6 +131,17 @@ def main():
             after_text = page.text_content(f"#fix-card-{QUESTION_ID}")
             check("the card now shows the resubmitted confirmation", "waiting for review" in after_text.lower(), after_text)
             page.close()
+
+            print("\n# The badge shows BOTH counts at once (PYQ and Mock), even while only the PYQ tab is open")
+            page2 = new_page({
+                "needsFixRows": [NEEDS_FIX_ROW], "fixResponse": {}, "needsFixCountPyq": 1, "needsFixCountMock": 3,
+            })
+            page2.wait_for_function(
+                "window.__calls.some(c => c.path === '/api/contractor/pyq-needs-fix')", timeout=5000)
+            badge_text2 = page2.text_content("#fixListBtn")
+            check("shows the PYQ count", "PYQ 1" in badge_text2, badge_text2)
+            check("shows the Mock count too, without switching the Content type toggle", "Mock 3" in badge_text2, badge_text2)
+            page2.close()
 
             print(f"\n{len(_passed)} passed, {len(_failed)} failed")
             if _failed:
