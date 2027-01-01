@@ -1,6 +1,6 @@
 {
   "scripts": {
-    "test": "node test-paste-parser.js && node test-admin-pdf-review-row-validity.js && node test-error-formatter.js && node test-chat-sync-client.js && node test-ncert-content-draft-restore.js && node test-ncert-content-local-edit.js && node test-ncert-content-card-save.js && node test-ncert-content-flags-box.js && node test-ncert-content-manual-flags-box.js && node test-formula-insert.js && node test-ncert-heading-prefix.js && node test-mock-reasons-text.js && node test-sentry-init.js && node test-chat-shares-backoff.js && node test-chat-413-messages.js"
+    "test": "node test-paste-parser.js && node test-admin-pdf-review-row-validity.js && node test-error-formatter.js && node test-chat-sync-client.js && node test-ncert-content-draft-restore.js && node test-ncert-content-local-edit.js && node test-ncert-content-card-save.js && node test-ncert-content-flags-box.js && node test-ncert-content-manual-flags-box.js && node test-formula-insert.js && node test-ncert-heading-prefix.js && node test-mock-reasons-text.js && node test-sentry-init.js && node test-chat-shares-backoff.js && node test-chat-413-messages.js && node test-pyq-stem-check-badge.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.106.0"

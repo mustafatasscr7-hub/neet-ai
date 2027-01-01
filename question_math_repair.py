@@ -95,3 +95,71 @@ def has_unbalanced_math(text: str) -> bool:
     if not text or "$" not in text:
         return False
     return repair_math_delimiters(text) != text
+
+
+# ---------------------------------------------------------------------------------------------
+# Whole-stem OCR math-wrap repair (2026-12-31 Thermodynamics batch, PYQ upload/scan path).
+#
+# A SEPARATE failure from the mismatched-delimiter bug above: the scan/OCR extraction step
+# occasionally misreads an entire question STEM as one big formula and emits it wrapped in
+# $$...$$, with every word run together -- e.g. a real saved row:
+#   $$Anidealgasundergoingadiabaticchangehasthefollowingpressure-temperaturerelationship$$
+# repair_math_delimiters above is a deliberate no-op on this shape: the $$ pair is already
+# well-formed (equal lead/tail length, no leftover $, no \begin{...}), so as far as that
+# function's own contract is concerned there is nothing broken to fix -- it only repairs
+# MISMATCHED delimiters, never judges whether the content inside a clean pair actually belongs
+# there.
+#
+# A genuine NEET question stem is never legitimately ALL math (there is always at least some
+# surrounding English framing the question), so a whole-stem $$ wrap is always safe to peel off.
+# The lost word-spacing itself is a different matter: there's no reliable way to guess where 80
+# run-together characters' word breaks used to be (the codebase's own attempt at this kind of
+# guess, contractor-pdf-review.html's dictionary word-segmenter, deliberately "fails closed" --
+# see WORD_SEGMENTATION_DICTIONARY's own comment -- rather than risk a wrong split), so that part
+# is left for a human, flagged rather than guessed at.
+_WHITESPACE_RE = re.compile(r"\s")
+LONG_NO_SPACE_RUN_LENGTH = 35
+
+
+def _longest_no_space_run(text: str) -> int:
+    return max((len(run) for run in _WHITESPACE_RE.split(text)), default=0)
+
+
+def stem_has_ocr_math_wrap_issue(text) -> bool:
+    """True if `text` (a pyq.question stem) shows the "OCR treated the whole stem as one
+    formula" pattern: wholly wrapped in $$...$$, or containing a run of LONG_NO_SPACE_RUN_LENGTH+
+    non-space characters anywhere. Used both by repair_stem_math_wrap at save time and by the
+    read-only /admin/pyq-stem-check-count endpoint (no stored flag -- always recomputed from the
+    text actually on the row, so there's no schema change and nothing to keep in sync)."""
+    if not isinstance(text, str) or not text:
+        return False
+    t = text.strip()
+    if len(t) > 4 and t.startswith("$$") and t.endswith("$$") and "$" not in t[2:-2]:
+        return True
+    return _longest_no_space_run(text) >= LONG_NO_SPACE_RUN_LENGTH
+
+
+def repair_stem_math_wrap(text):
+    """Best-effort, save-time repair for the pattern stem_has_ocr_math_wrap_issue flags. Returns
+    (text_to_save, needs_check):
+    - Not wholly $$-wrapped and no long no-space run: unchanged, needs_check False.
+    - Wholly $$-wrapped (and that's an unambiguous single span -- no stray "$" inside, same
+      "two separate spans" guard _repair_paragraph above uses) with no long no-space run once
+      unwrapped: the wrapper is peeled off (deterministic, always safe for a question stem) and
+      needs_check is False.
+    - A long no-space run survives either way (with or without a wrapper to peel): returned
+      completely UNCHANGED -- never a half-fixed guess -- with needs_check True, so a human fixes
+      it directly, the same way this batch was repaired by hand."""
+    if not isinstance(text, str) or not text:
+        return text, False
+    t = text.strip()
+    unwrapped = t
+    if len(t) > 4 and t.startswith("$$") and t.endswith("$$"):
+        inner = t[2:-2]
+        if "$" not in inner:
+            unwrapped = inner.strip()
+    if _longest_no_space_run(unwrapped) >= LONG_NO_SPACE_RUN_LENGTH:
+        return text, True
+    if unwrapped != text:
+        return unwrapped, False
+    return text, False
