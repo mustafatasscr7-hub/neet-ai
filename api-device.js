@@ -9,7 +9,7 @@
 (function () {
   // Falls back to the production origin if env-config.js (loaded before this file on every
   // page) somehow didn't run -- same defensive pattern sentry-init.js uses for the same reason.
-  const API_ORIGIN = (window.NEET_ENV && window.NEET_ENV.API_BASE) || 'https://neet-ai-production.up.railway.app';
+  const API_ORIGIN = (window.NEET_ENV && window.NEET_ENV.API_BASE) || 'https://api.neet-ai.com';
   let cached = null;
 
   // Same shape the app and older pages generate; cached so a browser that blocks localStorage

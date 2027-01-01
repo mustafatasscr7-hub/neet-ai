@@ -12,7 +12,7 @@ const assert = require('assert');
 const SOURCE = fs.readFileSync(path.join(__dirname, 'env-config.js'), 'utf8');
 
 const PRODUCTION = {
-  API_BASE: 'https://neet-ai-production.up.railway.app',
+  API_BASE: 'https://api.neet-ai.com',
   SUPABASE_URL: 'https://hvhnfttrfouajlyhvunq.supabase.co',
   SUPABASE_KEY: 'sb_publishable_MhYQksUcHaJur_Yzf5Dj2w_GNPUisxB', // pragma: allowlist secret -- publishable key, public by design
 };

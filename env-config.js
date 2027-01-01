@@ -15,7 +15,7 @@
     SUPABASE_URL: 'https://hyejyrvxkbvjecfapryj.supabase.co',
     SUPABASE_KEY: 'sb_publishable_BK_wP2t-qWV_lqysWG8lMw_5CAkRmbt' // pragma: allowlist secret -- publishable key, public by design
   } : {
-    API_BASE: 'https://neet-ai-production.up.railway.app',
+    API_BASE: 'https://api.neet-ai.com',
     SUPABASE_URL: 'https://hvhnfttrfouajlyhvunq.supabase.co',
     SUPABASE_KEY: 'sb_publishable_MhYQksUcHaJur_Yzf5Dj2w_GNPUisxB' // pragma: allowlist secret -- publishable key, public by design
   };

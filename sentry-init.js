@@ -22,7 +22,7 @@
   // Falls back to the production origin if env-config.js (loaded right before this file on
   // every page) didn't run for any reason -- same "must never break the page" rule as the rest
   // of this file.
-  var API_ORIGIN = (window.NEET_ENV && window.NEET_ENV.API_BASE) || "https://neet-ai-production.up.railway.app";
+  var API_ORIGIN = (window.NEET_ENV && window.NEET_ENV.API_BASE) || "https://api.neet-ai.com";
 
   // Which deploy this page is actually being served from -- the frontend's real-user hosts
   // first, the two staging hosts next, everything else (other Vercel preview URLs, localhost,
