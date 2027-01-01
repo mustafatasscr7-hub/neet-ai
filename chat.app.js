@@ -62,6 +62,37 @@
     const sendBtn = document.getElementById('sendBtn');
     const inputArea = document.getElementById('inputArea');
 
+    // Single source of truth for the composer's auto-grow cap, used by every place that resizes
+    // #userInput/#welcomeInput (typing, paste, voice results, draft restores, window resize) so
+    // they can't drift out of sync the way five separate copies of "scrollHeight vs max-height"
+    // once did. One line up to ~8 lines, or 40% of the viewport height, whichever is smaller --
+    // derived from the element's own line-height (not a hardcoded pixel count) so it stays
+    // correct for both the desktop and the larger mobile font-size set in chat.app.css.
+    function composerMaxHeight(el) {
+      const lineHeight = parseFloat(getComputedStyle(el).lineHeight) || 22;
+      return Math.max(lineHeight, Math.min(lineHeight * 8, window.innerHeight * 0.4));
+    }
+    function autoResizeComposer(el) {
+      el.style.height = 'auto';
+      el.style.height = Math.min(el.scrollHeight, composerMaxHeight(el)) + 'px';
+    }
+    // The cap above is viewport-relative, so a resize (rotating a phone, a desktop window
+    // getting shorter) can shrink it out from under text that's already grown past one line --
+    // re-clamp whichever composer textarea is on screen and already taller than its one-line
+    // default. A still-empty/one-line textarea has no inline height yet and nothing to reclamp.
+    (function () {
+      let pending = null;
+      window.addEventListener('resize', function () {
+        if (pending) return;
+        pending = requestAnimationFrame(function () {
+          pending = null;
+          [input, document.getElementById('welcomeInput')].forEach(function (el) {
+            if (el && el.style.height) autoResizeComposer(el);
+          });
+        });
+      });
+    })();
+
     // #sendBtn shows one of two icons (#sendIcon/#stopIcon) depending on isStreaming -- its
     // aria-label has to track that same switch, or a screen-reader user would be told "Send
     // message" while the button is actually wired to abort the in-flight stream. Centralized
@@ -2190,9 +2221,7 @@ let selectedImages = [];
         }
         if (finalTranscript) voiceBaseTranscript += finalTranscript;
         activeInput.value = voiceBaseTranscript + interimTranscript;
-        activeInput.style.height = 'auto';
-        const cap = parseFloat(getComputedStyle(activeInput).maxHeight) || 134;
-        activeInput.style.height = Math.min(activeInput.scrollHeight, cap) + 'px';
+        autoResizeComposer(activeInput);
       };
 
       recognition.onend = function() {
@@ -8572,9 +8601,7 @@ function plainTextFromMarkdown(text) {
         if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); input.value = this.value; sendMessage(); }
       });
       document.getElementById('welcomeInput').addEventListener('input', function() {
-        this.style.height = 'auto';
-        const cap = parseFloat(getComputedStyle(this).maxHeight) || 134;
-        this.style.height = Math.min(this.scrollHeight, cap) + 'px';
+        autoResizeComposer(this);
         updateSlashMenuForInput(this);
       });
       document.getElementById('welcomeInput').addEventListener('paste', handleWelcomePaste);
@@ -13890,9 +13917,7 @@ function plainTextFromMarkdown(text) {
     }
 
     input.addEventListener('input', function() {
-      this.style.height = 'auto';
-      const cap = parseFloat(getComputedStyle(this).maxHeight) || 134;
-      this.style.height = Math.min(this.scrollHeight, cap) + 'px';
+      autoResizeComposer(this);
       updateSlashMenuForInput(this);
       updateCharCounter(this);
     });
@@ -13906,9 +13931,7 @@ function plainTextFromMarkdown(text) {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); input.value = this.value; sendMessage(); }
     });
     document.getElementById('welcomeInput')?.addEventListener('input', function() {
-      this.style.height = 'auto';
-      const cap = parseFloat(getComputedStyle(this).maxHeight) || 134;
-      this.style.height = Math.min(this.scrollHeight, cap) + 'px';
+      autoResizeComposer(this);
       updateSlashMenuForInput(this);
     });
     document.getElementById('welcomeInput')?.addEventListener('paste', handleWelcomePaste);

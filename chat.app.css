@@ -1295,10 +1295,13 @@
     .welcome-search input::placeholder, .welcome-search textarea::placeholder { color: #444; }
     /* Same auto-grow cap as the main composer's #userInput (.input-wrapper textarea) -- this is
        the box shown before the first message, with identical +/mic/send buttons, so it gets the
-       identical multi-line behavior instead of staying a single-line <input>. */
-    .welcome-search textarea { resize: none; max-height: 134px; min-height: 24px; line-height: 1.6; }
+       identical multi-line behavior instead of staying a single-line <input>. 40vh here is only
+       the CSS-only fallback (no JS, or JS hasn't run yet) -- composerMaxHeight() in chat.app.js
+       tightens this down further to ~8 lines on any screen where that's smaller than 40vh, which
+       is every screen taller than a small phone in landscape. */
+    .welcome-search textarea { resize: none; max-height: 40vh; min-height: 24px; line-height: 1.6; overflow-y: auto; }
     @media (max-width: 620px) {
-      .welcome-search textarea { max-height: 90px; font-size: clamp(16px, 4.3vw, 17px); }
+      .welcome-search textarea { font-size: clamp(16px, 4.3vw, 17px); }
     }
     /* Applied only by focusMessageInput()'s programmatic auto-focus (see JS), never by a real
        click -- a click focusing an input is already a deliberate "I'm about to type" signal, so
@@ -1922,13 +1925,21 @@
     body.light-mode .clarify-option-btn { border: 1px solid rgba(0,0,0,0.12) !important; background: rgba(0,0,0,0.02) !important; color: inherit !important; }
     body.light-mode .clarify-option-btn:hover { background: rgba(0,0,0,0.05) !important; border-color: rgba(0,0,0,0.2) !important; }
     .input-wrapper:focus-within { border-color: #4f8ef750; }
-    .input-wrapper textarea { flex: 1; background: transparent; border: none; color: #ececec; font-size: var(--chat-font-size, 14px); font-family: 'Inter', sans-serif; outline: none; resize: none; max-height: 134px; min-height: 24px; line-height: 1.6; }
+    .input-wrapper textarea { flex: 1; background: transparent; border: none; color: #ececec; font-size: var(--chat-font-size, 14px); font-family: 'Inter', sans-serif; outline: none; resize: none; max-height: 40vh; min-height: 24px; line-height: 1.6; overflow-y: auto; }
     .input-wrapper textarea::placeholder { color: #444; }
-    /* 134px/90px caps are ~6 and ~4 lines at this 14px/1.6 line-height. The JS auto-grow
-       listener reads max-height back off this element via getComputedStyle instead of
-       hardcoding it a second time, so the two breakpoints can't drift out of sync. */
+    /* Character counter -- sits in the input row itself, between the textarea and the voice
+       button (see updateCharCounter in chat.app.js), not as a leftover-looking bare line of text
+       below the row. display:none below 900 chars means it takes no space in the flex row until
+       it's actually relevant, the same "quiet until it matters" threshold as updateCharCounter. */
+    .char-counter-pill { align-self: center; flex-shrink: 0; padding: 2px 8px; border-radius: 10px; background: rgba(255,255,255,0.06); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    body.light-mode .char-counter-pill { background: rgba(0,0,0,0.06) !important; }
+    /* 40vh here is only the CSS-only fallback (no JS, or before the first 'input' event) --
+       composerMaxHeight() in chat.app.js is the real cap, one line up to ~8 lines or 40% of the
+       viewport height (whichever is smaller), derived from this element's own line-height so the
+       desktop and mobile font-size breakpoint below can't drift out of sync with a second
+       hardcoded number. */
     @media (max-width: 620px) {
-      .input-wrapper textarea { max-height: 90px; font-size: clamp(16px, 4.3vw, 17px); }
+      .input-wrapper textarea { font-size: clamp(16px, 4.3vw, 17px); }
     }
     .send-btn { width: 34px; height: 34px; background: #4f8ef7; border: none; border-radius: 8px; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: all 0.2s; flex-shrink: 0; }
     .send-btn:hover { background: #3b7de8; }
