@@ -964,6 +964,18 @@ def test_bold_vector_rule_is_present_in_the_prompt():
     check("the prompt gives the dvec(r) convention for a bold r inside an integral", "dvec(r)" in prompt, prompt)
 
 
+def test_configured_models_are_never_the_invented_gemini_3_5_pro():
+    print("\n# The endpoint's configured model ids come from NCERT_FORMULA_MODEL_PRIMARY/SECONDARY (env-overridable), never a hardcoded 'gemini-3.5-pro'")
+    check("gemini-3.5-pro is not the primary model", server.NCERT_FORMULA_MODEL_PRIMARY != "gemini-3.5-pro", server.NCERT_FORMULA_MODEL_PRIMARY)
+    check("gemini-3.5-pro is not the secondary model", server.NCERT_FORMULA_MODEL_SECONDARY != "gemini-3.5-pro", server.NCERT_FORMULA_MODEL_SECONDARY)
+    check("gemini-3.5-pro is not anywhere in the fallback chain", "gemini-3.5-pro" not in server.NCERT_FORMULA_MODEL_FALLBACK_CHAIN, server.NCERT_FORMULA_MODEL_FALLBACK_CHAIN)
+    check("the default primary model is the same flash-lite tier every other Gemini image/PDF call in this file uses",
+          server.NCERT_FORMULA_MODEL_PRIMARY == "gemini-3.5-flash-lite", server.NCERT_FORMULA_MODEL_PRIMARY)
+    check("the primary and secondary defaults are a real, known rate (never silently cost $0 or crash _ncert_formula_model_cost)",
+          server.NCERT_FORMULA_MODEL_PRIMARY in server.NCERT_FORMULA_MODEL_RATES and server.NCERT_FORMULA_MODEL_SECONDARY in server.NCERT_FORMULA_MODEL_RATES,
+          server.NCERT_FORMULA_MODEL_RATES)
+
+
 def main():
     tests = [
         test_admin_auth_required,
@@ -1015,6 +1027,7 @@ def main():
         test_stray_counts_line_in_lines_is_stripped_and_parsed_when_possible,
         test_stray_counts_line_with_a_dropped_field_is_still_stripped_but_not_guessed,
         test_bold_vector_rule_is_present_in_the_prompt,
+        test_configured_models_are_never_the_invented_gemini_3_5_pro,
     ]
     for t in tests:
         t()
