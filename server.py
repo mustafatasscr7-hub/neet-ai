@@ -25603,17 +25603,23 @@ MAX_NCERT_FORMULA_IMAGE_BYTES = 2 * 1024 * 1024
 # production: every request failed with "404 NOT_FOUND ... models/gemini-3.5-pro is not found for
 # API version v1beta, or is not supported for generateContent". Replaced with two real, current
 # Gemini model ids, each configurable so a future model-id change never needs a code deploy again.
-# Defaults are the two the task names for the two independent reads -- see
-# _NCERT_FORMULA_IMAGE_PROMPT's own two-reads comment for why they're deliberately different
-# models, not just different temperatures, now that more than one real model id is available.
-NCERT_FORMULA_MODEL_PRIMARY = os.getenv("NCERT_FORMULA_MODEL_PRIMARY") or "gemini-3.6-flash"
-NCERT_FORMULA_MODEL_SECONDARY = os.getenv("NCERT_FORMULA_MODEL_SECONDARY") or "gemini-3.5-flash"
+# PRIMARY defaults to gemini-3.5-flash-lite -- the exact same model/tier every other Gemini image
+# or PDF call in this file already uses (_chat_image_upload's diagram branch, /solve, /chat) --
+# rather than a pricier tier, so this low-volume endpoint never costs more per read than the
+# high-volume ones already in production. SECONDARY must still be a genuinely different model (see
+# _NCERT_FORMULA_IMAGE_PROMPT's own two-reads comment for why the second read needs real model
+# independence, not just a different temperature) -- gemini-3.6-flash is the cheaper of the two
+# remaining real ids below, so it's the default second model rather than gemini-3.5-flash.
+NCERT_FORMULA_MODEL_PRIMARY = os.getenv("NCERT_FORMULA_MODEL_PRIMARY") or "gemini-3.5-flash-lite"
+NCERT_FORMULA_MODEL_SECONDARY = os.getenv("NCERT_FORMULA_MODEL_SECONDARY") or "gemini-3.6-flash"
 
 # Fixed fallback order -- tried, in this order, whenever a model 404s or turns out unsupported
 # (see _ncert_formula_is_model_not_found_error), independently of which two the env vars above
 # name as the preferred starting point for each read. Deliberately NOT configurable (unlike the
-# two env vars above) -- this is a correctness-critical ordering, not a preference.
-NCERT_FORMULA_MODEL_FALLBACK_CHAIN = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+# two env vars above) -- this is a correctness-critical ordering, not a preference. Cheapest first
+# (gemini-3.5-flash-lite, same tier as every other Gemini image/PDF call in this file), so an
+# unconfigured fallback never silently escalates to a pricier model while a cheaper one still works.
+NCERT_FORMULA_MODEL_FALLBACK_CHAIN = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.5-flash"]
 
 # Published Gemini API (ai.google.dev; NOT the separate Vertex AI pricing surface, which this
 # project's google.genai.Client(api_key=...) never talks to) per-1M-token rates for every model
