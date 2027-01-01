@@ -118,7 +118,8 @@ def test_apply_refuses_on_staging_branch():
     try:
         rc = go_public.cmd_apply(tmp)
         check("cmd_apply returns non-zero on the staging branch", rc != 0, str(rc))
-        check("robots.txt untouched", go_public.read_raw(os.path.join(tmp, "robots.txt")) == go_public.ROBOTS_HIDDEN, "")
+        robots_text = go_public.read_raw(os.path.join(tmp, "robots.txt")).replace("\r\n", "\n")
+        check("robots.txt untouched", robots_text == go_public.ROBOTS_HIDDEN, robots_text)
     finally:
         go_public.current_branch = orig
         shutil.rmtree(tmp, ignore_errors=True)

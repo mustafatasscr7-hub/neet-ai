@@ -141,7 +141,10 @@ def inspect(root):
     admin_files = [f for f in html_files if is_admin_or_contractor(f)]
 
     robots_path = os.path.join(root, "robots.txt")
-    robots_text = read_raw(robots_path) if os.path.isfile(robots_path) else ""
+    # Normalized to LF for comparison against ROBOTS_HIDDEN/ROBOTS_PUBLIC (also LF) -- this repo's
+    # own checkouts aren't all the same here (core.autocrlf can give CRLF on one checkout and LF
+    # on another for the exact same committed content), and that's not a real mode difference.
+    robots_text = read_raw(robots_path).replace("\r\n", "\n") if os.path.isfile(robots_path) else ""
 
     vercel_path = os.path.join(root, "vercel.json")
     with open(vercel_path, encoding="utf-8") as f:
