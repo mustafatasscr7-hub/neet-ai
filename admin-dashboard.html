@@ -428,6 +428,7 @@
       <div class="stat-card"><div class="num" id="statTotalActive">–</div><div class="label">Total Active Rows</div></div>
       <div class="stat-card warn"><div class="num" id="statEmptyAnswer">–</div><div class="label">Missing correct_answer</div></div>
       <div class="stat-card warn"><div class="num" id="statEmptyChapter">–</div><div class="label">Missing chapter</div></div>
+      <div class="stat-card warn"><div class="num" id="statStemCheck">–</div><div class="label">Stems needing a text check</div></div>
       <div class="stat-card warn">
         <div class="num" id="statMissingEmbedding">–</div>
         <div class="label-row">
@@ -740,6 +741,21 @@
         document.getElementById('statEmptyChapter').textContent = data.empty_chapter ?? '–';
       } catch (e) {}
       loadEmbeddingStatus();
+      loadStemCheckCount();
+    }
+
+    // "Stems needing a text check" tile -- admin_pyq_stem_check_count's read-only count of rows
+    // matching the "OCR wrapped the whole question in $$...$$, words run together" pattern
+    // (question_math_repair.py's stem_has_ocr_math_wrap_issue). Its own call, not folded into
+    // loadStats' single /admin/pyq-stats response, since it needs its own paginated full-table
+    // read rather than a cheap count=exact query.
+    async function loadStemCheckCount() {
+      try {
+        const res = await fetch(`${API_BASE}/admin/pyq-stem-check-count`, { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        const data = await res.json();
+        document.getElementById('statStemCheck').textContent = data.count ?? '–';
+      } catch (e) {}
     }
 
     async function loadEmbeddingStatus() {

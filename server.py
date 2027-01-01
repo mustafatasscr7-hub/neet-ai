@@ -31,7 +31,7 @@ import re
 import shutil
 import socket
 from urllib.parse import urlsplit, urljoin
-from question_math_repair import repair_math_delimiters
+from question_math_repair import repair_math_delimiters, repair_stem_math_wrap, stem_has_ocr_math_wrap_issue
 from utils.lazy_client import LazyClient
 import subprocess
 import tempfile
@@ -15937,6 +15937,23 @@ async def admin_pyq_stats(_: None = Depends(verify_admin)):
         print(f"ADMIN PYQ STATS ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
 
+@app.get("/admin/pyq-stem-check-count")
+async def admin_pyq_stem_check_count(_: None = Depends(verify_admin)):
+    """Read-only count of active PYQ rows whose stem shows the "OCR wrapped the whole question
+    in $$...$$, words run together" pattern (question_math_repair.stem_has_ocr_math_wrap_issue)
+    -- admin-dashboard.html's "Stems needing a text check" tile, and the same check
+    admin-pyq-preview.html's own "Check text" badge recomputes per-row. No stored flag (no
+    schema change): always derived fresh from the stem actually on the row, via the one paginated
+    fetch _pyq_fetch_all_light already provides for the Chapter audit tools below -- same
+    source=eq.pyq scope as /admin/pyq-stats."""
+    try:
+        rows = await _pyq_fetch_all_light({"is_active": "eq.true", "source": "eq.pyq"}, "id,question")
+        count = sum(1 for r in rows if stem_has_ocr_math_wrap_issue(r.get("question")))
+        return {"count": count}
+    except Exception as e:
+        print(f"ADMIN PYQ STEM CHECK COUNT ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
 @app.get("/admin/pyq-chapters")
 async def admin_pyq_chapters(subject: str, _: None = Depends(verify_admin_or_contractor_pdf)):
     if subject not in ("Biology", "Physics", "Chemistry"):
@@ -16283,6 +16300,13 @@ def _pyq_basic_warnings(row: dict) -> list:
             warn("diagram", "Marked as having a diagram, but none is attached")
         elif _PYQ_DIAGRAM_MENTION_RE.search(row.get("question") or ""):
             warn("diagram", "Mentions a figure/diagram/graph, but none is attached")
+
+    # The 2026-12-31 Thermodynamics batch's own failure pattern (question_math_repair.py) --
+    # recomputed from the stem every time, never a stored flag, so a row repaired by hand
+    # (or by a later save through the safety net) stops showing this the moment it's actually
+    # clean, with no extra step.
+    if stem_has_ocr_math_wrap_issue(row.get("question")):
+        warn("stem_text", "Check text -- looks like OCR wrapped the whole question in math and lost the spacing")
 
     chapter = (row.get("chapter") or "").strip()
     subject = row.get("subject")
@@ -18116,6 +18140,10 @@ async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, source: str = 
     for name in ("question", "option_a", "option_b", "option_c", "option_d"):
         if name in fields and fields[name]:
             fields[name] = repair_math_delimiters(fields[name])
+    # Same "whole stem wrapped in $$...$$" safety net as /admin/pyq-bulk-create -- see its
+    # comment. question only (question_math_repair.py's own scope), not the options.
+    if "question" in fields and fields["question"]:
+        fields["question"], _ = repair_stem_math_wrap(fields["question"])
     if "subject" in fields and fields["subject"] not in ("Biology", "Physics", "Chemistry"):
         return {"error": "Invalid subject"}
     if "question" in fields and not (fields["question"] or "").strip():
@@ -18220,6 +18248,9 @@ async def admin_mock_needs_fix_update(pyq_id: str, body: ContractorPyqFix, _: No
     for name in ("question", "option_a", "option_b", "option_c", "option_d"):
         if name in fields and fields[name]:
             fields[name] = repair_math_delimiters(fields[name])
+    # Same whole-stem-$$-wrap safety net as /admin/pyq-bulk-create -- see its comment.
+    if "question" in fields and fields["question"]:
+        fields["question"], _ = repair_stem_math_wrap(fields["question"])
     if "subject" in fields and fields["subject"] not in ("Biology", "Physics", "Chemistry"):
         return {"error": "Invalid subject"}
     if "question" in fields and not (fields["question"] or "").strip():
@@ -18284,6 +18315,9 @@ async def admin_pyq_update(pyq_id: str, body: AdminPyqUpdate, _: None = Depends(
     for name in ("question", "option_a", "option_b", "option_c", "option_d"):
         if update_fields.get(name):
             update_fields[name] = repair_math_delimiters(update_fields[name])
+    # Same whole-stem-$$-wrap safety net as /admin/pyq-bulk-create -- see its comment.
+    if update_fields.get("question"):
+        update_fields["question"], _ = repair_stem_math_wrap(update_fields["question"])
     if body.year is not None:
         update_fields["year"] = body.year
     if body.source_tag is not None:
@@ -21531,10 +21565,19 @@ async def admin_pyq_bulk_create(body: PyqBulkCreate, role: str = Depends(verify_
     for i, q in enumerate(body.questions):
         if i in duplicate_indexes:
             continue
+        # Save-time safety net for the "OCR wrapped the whole stem in $$...$$, words run
+        # together" pattern (question_math_repair.py's repair_stem_math_wrap) -- the one real
+        # incident this was built from (2026-12-31, 10 Thermodynamics rows) came in through this
+        # exact endpoint. A whole-stem $$ wrap with its spacing still intact is peeled off and
+        # saved clean; one with spacing actually lost is saved completely unchanged (never a
+        # half-fixed guess) -- /admin/pyq-stem-check-count and admin-pyq-preview.html's "Check
+        # text" badge both recompute stem_has_ocr_math_wrap_issue from this same stored text on
+        # every read, so there's nothing else to keep in sync here.
+        question_text, _ = repair_stem_math_wrap(q.question)
         item = {
             "subject": q.subject,
             "chapter": q.chapter,
-            "question": q.question,
+            "question": question_text,
             "option_a": q.option_a,
             "option_b": q.option_b,
             "option_c": q.option_c,

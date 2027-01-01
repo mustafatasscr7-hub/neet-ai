@@ -49,6 +49,12 @@ For EACH complete question visible on this page, extract:
   tag `year` was extracted from, just kept in full instead of reduced to a number. If no such
   tag appears, use null.)
 
+Math and chemistry notation: wrap ONLY the mathematical part in single dollar signs using LaTeX,
+e.g. "a lower $O_{{2}}$ requirement", "$CO_{{2}}$", "$10^{{-3}}$". Plain words stay outside $...$.
+Never wrap an entire question or sentence in $$...$$ display math just because it discusses a
+formula, relationship, or quantity -- a real question is never ALL math, and display-math mode
+does not preserve spacing between ordinary English words the way plain text does.
+
 Do NOT guess or infer a chapter name - that is handled separately. Do NOT attempt to determine the correct answer, even if you can solve the question - leave that to a human reviewer.
 
 If a question is cut off at the top or bottom of this page (incomplete), SKIP it entirely - do not guess missing parts.

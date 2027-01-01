@@ -5104,6 +5104,19 @@
       return `<span>${escapeHtml(q.subject || '')}${mockSuffix}</span>`;
     }
 
+    // JS port of server.py's stem_has_ocr_math_wrap_issue (question_math_repair.py) -- same
+    // "OCR wrapped the whole stem in $$...$$, words run together" pattern, same 35-char
+    // threshold, for the views below that never fetch the server's own warnings=true pass
+    // (computeFlags is their fallback -- see its own comment).
+    const STEM_LONG_NO_SPACE_RUN_LENGTH = 35;
+    function stemNeedsTextCheck(text) {
+      if (!text) return false;
+      const t = text.trim();
+      if (t.length > 4 && t.startsWith('$$') && t.endsWith('$$') && !t.slice(2, -2).includes('$')) return true;
+      const runs = text.split(/\s+/);
+      return runs.some(r => r.length >= STEM_LONG_NO_SPACE_RUN_LENGTH);
+    }
+
     function computeFlags(q) {
       const flags = [];
       if (!q.correct_answer || !['a', 'b', 'c', 'd'].includes(q.correct_answer.toLowerCase().trim())) {
@@ -5115,6 +5128,9 @@
       const hasAnyUploadedDiagram = !!(q.diagram_url || q.option_a_diagram_url || q.option_b_diagram_url || q.option_c_diagram_url || q.option_d_diagram_url);
       if (q.has_diagram && !hasAnyUploadedDiagram) {
         flags.push('Diagram expected but none uploaded');
+      }
+      if (stemNeedsTextCheck(q.question)) {
+        flags.push('Check text -- looks like OCR wrapped the whole question in math and lost the spacing');
       }
       return flags;
     }
