@@ -399,7 +399,14 @@ _LOCALHOST_OR_PREVIEW_ORIGIN_REGEX = (
 # are the staging frontend's origins -- added only when APP_ENV=staging, so a non-staging run of
 # this exact file (APP_ENV unset or "production") sends allow_origins/allow_origin_regex with the
 # exact same values as main's copy of this file, byte-for-byte.
-_CORS_ALLOW_ORIGINS = ["https://neet-ai-jet.vercel.app"]
+# neet-ai.com/www.neet-ai.com added once the production custom domain went live (bare neet-ai.com
+# 308-redirects to www, but a browser's Origin header on a fetch() reflects whatever host the
+# page's own JS is actually running on, so both are kept rather than betting the redirect always
+# runs before any cross-origin call does). neet-ai-jet.vercel.app kept -- still a live, reachable
+# alias, not retired by the custom domain's arrival. Staging's own backend has no real reason to
+# ever see these two as an Origin (the production frontend never talks to the staging backend),
+# but they're harmless to allow here too -- simpler than forking the base list in two directions.
+_CORS_ALLOW_ORIGINS = ["https://neet-ai-jet.vercel.app", "https://neet-ai.com", "https://www.neet-ai.com"]
 _CORS_ALLOW_ORIGIN_REGEX = _LOCALHOST_OR_PREVIEW_ORIGIN_REGEX
 if APP_ENV == "staging":
     _CORS_ALLOW_ORIGINS = _CORS_ALLOW_ORIGINS + ["https://dev.neet-ai.com", "https://neet-ai-staging.vercel.app"]

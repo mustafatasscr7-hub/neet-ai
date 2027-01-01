@@ -80,7 +80,7 @@ def test_cors_allowlist_in_production_mode_matches_main_exactly():
     main's own allow_origins/allow_origin_regex values -- no staging-only addition at all."""
     assert server.APP_ENV != "staging"
     kwargs = get_cors_kwargs()
-    assert kwargs["allow_origins"] == ["https://neet-ai-jet.vercel.app"]
+    assert kwargs["allow_origins"] == ["https://neet-ai-jet.vercel.app", "https://neet-ai.com", "https://www.neet-ai.com"]
     assert kwargs["allow_origin_regex"] == _MAIN_ALLOW_ORIGIN_REGEX
 
 

@@ -45,6 +45,7 @@ SECURITY_KEYS = {"X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy",
 # literal path, a `:name(regex)` capture, or a bare `(regex)` group) -- not a general
 # path-to-regexp reimplementation.
 _SOURCE_TRANSLATIONS = {
+    r"/(admin-[a-z0-9-]+|contractor-[a-z0-9-]+)\.html": r"^/(admin-[a-z0-9-]+|contractor-[a-z0-9-]+)\.html$",
     r"/:path((?!chat\.html$).*)": r"^/(?!chat\.html$).*$",
     r"/.well-known/apple-app-site-association": r"^/\.well-known/apple-app-site-association$",
     r"/assets/(.*)": r"^/assets/.*$",
@@ -113,12 +114,12 @@ def test_csp_core_protections_unchanged():
 
 
 def test_new_cache_rules_are_additive_only():
-    print("\n# The new /assets/ and .js/.css Cache-Control rules add Cache-Control only, nothing else")
+    print("\n# The new /assets/ and .js/.css Cache-Control rules add Cache-Control (and the site-wide hidden-mode X-Robots-Tag), no other security header")
     vercel = json.load(open(os.path.join(BASE, "vercel.json"), encoding="utf-8"))
     for source in ("/assets/(.*)", "/(.*)\\.(js|css)"):
         rule = next(r for r in vercel["headers"] if r["source"] == source)
         keys = {h["key"] for h in rule["headers"]}
-        check(f"{source}: only sets Cache-Control, no security header", keys == {"Cache-Control"}, keys)
+        check(f"{source}: only sets Cache-Control/X-Robots-Tag, no security header", keys == {"Cache-Control", "X-Robots-Tag"}, keys)
 
     check("/assets/: not content-hashed filenames -> the shorter, revalidate-friendly policy, not immutable",
           merged_headers(vercel, "/assets/logo.svg")["Cache-Control"] == "public, max-age=86400, stale-while-revalidate=604800")
