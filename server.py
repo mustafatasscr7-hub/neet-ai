@@ -92,6 +92,15 @@ def _compute_sentry_environment(app_env: "str | None", railway_environment: "str
 _SENTRY_ENVIRONMENT = _compute_sentry_environment(os.getenv("APP_ENV"), os.getenv("RAILWAY_ENVIRONMENT"))
 _SENTRY_RELEASE = os.getenv("RAILWAY_GIT_COMMIT_SHA") or None
 
+def _is_production_deploy() -> bool:
+    """True unless this process is the staging deploy (APP_ENV=staging, already required there
+    for the noindex header and /health/ready's own env field) or RAILWAY_ENVIRONMENT says so --
+    same precedence, and the same "both unset -> production" default, as _SENTRY_ENVIRONMENT
+    above, so this agrees with whatever Sentry already calls this deploy. Used only to refuse a
+    request outright on production (see admin_plan_test_expiry) -- never to change any
+    student-facing behavior."""
+    return _SENTRY_ENVIRONMENT == "production"
+
 _SENTRY_REDACT_FIELDS = {"message", "text", "content", "answer", "question", "prompt", "password"}
 _SENTRY_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _SENTRY_TOKEN_RE = re.compile(r"\bBearer\s+\S+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
@@ -1553,15 +1562,25 @@ class AdminPlanSetRequest(BaseModel):
     plan: str  # "free", "pro", or "max"
     # For "free", both are ignored (any end date is cleared). For "pro"/"max", give exactly one:
     # duration_days counts today as day 1 (30 -> active today + the next 29 days), custom_end_date
-    # ("YYYY-MM-DD", an IST calendar date) sets an exact last active day, past or future -- a past
-    # date is allowed on purpose, so an admin can correct history or deliberately end a plan early.
+    # ("YYYY-MM-DD", an IST calendar date) sets an exact last active day -- a past date is refused
+    # by default (see admin_plan_set's own check) since it silently drops the student to free on
+    # the very next read with nothing surfacing to the admin; allow_past=true is the explicit
+    # override for when that's actually wanted (correcting history, deliberately ending a plan
+    # early).
     duration_days: Optional[int] = None
     custom_end_date: Optional[str] = None
+    allow_past: bool = False
     note: Optional[str] = None  # e.g. a payment reference
 
 class AdminPlanExtendRequest(BaseModel):
     identifier: str  # email or user_id
     days: int = 30
+    note: Optional[str] = None
+
+class AdminPlanTestExpiryRequest(BaseModel):
+    identifier: str  # email or user_id
+    plan: str  # "pro" or "max" -- "free" has no expiry to test
+    plan_expires_at: str  # exact ISO 8601 timestamp, e.g. "2027-01-01T10:32:00Z"
     note: Optional[str] = None
 
 class RegisterReferralRequest(BaseModel):
@@ -3668,6 +3687,23 @@ async def _user_id_from_referral_code(code: str):
     )
     rows = resp.json() if resp.status_code == 200 else []
     return rows[0]["user_id"] if rows else None
+
+REFERRAL_SIGNUP_WINDOW_MINUTES = 30
+
+async def _account_created_at(user_id: str) -> "datetime | None":
+    """GoTrue's own per-user admin read (not the email-filter list lookup _find_user_id_by_identifier
+    uses) -- the only place that has this account's real signup timestamp. None on any failure
+    (unknown id, network error, malformed response), same fail-to-"don't trust it" shape every
+    other best-effort lookup in this file uses. Reuses _parse_plan_expires_at purely as a generic
+    "parse a PostgREST/GoTrue ISO timestamp, tz-aware, None on anything unparseable" helper --
+    created_at has nothing to do with plan expiry, the parsing rule is just identical."""
+    try:
+        resp = await async_client.get(f"{SUPABASE_URL}/auth/v1/admin/users/{user_id}", headers=ADMIN_HEADERS, timeout=20)
+        if resp.status_code >= 400:
+            return None
+        return _parse_plan_expires_at(resp.json().get("created_at"))
+    except Exception:
+        return None
 
 REFERRAL_BONUS_TOKENS = 50000
 
@@ -14324,6 +14360,11 @@ async def admin_plan_set(req: AdminPlanSetRequest, _: None = Depends(verify_admi
             except ValueError:
                 raise HTTPException(status_code=400, detail="custom_end_date must be YYYY-MM-DD")
         new_expires_at = _plan_end_of_day_ist(end_date)
+        if new_expires_at <= datetime.now(timezone.utc) and not req.allow_past:
+            raise HTTPException(status_code=400, detail={
+                "code": "plan_end_date_in_past",
+                "message": f"{end_date.isoformat()} is already in the past -- the student would show as free immediately. Resend with allow_past=true to set it anyway.",
+            })
 
     try:
         return await _apply_plan_change(
@@ -14359,6 +14400,36 @@ async def admin_plan_extend(req: AdminPlanExtendRequest, _: None = Depends(verif
         )
     except Exception as e:
         print(f"ADMIN PLAN EXTEND ERROR: {e}", flush=True)
+        return {"error": "Something went wrong"}
+
+# Staging-only test hook: the admin UI's own duration_days/custom_end_date paths above only ever
+# resolve to end-of-day IST (see _plan_end_of_day_ist), so there's no way through the product's
+# real tools to test an expiry landing minutes from now -- this exists purely to make that
+# testable on staging. Refuses outright on production (no env var toggles it, no request body
+# can bypass the check) so it can never be used to set a real student's plan to a timestamp that
+# isn't end-of-day. Goes through _apply_plan_change exactly like every other admin plan change --
+# same plan_events audit row (changed_by="staging-test-hook" instead of "admin", so it's always
+# obvious in the events table which rows came from this), same cache invalidation.
+@app.post("/admin/plan/test-expiry")
+async def admin_plan_test_expiry(req: AdminPlanTestExpiryRequest, _: None = Depends(verify_admin)):
+    if _is_production_deploy():
+        raise HTTPException(status_code=403, detail="This test hook is disabled on production")
+    if req.plan not in ("pro", "max"):
+        raise HTTPException(status_code=400, detail="plan must be 'pro' or 'max'")
+    user_id, err = await _find_user_id_by_identifier(req.identifier)
+    if err:
+        raise HTTPException(status_code=404, detail=err)
+    new_expires_at = _parse_plan_expires_at(req.plan_expires_at)
+    if new_expires_at is None:
+        raise HTTPException(status_code=400, detail="plan_expires_at must be a valid ISO 8601 timestamp")
+
+    try:
+        return await _apply_plan_change(
+            user_id, req.plan, new_expires_at=new_expires_at, touch_expires_at=True,
+            changed_by="staging-test-hook", action="set", note=req.note
+        )
+    except Exception as e:
+        print(f"ADMIN PLAN TEST-EXPIRY ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}
 
 # Same Content-Range-based count idiom as _pyq_count -- 0 (not an error) if plan_expires_at
@@ -14500,7 +14571,7 @@ async def plan_status(verified_user_id: str = Depends(_get_verified_user_id)):
 
 # ---------------- Referral program: student-facing endpoints ----------------
 @app.get("/referral/my-code")
-async def referral_my_code(verified_user_id: str = Depends(_get_verified_user_id)):
+async def referral_my_code(_: None = Depends(rate_limit(30, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
     # Previously took an unauthenticated ?user_id= and trusted it -- the same IDOR class as
     # /referral/status, worse here because _referral_code_for_user is get-or-create (anyone could
     # read another student's code, or mint one for any real id), and a malformed id surfaced as a
@@ -14516,13 +14587,25 @@ async def referral_my_code(verified_user_id: str = Depends(_get_verified_user_id
         raise HTTPException(status_code=502, detail="Could not load referral code")
 
 @app.post("/referral/register")
-async def referral_register(req: RegisterReferralRequest, verified_user_id: str = Depends(_get_verified_user_id)):
+async def referral_register(req: RegisterReferralRequest, _: None = Depends(rate_limit(10, 3600, by="account")),
+                              verified_user_id: str = Depends(_get_verified_user_id)):
     # The referred account is the one the login token belongs to. This used to trust a body
     # referred_id with no login at all -- the same IDOR class as /referral/status -- so anyone could
     # tie any account to any code. A body referred_id is now ignored.
     if not verified_user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
     referred_id = verified_user_id
+    # Signup-only semantics: code entry only ever happens at signup time (login.html's referral
+    # field, email or Google), and registerPendingReferral() retries this on every signed-in
+    # load until it gets a response -- so a genuine pending registration is always well within
+    # this window. An account older than this never gets tied to a code here, closing the gap a
+    # crafted ?ref= link opened on an established account could otherwise exploit. A clear,
+    # non-error response either way (never a 4xx) -- same contract as every other rejection
+    # below -- so the client's own best-effort retry loop clears the stashed code and stops
+    # retrying instead of holding onto it forever.
+    created_at = await _account_created_at(referred_id)
+    if created_at is not None and datetime.now(timezone.utc) - created_at > timedelta(minutes=REFERRAL_SIGNUP_WINDOW_MINUTES):
+        return {"error": "Referral codes can only be entered at signup"}
     referrer_id = await _user_id_from_referral_code(req.referral_code)
     if not referrer_id:
         return {"error": "Invalid referral code"}
@@ -14551,7 +14634,7 @@ async def referral_register(req: RegisterReferralRequest, verified_user_id: str 
         return {"error": "Something went wrong. Please try again."}
 
 @app.get("/referral/status")
-async def referral_status(verified_user_id: str = Depends(_get_verified_user_id)):
+async def referral_status(_: None = Depends(rate_limit(30, 60, by="account")), verified_user_id: str = Depends(_get_verified_user_id)):
     # Previously trusted a client-supplied user_id query param directly -- the same IDOR class
     # already fixed on /usage/summary et al. (see _get_verified_user_id above): anyone could read
     # any other user's referral code, pending/completed counts, and bonus balance just by passing
@@ -19550,7 +19633,13 @@ TODO_MAX_TITLE_LEN = 200
 # the pop-up, and a plan rarely changes between opens. Skips the Supabase user_plan round trip on
 # a cache hit; the gate is still re-evaluated on EVERY request (a Free user always gets 403),
 # just against a value that can be up to 60s stale. Invalidated immediately on a real plan change
-# via admin_set_user_plan below; the TTL alone covers anything that bypasses that endpoint.
+# via admin_set_user_plan below; the TTL alone covers anything that bypasses that endpoint -- a
+# natural (non-admin) expiry crossing, since nothing writes to user_plan at that moment. Clamped
+# to seconds-until-expiry, same as get_user_plan's own Redis cache (_resolve_plan_expiry) -- so a
+# plan that's about to lapse in, say, 10 seconds doesn't keep unlocking Planner for the full 60.
+# Reads through _fetch_plan_row_cached (the raw-row cache /plan/status also shares, invalidated
+# by the same invalidate_plan_cache call) rather than get_user_plan's own plan-string cache, so
+# this never costs an extra DB round trip beyond what was already being paid.
 _TODO_PLAN_CACHE_TTL = 60
 _todo_plan_cache: dict = {}  # user_id -> (plan, expires_at monotonic seconds)
 
@@ -19558,8 +19647,9 @@ async def _todo_user_plan(user_id: str) -> str:
     cached = _todo_plan_cache.get(user_id)
     if cached and cached[1] > time.monotonic():
         return cached[0]
-    plan = await get_user_plan(user_id)
-    _todo_plan_cache[user_id] = (plan, time.monotonic() + _TODO_PLAN_CACHE_TTL)
+    row = await _fetch_plan_row_cached(user_id)
+    plan, ttl = _resolve_plan_expiry(row.get("plan") or "free", row.get("plan_expires_at"))
+    _todo_plan_cache[user_id] = (plan, time.monotonic() + min(ttl, _TODO_PLAN_CACHE_TTL))
     return plan
 
 def _todo_plan_cache_invalidate(user_id: str):

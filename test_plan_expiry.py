@@ -21,7 +21,15 @@ Checks:
    boundary: an end date today only lapses at the NEXT IST midnight, not sooner.
 6. POST /admin/plan/set: resolves a UUID identifier directly and an email via the admin users
    filter lookup; duration_days vs custom_end_date validation; "free" clears any end date;
-   invalidates the Redis cache and writes a plan_events row every time.
+   invalidates the Redis cache and writes a plan_events row every time. A resolved end date
+   already in the past is refused with a 400 by default (plan_end_date_in_past) -- nothing
+   written -- unless allow_past=true is given, the explicit override for correcting history or
+   deliberately ending a plan early. duration_days can never itself resolve to the past.
+6b. POST /admin/plan/test-expiry (staging-only): sets an exact ISO 8601 plan_expires_at for
+   testing expiry in minutes, something the real day-granularity tools can't do. Refuses
+   outright (403) on production via _is_production_deploy(), writes a plan_events row with
+   changed_by="staging-test-hook", and invalidates every plan cache the same way a real admin
+   change does.
 7. POST /admin/plan/extend: adds to the CURRENT end date when still active, or counts from today
    when there's no end date or it's already expired.
 8. POST /admin/set-user-plan (legacy): behaves exactly as before (plan only, end date untouched)
@@ -31,6 +39,9 @@ Checks:
    fields), and no Bearer token at all (401).
 10. The contractor key is checked against none of the new endpoints -- every one 401s for it,
     exactly like any other admin-only route that isn't verify_admin_or_contractor_pdf.
+11. The Planner's own short-lived plan cache (_todo_user_plan/_todo_plan_cache) is clamped to
+    seconds-until-expiry the same way get_user_plan's own Redis cache is (item 2 above) -- a
+    plan lapsing in, say, 10 seconds doesn't keep unlocking Planner for the full 60s TTL.
 
 Run with: python test_plan_expiry.py
 """
@@ -38,6 +49,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -331,6 +343,32 @@ def test_cache_ttl_default_when_no_expiry_or_already_past(env):
     check("already expired -> default ttl (nothing left to clamp against)", fr.last_ex == server.PLAN_CACHE_TTL_SECONDS, fr.last_ex)
 
 
+def test_todo_plan_cache_clamped_to_expiry(env):
+    print("\n# [11] the Planner's own plan cache TTL is clamped to seconds-until-expiry, same as get_user_plan's own cache")
+    fs, fr = env
+    soon = datetime.now(timezone.utc) + timedelta(seconds=10)
+    fs.user_plan_rows[UID_A] = {"plan": "pro", "plan_expires_at": iso(soon)}
+    before_call = time.monotonic()
+    plan = asyncio.run(server._todo_user_plan(UID_A))
+    check("returns the real (still-active) plan", plan == "pro", plan)
+    remaining = server._todo_plan_cache[UID_A][1] - before_call
+    check("cached TTL is clamped near 10s, nowhere near the default 60s", 0 < remaining <= 10.5, remaining)
+
+    # No end date at all -> still the full default 60s TTL, unaffected by the clamp.
+    fr.store.clear()
+    server._todo_plan_cache.clear()
+    fs.user_plan_rows[UID_B] = {"plan": "pro", "plan_expires_at": None}
+    before_call2 = time.monotonic()
+    asyncio.run(server._todo_user_plan(UID_B))
+    remaining2 = server._todo_plan_cache[UID_B][1] - before_call2
+    check("no end date -> the full default 60s TTL, unclamped", 59 <= remaining2 <= 60.5, remaining2)
+
+    # A cache hit (second call, still within the clamped TTL) never re-fetches the row.
+    hits_before = fs.user_plan_get_calls
+    asyncio.run(server._todo_user_plan(UID_B))
+    check("a cache hit costs zero extra user_plan reads", fs.user_plan_get_calls == hits_before, (fs.user_plan_get_calls, hits_before))
+
+
 # ---------------- 3/4. missing column / missing table never crash ----------------
 
 def test_missing_plan_expires_column_falls_back_safely():
@@ -497,8 +535,8 @@ def test_admin_plan_set_free_clears_expiry():
     assert_no_new_check_failures(_failed, before)
 
 
-def test_admin_plan_set_custom_date_allows_past_for_admin_override():
-    print("\n# [6f] a custom end date in the past is allowed -- an admin can deliberately end a plan early / correct history")
+def test_admin_plan_set_custom_date_in_past_is_rejected_by_default():
+    print("\n# [6f] a custom end date in the past is refused by default -- 400, nothing changed")
     before = len(_failed)
     fs, fr = make()
     try:
@@ -506,9 +544,42 @@ def test_admin_plan_set_custom_date_allows_past_for_admin_override():
         yesterday = (datetime.now(timezone.utc).astimezone(server.IST).date() - timedelta(days=1)).isoformat()
         tc = TestClient(server.app)
         r = tc.post("/admin/plan/set", json={"identifier": UID_A, "plan": "pro", "custom_end_date": yesterday}, headers={"X-Admin-Key": ADMIN_KEY})
+        check("400, not a silent success", r.status_code == 400, r.status_code)
+        check("a structured, recognizable error code", r.json().get("detail", {}).get("code") == "plan_end_date_in_past", r.text)
+        plan = asyncio.run(server.get_user_plan(UID_A))
+        check("the existing (still-active) plan was never touched", plan == "pro", plan)
+        check("no plan_events row was written for the refused attempt", fs.plan_events == [], fs.plan_events)
+    finally:
+        reset_state()
+    assert_no_new_check_failures(_failed, before)
+
+
+def test_admin_plan_set_custom_date_in_past_allowed_with_allow_past():
+    print("\n# [6g] allow_past=true is the explicit override -- same past date now succeeds")
+    before = len(_failed)
+    fs, fr = make()
+    try:
+        fs.user_plan_rows[UID_A] = {"plan": "pro", "plan_expires_at": iso(datetime.now(timezone.utc) + timedelta(days=30))}
+        yesterday = (datetime.now(timezone.utc).astimezone(server.IST).date() - timedelta(days=1)).isoformat()
+        tc = TestClient(server.app)
+        r = tc.post("/admin/plan/set", json={"identifier": UID_A, "plan": "pro", "custom_end_date": yesterday, "allow_past": True}, headers={"X-Admin-Key": ADMIN_KEY})
         check("succeeds", r.status_code == 200 and r.json().get("success") is True, r.text)
         plan = asyncio.run(server.get_user_plan(UID_A))
         check("effective plan is now free (already lapsed)", plan == "free", plan)
+        check("a plan_events row was written for the deliberate override", len(fs.plan_events) == 1 and fs.plan_events[0]["action"] == "set", fs.plan_events)
+    finally:
+        reset_state()
+    assert_no_new_check_failures(_failed, before)
+
+
+def test_admin_plan_set_duration_days_can_never_resolve_to_the_past():
+    print("\n# [6h] duration_days always resolves to end-of-today or later -- the past-date check never fires for it")
+    before = len(_failed)
+    fs, fr = make()
+    try:
+        tc = TestClient(server.app)
+        r = tc.post("/admin/plan/set", json={"identifier": UID_A, "plan": "pro", "duration_days": 1}, headers={"X-Admin-Key": ADMIN_KEY})
+        check("duration_days=1 still succeeds (never rejected as 'past')", r.status_code == 200 and r.json().get("success") is True, r.text)
     finally:
         reset_state()
     assert_no_new_check_failures(_failed, before)
@@ -569,6 +640,84 @@ def test_legacy_set_user_plan_unchanged_and_logs_event():
         check("cache invalidated", server._PLAN_CACHE_KEY_PREFIX + UID_A not in fr.store, fr.store)
         check("one plan_events row written for the legacy endpoint too", len(fs.plan_events) == 1 and fs.plan_events[0]["action"] == "legacy_set_plan", fs.plan_events)
     finally:
+        reset_state()
+    assert_no_new_check_failures(_failed, before)
+
+
+# ---------------- 8b. POST /admin/plan/test-expiry (staging-only) ----------------
+
+def _set_deploy_env(name):
+    saved = server._SENTRY_ENVIRONMENT
+    server._SENTRY_ENVIRONMENT = name
+    return saved
+
+
+def test_plan_test_expiry_refused_on_production():
+    print("\n# [8b-1] the staging-only test hook refuses outright on production (403), nothing changed")
+    before = len(_failed)
+    fs, fr = make()
+    saved_env = _set_deploy_env("production")
+    try:
+        fs.user_plan_rows[UID_A] = {"plan": "free"}
+        tc = TestClient(server.app)
+        soon = iso(datetime.now(timezone.utc) + timedelta(minutes=2))
+        r = tc.post("/admin/plan/test-expiry", json={"identifier": UID_A, "plan": "pro", "plan_expires_at": soon}, headers={"X-Admin-Key": ADMIN_KEY})
+        check("403 on production", r.status_code == 403, r.status_code)
+        check("nothing was written", fs.user_plan_rows[UID_A]["plan"] == "free" and not fs.plan_events, (fs.user_plan_rows[UID_A], fs.plan_events))
+    finally:
+        server._SENTRY_ENVIRONMENT = saved_env
+        reset_state()
+    assert_no_new_check_failures(_failed, before)
+
+
+def test_plan_test_expiry_works_on_staging():
+    print("\n# [8b-2] on staging, sets an exact timestamp, writes plan_events with changed_by='staging-test-hook', invalidates caches")
+    before = len(_failed)
+    fs, fr = make()
+    saved_env = _set_deploy_env("staging")
+    try:
+        fs.user_plan_rows[UID_A] = {"plan": "free"}
+        # Warm both caches so the test can prove they're actually cleared, not just that the
+        # write succeeded.
+        asyncio.run(server.get_user_plan(UID_A))
+        asyncio.run(server._todo_user_plan(UID_A))
+        tc = TestClient(server.app)
+        soon = datetime.now(timezone.utc) + timedelta(minutes=2)
+        r = tc.post("/admin/plan/test-expiry", json={"identifier": UID_A, "plan": "pro", "plan_expires_at": iso(soon), "note": "manual QA"}, headers={"X-Admin-Key": ADMIN_KEY})
+        check("succeeds", r.status_code == 200 and r.json().get("success") is True, r.text)
+        row = fs.user_plan_rows[UID_A]
+        check("plan set to pro", row["plan"] == "pro", row)
+        check("the exact timestamp given was stored, not rounded to end-of-day", row["plan_expires_at"] == iso(soon), (row["plan_expires_at"], iso(soon)))
+        check("plan_events row has changed_by='staging-test-hook'", len(fs.plan_events) == 1 and fs.plan_events[0]["changed_by"] == "staging-test-hook", fs.plan_events)
+        check("plan_events note carried through", fs.plan_events[0]["note"] == "manual QA", fs.plan_events)
+        check("main plan cache invalidated", server._PLAN_CACHE_KEY_PREFIX + UID_A not in fr.store, fr.store)
+        check("Planner's own cache invalidated too", UID_A not in server._todo_plan_cache, server._todo_plan_cache)
+        plan = asyncio.run(server.get_user_plan(UID_A))
+        check("a fresh read sees the real new plan, not a stale cached one", plan == "pro", plan)
+    finally:
+        server._SENTRY_ENVIRONMENT = saved_env
+        reset_state()
+    assert_no_new_check_failures(_failed, before)
+
+
+def test_plan_test_expiry_validation():
+    print("\n# [8b-3] plan must be pro/max, unknown identifier -> 404, a bad timestamp -> 400")
+    before = len(_failed)
+    fs, fr = make()
+    saved_env = _set_deploy_env("staging")
+    try:
+        fs.user_plan_rows[UID_A] = {"plan": "free"}
+        tc = TestClient(server.app)
+        soon = iso(datetime.now(timezone.utc) + timedelta(minutes=2))
+        r = tc.post("/admin/plan/test-expiry", json={"identifier": UID_A, "plan": "free", "plan_expires_at": soon}, headers={"X-Admin-Key": ADMIN_KEY})
+        check("plan='free' rejected (nothing to test expiry on)", r.status_code == 400, r.status_code)
+        r = tc.post("/admin/plan/test-expiry", json={"identifier": "nobody@example.com", "plan": "pro", "plan_expires_at": soon}, headers={"X-Admin-Key": ADMIN_KEY})
+        check("unknown identifier -> 404", r.status_code == 404, r.status_code)
+        r = tc.post("/admin/plan/test-expiry", json={"identifier": UID_A, "plan": "pro", "plan_expires_at": "not-a-timestamp"}, headers={"X-Admin-Key": ADMIN_KEY})
+        check("unparseable plan_expires_at -> 400", r.status_code == 400, r.status_code)
+        check("nothing was written by any of the rejected attempts", fs.user_plan_rows[UID_A]["plan"] == "free" and not fs.plan_events, (fs.user_plan_rows[UID_A], fs.plan_events))
+    finally:
+        server._SENTRY_ENVIRONMENT = saved_env
         reset_state()
     assert_no_new_check_failures(_failed, before)
 
@@ -700,6 +849,7 @@ def test_contractor_key_401s_on_every_new_admin_endpoint():
         calls = [
             ("POST", "/admin/plan/set", {"identifier": UID_A, "plan": "pro", "duration_days": 30}),
             ("POST", "/admin/plan/extend", {"identifier": UID_A, "days": 30}),
+            ("POST", "/admin/plan/test-expiry", {"identifier": UID_A, "plan": "pro", "plan_expires_at": iso(datetime.now(timezone.utc) + timedelta(minutes=2))}),
             ("GET", "/admin/plan/ending-soon", None),
             ("GET", "/admin/plan/ended-recently", None),
             ("GET", "/admin/plan/no-expiry-count", None),
@@ -750,6 +900,7 @@ if __name__ == "__main__":
     test_empty_end_date_unchanged(make())
     test_cache_ttl_capped_by_expiry(make())
     test_cache_ttl_default_when_no_expiry_or_already_past(make())
+    test_todo_plan_cache_clamped_to_expiry(make())
     test_missing_plan_expires_column_falls_back_safely()
     test_admin_set_plan_survives_missing_column_and_table()
     test_plan_events_write_failure_does_not_block_plan_change()
@@ -760,10 +911,15 @@ if __name__ == "__main__":
     test_admin_plan_set_unknown_email_404()
     test_admin_plan_set_requires_exactly_one_of_duration_or_custom_date()
     test_admin_plan_set_free_clears_expiry()
-    test_admin_plan_set_custom_date_allows_past_for_admin_override()
+    test_admin_plan_set_custom_date_in_past_is_rejected_by_default()
+    test_admin_plan_set_custom_date_in_past_allowed_with_allow_past()
+    test_admin_plan_set_duration_days_can_never_resolve_to_the_past()
     test_admin_plan_extend_adds_to_current_end_date_when_active()
     test_admin_plan_extend_counts_from_today_when_expired()
     test_legacy_set_user_plan_unchanged_and_logs_event()
+    test_plan_test_expiry_refused_on_production()
+    test_plan_test_expiry_works_on_staging()
+    test_plan_test_expiry_validation()
     test_plan_status_active_with_end_date()
     test_plan_status_no_end_date()
     test_plan_status_ended_recently()

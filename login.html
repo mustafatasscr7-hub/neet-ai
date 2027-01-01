@@ -479,6 +479,16 @@
 
     // Google login
     document.getElementById('googleBtn').addEventListener('click', async () => {
+      // Stashed into the SAME localStorage key the email signup path already uses, right before
+      // the OAuth redirect takes the page away entirely -- chat.html's own registerPendingReferral()
+      // (called on the first signed-in load after the redirect back) picks it up exactly as it
+      // does for an email signup, so this is the only change needed here. Best-effort, same as
+      // the email path: a bad/reused code, or no code at all, never blocks or scares the student.
+      const referralCode = document.getElementById('referralCodeInput').value.trim()
+      if (referralCode) {
+        try { localStorage.setItem('pendingReferralCode', referralCode) }
+        catch (e) { console.warn('Could not keep the referral code:', e) }
+      }
       const { error } = await client.auth.signInWithOAuth({
         provider: 'google',
        options: { redirectTo: window.location.origin + '/chat.html' }
