@@ -1,3 +1,20 @@
+    if (!window.NEET_ENV) {
+      // env-config.js must always run before this script and set window.NEET_ENV (see its own
+      // comment) -- if it didn't, the most likely cause is a one-off failed/slow fetch of that
+      // separate file, not a code bug: confirmed in production as Sentry issue NEET-AI-WEB-K, a
+      // ReferenceError on this exact line from exactly this. Never guess which backend/Supabase
+      // project to fall back to -- staging must never silently start talking to production's
+      // database, or vice versa. Reload once instead (most such failures are transient), rather
+      // than leaving every feature on the page dead behind one uncaught exception with nothing
+      // telling the student or Sentry why. sessionStorage (not a module-scope flag) survives the
+      // reload itself, so a second, still-missing NEET_ENV stops retrying and throws for real.
+      if (!sessionStorage.getItem('neetEnvReloadedOnce')) {
+        sessionStorage.setItem('neetEnvReloadedOnce', '1');
+        window.location.reload();
+      }
+      throw new Error('window.NEET_ENV is still missing after one reload -- env-config.js did not run');
+    }
+    sessionStorage.removeItem('neetEnvReloadedOnce');
     const SUPABASE_URL = NEET_ENV.SUPABASE_URL
     const SUPABASE_KEY = NEET_ENV.SUPABASE_KEY
     const API_BASE = NEET_ENV.API_BASE
