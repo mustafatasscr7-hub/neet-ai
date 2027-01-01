@@ -5,6 +5,13 @@ test_login_forgot_password.py already enforces for resetPasswordForEmail's own r
 'https://neet-ai-jet.vercel.app/chat.html', which broke sign-in on every other host: staging,
 a Vercel preview, or local dev).
 
+Also covers the referral-code fix: a referral code present in the field when the Google button
+is clicked (e.g. prefilled from a ?ref= link) is stashed into the SAME 'pendingReferralCode'
+localStorage key the email signup path already uses, right before the OAuth redirect takes the
+page away -- chat.html's registerPendingReferral() picks it up on the first signed-in load after
+the redirect back, exactly as it does for an email signup. Previously this never happened at
+all, so a referred friend who signed up with Google got no credit and neither did their referrer.
+
 Drives the real login.html entirely offline via a background static file server. The Supabase JS
 CDN script still loads for real, but client.auth.signInWithOAuth is monkey-patched before it is
 ever called, so no real OAuth flow or network call happens.
@@ -97,6 +104,33 @@ def main():
             finally:
                 httpd2.shutdown()
                 thread2.join(timeout=5)
+
+            # ---- A referral code present in the field is stashed before the redirect ----
+            print("\n# A referral code in the field (e.g. prefilled from a ?ref= link) is stashed into pendingReferralCode before the OAuth redirect")
+            page3 = browser.new_context(color_scheme="dark").new_page()
+            page3.goto(f"http://127.0.0.1:{port}/login.html?ref=7K4XPQR")
+            page3.evaluate("() => localStorage.removeItem('pendingReferralCode')")
+            check("the referral field is prefilled from ?ref=", page3.input_value("#referralCodeInput") == "7K4XPQR")
+            install_oauth_mock(page3)
+            page3.click("#googleBtn")
+            page3.wait_for_function("window.__oauthCalls.length > 0")
+            stashed = page3.evaluate("() => localStorage.getItem('pendingReferralCode')")
+            check("the code was stashed into pendingReferralCode, the same key email signup uses",
+                  stashed == "7K4XPQR", stashed)
+            page3.close()
+
+            # ---- No referral code in the field -> nothing is stashed, nothing clobbered ----
+            print("\n# No referral code in the field -> nothing is stashed (an existing pending code, if any, is left untouched)")
+            page4 = browser.new_context(color_scheme="dark").new_page()
+            page4.goto(f"http://127.0.0.1:{port}/login.html")
+            page4.evaluate("() => localStorage.setItem('pendingReferralCode', 'PRIOR001')")
+            check("the referral field is empty with no ?ref= and no sign-up toggle", page4.input_value("#referralCodeInput") == "")
+            install_oauth_mock(page4)
+            page4.click("#googleBtn")
+            page4.wait_for_function("window.__oauthCalls.length > 0")
+            stashed_empty = page4.evaluate("() => localStorage.getItem('pendingReferralCode')")
+            check("an already-pending code from earlier is left exactly as it was", stashed_empty == "PRIOR001", stashed_empty)
+            page4.close()
 
             browser.close()
     finally:

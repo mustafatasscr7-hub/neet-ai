@@ -653,6 +653,10 @@
           <input type="date" id="planCustomDate"/>
           <button type="button" class="plan-btn secondary" onclick="planActionCustomDate()">Set custom date</button>
         </div>
+        <div class="plan-action-row" id="planTestExpiryRow" style="display:none;">
+          <input type="number" id="planTestExpiryMinutes" min="1" step="1" placeholder="Minutes from now" style="width:140px;"/>
+          <button type="button" class="plan-btn secondary" onclick="planTestExpiry()">Test expiry (staging only)</button>
+        </div>
         <input type="text" id="planNoteInput" class="plan-note-input" placeholder="Note (optional, e.g. payment reference)"/>
         <div id="planActionResult" class="plan-result-msg"></div>
 
@@ -1848,6 +1852,23 @@
       el.className = 'plan-result-msg ' + (ok ? 'ok' : 'err');
     }
 
+    // Shown only for /admin/plan/set's "plan_end_date_in_past" 400 -- the server's own message
+    // plus an explicit "Set it anyway" button that resends the exact same request with
+    // allow_past:true, instead of making the admin retype everything. Built with real DOM nodes
+    // (not innerHTML) since message comes from the server.
+    function planShowPastDateError(message, retryBody) {
+      const el = document.getElementById('planActionResult');
+      el.textContent = '';
+      el.className = 'plan-result-msg err';
+      el.appendChild(document.createTextNode(message + ' '));
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'plan-btn secondary';
+      btn.textContent = 'Set it anyway';
+      btn.onclick = () => planSubmitPlanSet({ ...retryBody, allow_past: true }, 'Set (past end date allowed).');
+      el.appendChild(btn);
+    }
+
     async function planRefreshAfterAction() {
       try {
         const data = await _planLookup(planCurrentIdentifier);
@@ -1856,21 +1877,35 @@
       loadPlanLists();
     }
 
-    async function planActionPreset(plan, days) {
-      if (!planCurrentIdentifier) return;
+    // Shared by every caller of /admin/plan/set (preset days, custom date, and the past-date
+    // retry button above) so the plan_end_date_in_past handling lives in exactly one place.
+    async function planSubmitPlanSet(body, successMessage) {
       try {
         const res = await fetch(`${API_BASE}/admin/plan/set`, {
           method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ identifier: planCurrentIdentifier, plan, duration_days: days, note: planNote() })
+          body: JSON.stringify(body)
         });
         if (res.status === 401) return logout();
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 400 && data.detail && data.detail.code === 'plan_end_date_in_past') {
+          planShowPastDateError(data.detail.message || 'That end date is already in the past.', body);
+          return;
+        }
+        if (!res.ok) { planShowResult(false, (data.detail && (data.detail.message || data.detail)) || data.error || 'Could not reach server.'); return; }
         if (data.error) { planShowResult(false, data.error); return; }
-        planShowResult(true, `Set to ${planFormatPlanLabel(plan)} for ${days} days.`);
+        planShowResult(true, successMessage);
         planRefreshAfterAction();
       } catch (e) {
         planShowResult(false, 'Could not reach server.');
       }
+    }
+
+    async function planActionPreset(plan, days) {
+      if (!planCurrentIdentifier) return;
+      await planSubmitPlanSet(
+        { identifier: planCurrentIdentifier, plan, duration_days: days, note: planNote() },
+        `Set to ${planFormatPlanLabel(plan)} for ${days} days.`
+      );
     }
 
     async function planActionCustomDate() {
@@ -1878,15 +1913,42 @@
       const plan = document.getElementById('planCustomPlanSelect').value;
       const date = document.getElementById('planCustomDate').value;
       if (!date) { planShowResult(false, 'Pick a date first.'); return; }
+      await planSubmitPlanSet(
+        { identifier: planCurrentIdentifier, plan, custom_end_date: date, note: planNote() },
+        `Set to ${planFormatPlanLabel(plan)}, ends ${date}.`
+      );
+    }
+
+    // Same host check as env-config.js/theme.js's STAGING badge (host.startsWith('dev.') or
+    // host.includes('staging')) -- this row only ever shows on the staging deploy, never
+    // production, and the server refuses the request outright either way (see
+    // admin_plan_test_expiry's own _is_production_deploy check) even if something here is wrong.
+    (function () {
+      const host = window.location.hostname;
+      const isStagingHost = host.startsWith('dev.') || host.includes('staging');
+      const row = document.getElementById('planTestExpiryRow');
+      if (row && isStagingHost) row.style.display = 'flex';
+    })();
+
+    // Reuses planCustomPlanSelect (no separate dropdown needed) -- only this endpoint's own
+    // request shape differs (an exact timestamp instead of a day-granularity date).
+    async function planTestExpiry() {
+      if (!planCurrentIdentifier) return;
+      const minutesInput = document.getElementById('planTestExpiryMinutes').value;
+      const minutes = parseFloat(minutesInput);
+      if (!minutesInput || !(minutes > 0)) { planShowResult(false, 'Enter a positive number of minutes.'); return; }
+      const plan = document.getElementById('planCustomPlanSelect').value;
+      const expiresAt = new Date(Date.now() + minutes * 60000).toISOString();
       try {
-        const res = await fetch(`${API_BASE}/admin/plan/set`, {
+        const res = await fetch(`${API_BASE}/admin/plan/test-expiry`, {
           method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ identifier: planCurrentIdentifier, plan, custom_end_date: date, note: planNote() })
+          body: JSON.stringify({ identifier: planCurrentIdentifier, plan, plan_expires_at: expiresAt, note: planNote() })
         });
         if (res.status === 401) return logout();
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { planShowResult(false, (data.detail && (data.detail.message || data.detail)) || 'Could not reach server.'); return; }
         if (data.error) { planShowResult(false, data.error); return; }
-        planShowResult(true, `Set to ${planFormatPlanLabel(plan)}, ends ${date}.`);
+        planShowResult(true, `Set to ${planFormatPlanLabel(plan)}, expires in ${minutes} minute(s).`);
         planRefreshAfterAction();
       } catch (e) {
         planShowResult(false, 'Could not reach server.');

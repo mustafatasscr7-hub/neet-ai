@@ -198,6 +198,8 @@ def test_route_table():
         ("GET", "/chats/sync"): (120, 60, "account"),
         ("GET", "/me/personalisation"): (30, 60, "account"), ("POST", "/me/doubt-topic"): (30, 60, "account"),
         ("GET", "/me/suggested-chapters"): (30, 60, "account"),
+        ("GET", "/referral/my-code"): (30, 60, "account"), ("GET", "/referral/status"): (30, 60, "account"),
+        ("POST", "/referral/register"): (10, 3600, "account"),
         ("POST", "/reply-availability"): (40, 60, "device"),
         ("POST", "/admin/scan-pdf/job"): (10, 300, "ip"),
         ("GET", "/todos"): (30, 60, "account"), ("POST", "/todos"): (20, 60, "account"),
