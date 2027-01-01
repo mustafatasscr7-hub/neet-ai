@@ -11,6 +11,11 @@
       if (!sessionStorage.getItem('neetEnvReloadedOnce')) {
         sessionStorage.setItem('neetEnvReloadedOnce', '1');
         window.location.reload();
+        // reload() schedules a navigation but doesn't stop this script -- throw (the only way to
+        // halt the rest of this top-level file before the navigation actually happens) with a
+        // message that says what's really going on, so Sentry can tell an in-progress self-heal
+        // apart from the one below, which means the reload didn't actually fix it.
+        throw new Error('window.NEET_ENV missing -- reloading once to recover (env-config.js likely failed to load)');
       }
       throw new Error('window.NEET_ENV is still missing after one reload -- env-config.js did not run');
     }
