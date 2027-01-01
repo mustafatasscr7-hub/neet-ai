@@ -35,7 +35,7 @@ const source = extract(
 const sandbox = { console };
 vm.createContext(sandbox);
 vm.runInContext(source, sandbox);
-const { stemNeedsTextCheck } = sandbox;
+const { stemNeedsTextCheck, hasAiLeakArtifacts } = sandbox;
 
 let passed = 0;
 function check(name, actual, expected) {
@@ -68,5 +68,15 @@ check('35+ char no-space run with no $$ wrapper at all -- still flagged',
 check('empty/short text never flagged', stemNeedsTextCheck(''), false);
 check('null never flagged', stemNeedsTextCheck(null), false);
 check('bare $$$$ (len<=4) not treated as a wrap', stemNeedsTextCheck('$$$$'), false);
+
+// hasAiLeakArtifacts -- JS port of server.py's has_ai_leak_artifacts (question_math_repair.py),
+// same leaked citation-marker/code-fence pattern. Real example seen in the data: an option
+// stored as "$$Internal energy\n```[cite: 18]$$".
+check('the real leaked example is detected', hasAiLeakArtifacts('$$Internal energy\n```[cite: 18]$$'), true);
+check('a citation mid-sentence is detected', hasAiLeakArtifacts('Normal text [cite: 42] with a citation.'), true);
+check('a bare code fence is detected', hasAiLeakArtifacts('before ``` after'), true);
+check('case-insensitive citation marker is detected', hasAiLeakArtifacts('Something [CITE: 9] here'), true);
+check('clean text (including real math) is never flagged', hasAiLeakArtifacts('A normal question with $x^2$ math.'), false);
+check('empty/null never flagged', hasAiLeakArtifacts('') === false && hasAiLeakArtifacts(null) === false, true);
 
 console.log(`\n${passed} passed`);

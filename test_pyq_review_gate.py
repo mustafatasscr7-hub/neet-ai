@@ -433,12 +433,14 @@ def test_static_guard():
 
 
 # ---------------------------------------------------------------- uploads
-def bulk(client, headers, questions, batch_id=None, hold_for_review=None):
+def bulk(client, headers, questions, batch_id=None, hold_for_review=None, uploader_name=None):
     body = {"questions": questions}
     if batch_id is not None:
         body["batch_id"] = batch_id
     if hold_for_review is not None:
         body["hold_for_review"] = hold_for_review
+    if uploader_name is not None:
+        body["uploader_name"] = uploader_name
     return client.post("/admin/pyq-bulk-create", json=body, headers=headers).json()
 
 
@@ -451,7 +453,12 @@ def new_question(text, **extra):
 
 def test_uploads(client, fake):
     print("\n# Uploads: uploader comes from the key, contractor rows start pending")
-    r = bulk(client, CONTRACTOR, [new_question("Contractor upload one: what forms the zygote after fertilisation?")], batch_id="20261018-1200-test-pdf-ab12")
+    # uploader_name: contractor-pdf-review.html always sends this (the "Who is uploading?" picker
+    # gates every save there -- see its own comment) -- the real row this needs_fix/fix-back-flow
+    # test below reuses needs it set the same way, now that /contractor/pyq-needs-fix and
+    # /contractor/pyq-fix are scoped to the contractor's own uploader_name, not uploaded_by alone.
+    r = bulk(client, CONTRACTOR, [new_question("Contractor upload one: what forms the zygote after fertilisation?")],
+             batch_id="20261018-1200-test-pdf-ab12", uploader_name=server.CONTRACTOR_UPLOADER_NAME)
     row = r["created"][0]
     check("contractor upload is pending", row["review_status"] == "pending", row)
     check("contractor upload is stamped uploaded_by=contractor", row["uploaded_by"] == "contractor", row)
@@ -524,7 +531,13 @@ def test_review_flow(client, fake):
 
     r = client.get("/contractor/pyq-needs-fix", headers=CONTRACTOR).json()
     listed = {x["id"]: x for x in r["rows"]}
-    expected = {x["id"] for x in fake.tables["pyq"] if x["uploaded_by"] == "contractor" and x["review_status"] == "needs_fix"}
+    # Own-rows-only scope: uploader_name, not the broader uploaded_by role -- matches exactly what
+    # contractor_pyq_needs_fix's own filter now checks (same rule /contractor/pyq-rejected already
+    # used). uploaded_by=="contractor" alone is no longer enough: a row can be uploaded_by=
+    # "contractor" with no uploader_name at all (an old pre-migration row, or a raw API call that
+    # skipped the "Who is uploading?" picker contractor-pdf-review.html always sends through).
+    expected = {x["id"] for x in fake.tables["pyq"]
+                if x.get("uploader_name") == server.CONTRACTOR_UPLOADER_NAME and x["review_status"] == "needs_fix"}
     check("contractor sees it in their needs-fix list with the note",
           tid in listed and (listed[tid]["review_note"] or "").startswith("Option C"), r)
     check("the list is exactly the contractor's own needs-fix rows", set(listed) == expected, (set(listed), expected))

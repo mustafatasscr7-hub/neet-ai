@@ -55,6 +55,10 @@ Never wrap an entire question or sentence in $$...$$ display math just because i
 formula, relationship, or quantity -- a real question is never ALL math, and display-math mode
 does not preserve spacing between ordinary English words the way plain text does.
 
+Never output a citation marker like "[cite: 18]" or a markdown code fence (```) anywhere in a
+question or option -- the source page has neither; if something resembling one appears in your
+own output, it is an artifact of generation, not part of the real question, and must be omitted.
+
 Do NOT guess or infer a chapter name - that is handled separately. Do NOT attempt to determine the correct answer, even if you can solve the question - leave that to a human reviewer.
 
 If a question is cut off at the top or bottom of this page (incomplete), SKIP it entirely - do not guess missing parts.
@@ -174,6 +178,10 @@ outside of $...$ delimiters -- unwrapped LaTeX displays as literal text with vis
 backslashes to the student, not as rendered math. Example: source text "dimensions of
 (mu0 epsilon0)^-1/2 are" should become "dimensions of $(\\mu_{{0}}\\varepsilon_{{0}})^{{-1/2}}$
 are", not left as plain "(mu0 epsilon0)^-1/2" or only partially wrapped.
+
+Never output a citation marker like "[cite: 18]" or a markdown code fence (```) anywhere in a
+question or option -- the source text has neither; if something resembling one appears in your
+own output, it is an artifact of generation, not part of the real question, and must be omitted.
 
 A numbered option (1./2./3./4.) may be split across several lines in this raw text -- e.g. a
 fraction's numerator on one line and its denominator on the next, or a two-term expression like
