@@ -355,7 +355,12 @@ _LOCALHOST_OR_PREVIEW_ORIGIN_REGEX = (
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://neet-ai-jet.vercel.app"],
+    # neet-ai.com/www.neet-ai.com added once the custom domain went live (bare neet-ai.com
+    # 308-redirects to www, but a browser's Origin header on a fetch() reflects whatever host the
+    # page's own JS is actually running on, so both are kept rather than betting the redirect
+    # always runs before any cross-origin call does). neet-ai-jet.vercel.app kept -- still a live,
+    # reachable alias, not retired by the custom domain's arrival.
+    allow_origins=["https://neet-ai-jet.vercel.app", "https://neet-ai.com", "https://www.neet-ai.com"],
     allow_origin_regex=_LOCALHOST_OR_PREVIEW_ORIGIN_REGEX,
     # PUT: PUT /me/settings (added later than this list) was never added here, so every
     # cross-origin PUT to it has failed preflight with "Disallowed CORS method" since that route

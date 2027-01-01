@@ -1,7 +1,9 @@
 """Regression tests for the 2026-12-31 launch-readiness audit: no purple accent colors left in
 any served page, index/pricing/login carry working share-preview (OG/Twitter) tags, robots.txt
-allows everything, pricing.html's dead "international pricing" anchor is gone, and the i18n
-pricing namespace has no leftover reference to the keys that anchor used.
+blocks everything by default (hidden mode -- see tools/go_public.py, which flips this to allow
+real crawling in one step once the site is ready), pricing.html's dead "international pricing"
+anchor is gone, and the i18n pricing namespace has no leftover reference to the keys that anchor
+used.
 
 Run with: python test_public_pages_launch_readiness.py
 Plain pass/fail harness, same shape as test_admin_password_hygiene.py. Fully offline -- only
@@ -116,15 +118,15 @@ def test_og_image_asset_exists_and_is_small():
         check(f"assets/og-image.png is under 300 KB (actual: {size_kb:.1f} KB)", size_kb < 300)
 
 
-def test_robots_txt_allows_everything():
-    print("\n# robots.txt exists at the repo root and allows all crawling")
+def test_robots_txt_is_hidden_by_default():
+    print("\n# robots.txt exists at the repo root and blocks all crawling (hidden mode, the default until go_public.py --apply runs)")
     path = os.path.join(REPO_ROOT, "robots.txt")
     exists = os.path.isfile(path)
     check("robots.txt exists", exists)
     if exists:
         text = _read(path)
         check("robots.txt has 'User-agent: *'", "User-agent: *" in text)
-        check("robots.txt has an empty 'Disallow:' (allow all)", re.search(r'(?m)^Disallow:\s*$', text) is not None)
+        check("robots.txt has 'Disallow: /' (block all)", re.search(r'(?m)^Disallow:\s*/\s*$', text) is not None)
         check("robots.txt does not list any Sitemap yet", "Sitemap:" not in text)
 
 
@@ -185,7 +187,7 @@ if __name__ == "__main__":
     test_no_purple_left_in_served_files()
     test_share_pages_have_og_and_twitter_tags()
     test_og_image_asset_exists_and_is_small()
-    test_robots_txt_allows_everything()
+    test_robots_txt_is_hidden_by_default()
     test_admin_and_contractor_pages_still_noindex()
     test_pricing_has_no_dead_anchor()
     test_i18n_pricing_keys_have_no_leftover_references()

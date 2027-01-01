@@ -104,6 +104,32 @@ def test_headers_and_methods_allowed():
     check("OPTIONS is in allow_methods", "OPTIONS" in allowed_methods, str(kwargs["allow_methods"]))
 
 
+def test_production_site_origins_allowed():
+    """The live production frontend now serves from the custom domain (www.neet-ai.com, with
+    bare neet-ai.com 308-redirecting to it) alongside the original neet-ai-jet.vercel.app alias --
+    added to allow_origins alongside it, not in place of it, since the vercel.app alias is still
+    live and reachable. Checks the static config (cheap, exact) and then drives one real
+    cross-origin request per origin through the whole ASGI app, the same way
+    test_chat_status_header_exposed does, so a typo in allow_origins that the static check would
+    still show as "present" (e.g. a scheme/trailing-slash mismatch CORSMiddleware itself rejects)
+    doesn't pass silently."""
+    print("\n# The live site's custom-domain origins are CORS-allowed")
+    kwargs = get_cors_kwargs()
+    allowed = set(kwargs["allow_origins"])
+    for origin in ("https://neet-ai-jet.vercel.app", "https://neet-ai.com", "https://www.neet-ai.com"):
+        check(f"{origin!r} is in allow_origins", origin in allowed, f"allow_origins={kwargs['allow_origins']}")
+
+    client = TestClient(server.app)
+    for origin in ("https://neet-ai.com", "https://www.neet-ai.com"):
+        resp = client.post(
+            "/chat",
+            json={"text": "x" * (server.MAX_DOUBT_LENGTH + 1), "history": []},
+            headers={"Origin": origin},
+        )
+        check(f"too-long-doubt request from {origin!r} actually reached the app (sanity check)", resp.status_code == 413, str(resp.status_code))
+        check(f"Access-Control-Allow-Origin echoes {origin!r} back", resp.headers.get("access-control-allow-origin") == origin, str(dict(resp.headers)))
+
+
 def test_chat_status_header_exposed():
     """allow_headers (checked above) governs REQUEST headers; it says nothing about whether a
     RESPONSE header a page reads via res.headers.get(...) is actually visible cross-origin -- that
@@ -131,6 +157,7 @@ def test_chat_status_header_exposed():
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     test_headers_and_methods_allowed()
+    test_production_site_origins_allowed()
     test_chat_status_header_exposed()
     print(f"\nTOTAL: {len(_passed)} passed, {len(_failed)} failed")
     sys.exit(1 if _failed else 0)

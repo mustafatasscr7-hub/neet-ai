@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  PREP ONLY -- not yet referenced anywhere. robots.txt has no Sitemap line until
+  tools/go_public.py --apply adds one (see that file), and this isn't submitted to Search
+  Console/Bing Webmaster Tools until then either.
+
+  Lists only the real marketing/content pages -- not every public page. Pages behind a login wall
+  or that are pure app UI with no standalone content value for a search result (chat.html,
+  login.html, reset-password.html, delete-account.html, mocktest.html, mockresults.html,
+  personalised-test.html, pyqbank.html, savedquestions.html, scoreboard.html) are left out on
+  purpose: they still get their own noindex removed by go_public.py (so nothing breaks if a link
+  to one is followed/shared), they just aren't asking to be ranked. Add a page here only once it
+  has real content worth ranking.
+-->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://www.neet-ai.com/</loc>
+  </url>
+  <url>
+    <loc>https://www.neet-ai.com/pricing.html</loc>
+  </url>
+  <url>
+    <loc>https://www.neet-ai.com/help.html</loc>
+  </url>
+  <url>
+    <loc>https://www.neet-ai.com/diagram-library.html</loc>
+  </url>
+  <url>
+    <loc>https://www.neet-ai.com/privacy.html</loc>
+  </url>
+  <url>
+    <loc>https://www.neet-ai.com/terms.html</loc>
+  </url>
+</urlset>
