@@ -148,7 +148,7 @@ def test_admin_tabs_and_sequential_adds(server, sync_playwright):
             with open(os.path.join(HERE, "admin-pyq-preview.html"), "r", encoding="utf-8") as f:
                 text = f.read()
             return HTMLResponse(text.replace(
-                "const API_BASE = 'https://neet-ai-production.up.railway.app';", f"const API_BASE = '{base}';",
+                "const API_BASE = 'https://api.neet-ai.com';", f"const API_BASE = '{base}';",
             ))
 
         @server.app.get("/mock-question-add.js")
@@ -299,7 +299,7 @@ def test_add_buttons_every_status_and_view(server, sync_playwright):
             with open(os.path.join(HERE, "admin-pyq-preview.html"), "r", encoding="utf-8") as f:
                 text = f.read()
             return HTMLResponse(text.replace(
-                "const API_BASE = 'https://neet-ai-production.up.railway.app';", f"const API_BASE = '{base}';",
+                "const API_BASE = 'https://api.neet-ai.com';", f"const API_BASE = '{base}';",
             ))
 
         @server.app.get("/contractor-pdf-review.html")

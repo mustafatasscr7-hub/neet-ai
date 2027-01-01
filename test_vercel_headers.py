@@ -113,6 +113,17 @@ def test_csp_core_protections_unchanged():
         check(f"{path}: base-uri/form-action still 'self'", "base-uri 'self'" in csp and "form-action 'self'" in csp, csp)
 
 
+def test_csp_connect_src_has_both_backend_hosts():
+    print("\n# connect-src still allows both the old Railway host and the new api.neet-ai.com custom domain")
+    vercel = json.load(open(os.path.join(BASE, "vercel.json"), encoding="utf-8"))
+    for path in ("/pyqbank.html", "/chat.html"):
+        csp = merged_headers(vercel, path).get("Content-Security-Policy", "")
+        check(f"{path}: connect-src still allows the old Railway host",
+              "https://neet-ai-production.up.railway.app" in csp, csp)
+        check(f"{path}: connect-src allows the new api.neet-ai.com custom domain",
+              "https://api.neet-ai.com" in csp, csp)
+
+
 def test_new_cache_rules_are_additive_only():
     print("\n# The new /assets/ and .js/.css Cache-Control rules add Cache-Control (and the site-wide hidden-mode X-Robots-Tag), no other security header")
     vercel = json.load(open(os.path.join(BASE, "vercel.json"), encoding="utf-8"))
@@ -134,6 +145,7 @@ if __name__ == "__main__":
     test_every_path_still_gets_every_security_header()
     test_chat_html_keeps_its_own_distinct_frame_policy()
     test_csp_core_protections_unchanged()
+    test_csp_connect_src_has_both_backend_hosts()
     test_new_cache_rules_are_additive_only()
     print(f"\n{len(_passed)} passed, {len(_failed)} failed")
     sys.exit(1 if _failed else 0)

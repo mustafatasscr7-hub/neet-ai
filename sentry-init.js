@@ -19,7 +19,7 @@
   var RELEASE = "a5ed3f10a797ed58fbc313cec993b50561f66242"; // pragma: allowlist secret -- a git commit sha, not a credential
 
   var DSN = "https://7092525c27d5abde0daaed70a71bc553@o4512124002762752.ingest.de.sentry.io/4512624702586960";
-  var API_ORIGIN = "https://neet-ai-production.up.railway.app";
+  var API_ORIGIN = "https://api.neet-ai.com";
 
   // Which deploy this page is actually being served from -- the frontend's real-user hosts
   // first, the two staging hosts next, everything else (other Vercel preview URLs, localhost,

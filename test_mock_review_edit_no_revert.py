@@ -113,7 +113,7 @@ def _start_server(server):
                 # admin-pdf-review.html hardcodes the Railway URL; contractor-pdf-review.html
                 # instead points at '/api' for its own vercel.json same-origin rewrite in
                 # production -- only one of these two replacements ever actually matches.
-                text = text.replace("const API_BASE = 'https://neet-ai-production.up.railway.app';", f"const API_BASE = '{base}';")
+                text = text.replace("const API_BASE = 'https://api.neet-ai.com';", f"const API_BASE = '{base}';")
                 text = text.replace("const API_BASE = '/api';", f"const API_BASE = '{base}';")
                 return HTMLResponse(text)
             return _serve

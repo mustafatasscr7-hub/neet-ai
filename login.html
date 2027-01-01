@@ -481,7 +481,7 @@
     document.getElementById('googleBtn').addEventListener('click', async () => {
       const { error } = await client.auth.signInWithOAuth({
         provider: 'google',
-       options: { redirectTo: 'https://neet-ai-jet.vercel.app/chat.html' }
+       options: { redirectTo: window.location.origin + '/chat.html' }
       })
       if (error) showError(error.message)
     })
@@ -536,7 +536,7 @@
     })
 
     // ---------- Phone + OTP login ----------
-    const AUTH_API_BASE = 'https://neet-ai-production.up.railway.app'
+    const AUTH_API_BASE = 'https://api.neet-ai.com'
     let currentOtpPhone = ''
     let resendTimerInterval = null
 
