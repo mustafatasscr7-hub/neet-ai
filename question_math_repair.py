@@ -174,7 +174,10 @@ def repair_stem_math_wrap(text):
 # Unlike repair_stem_math_wrap above, this never leaves the text unchanged and flags it instead --
 # removing an artifact that so plainly doesn't belong is always safe and always complete, there's
 # no "can't tell where it should go" ambiguity the way lost word-spacing has.
-_AI_CITE_RE = re.compile(r"\[cite:\s*[^\]]*\]", re.IGNORECASE)
+# Covers both marker shapes Gemini's grounding emits: "[cite: 18]"/"[cite: 3, 4]" (with a colon
+# and an id list) and the colon-less "[cite_start]" that can precede a cited span -- the
+# "_start" branch is literal so it never swallows an unrelated "[citeword]"-shaped bracket.
+_AI_CITE_RE = re.compile(r"\[cite(?::\s*[^\]]*|_start)\]", re.IGNORECASE)
 _AI_CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9]*")
 _TRAILING_WS_BEFORE_DOLLAR_RE = re.compile(r"[ \t\n]+(\${1,2})$")
 _LEADING_WS_AFTER_DOLLAR_RE = re.compile(r"^(\${1,2})[ \t\n]+")

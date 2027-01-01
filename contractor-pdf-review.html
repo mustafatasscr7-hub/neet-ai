@@ -766,6 +766,10 @@
       await loadMockSubjectData();
     }
     updateScanButton();
+    // updateFixButton() derives the active mode's live count from fixRows -- without a refetch
+    // right here, the header badge kept showing the count for whichever mode was active the
+    // last time the fix list was opened, not the mode just switched to.
+    loadFixList();
   }
 
   // ---------------- Mock name validation ----------------
@@ -2530,6 +2534,11 @@
     ['option_b_diagram_url', 'Option B image'], ['option_c_diagram_url', 'Option C image'], ['option_d_diagram_url', 'Option D image']];
   let fixListPendingCount = 0; // from the server, kept around so insert/remove/save can rebuild the summary line without refetching
   let fixListResubmittedCount = 0; // pending rows this contractor has fixed and sent back, still awaiting an admin decision
+  // Both needs_fix counts (PYQ and Mock), refreshed on every loadFixList() regardless of which
+  // source was requested -- so the header badge can show both at once and never goes stale when
+  // the Content type toggle flips without the fix list itself being reopened.
+  let fixListNeedsFixCountPyq = 0;
+  let fixListNeedsFixCountMock = 0;
 
   // Unsaved "Add question above/below" cards on the Needs fix queue -- client-only pseudo-rows,
   // never a real DB row until saveUnsavedFixCard succeeds. mockUnsavedFixCards is the durable
@@ -2743,6 +2752,8 @@
       fixRows.forEach(r => { if (!r._unsaved) fixImages[r.id] = Object.fromEntries(FIX_IMAGE_FIELDS.map(([f]) => [f, r[f] || null])); });
       fixListPendingCount = data.pending_count;
       fixListResubmittedCount = data.resubmitted_count || 0;
+      fixListNeedsFixCountPyq = data.needs_fix_count_pyq || 0;
+      fixListNeedsFixCountMock = data.needs_fix_count_mock || 0;
       populateMockFilter('fixListMockFilter', fixRows);
       renderFixList();
     } catch (e) {
@@ -2757,8 +2768,16 @@
     // none of the three should inflate the badge that's supposed to tell the contractor how many
     // real fixes are outstanding.
     const realCount = fixRows.filter(r => !r._justAdded && !r._unsaved && !r._justResubmitted).length;
-    btn.textContent = realCount ? `Needs fix (${realCount})` : 'Needs fix';
-    btn.classList.toggle('has-fixes', realCount > 0);
+    // fixRows only ever holds the currently-active mode's rows (loadFixList() fetches by
+    // mockMode) -- the other mode's count comes straight from the server response instead, so
+    // the badge can show both at once without a second fetch of its own.
+    const pyqCount = mockMode ? fixListNeedsFixCountPyq : realCount;
+    const mockCount = mockMode ? realCount : fixListNeedsFixCountMock;
+    const parts = [];
+    if (pyqCount) parts.push(`PYQ ${pyqCount}`);
+    if (mockCount) parts.push(`Mock ${mockCount}`);
+    btn.textContent = parts.length ? `Needs fix (${parts.join(' \u00b7 ')})` : 'Needs fix';
+    btn.classList.toggle('has-fixes', (pyqCount + mockCount) > 0);
   }
 
   function openFixList() {

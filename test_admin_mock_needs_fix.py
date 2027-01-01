@@ -22,6 +22,8 @@ Covers:
     visible;
   * an already-approved row and a non-mock (pyq) row are both rejected server-side, not just
     hidden client-side, and left completely unchanged;
+  * uploader_name is included in the selected columns, so admin-pdf-review.html's cards/filter
+    (which show every uploader's rows, by design) actually have the data to display and filter;
   * CONTRACTOR_PDF_KEY is rejected on both routes (admin-only, never reachable with the
     contractor key).
 """
@@ -197,6 +199,15 @@ async def main():
     check("Synthetic Mock 2 reports total=1, Biology=1",
           mocks_by_name["Synthetic Mock 2"]["total"] == 1 and mocks_by_name["Synthetic Mock 2"]["Biology"] == 1,
           mocks_by_name["Synthetic Mock 2"])
+    # uploader_name must be in the selected columns -- admin-pdf-review.html's cards/filter can't
+    # show or group by uploader at all if this field is silently missing from the response.
+    rows_by_question = {r["question"]: r for r in data["rows"]}
+    check("uploader_name is present for the contractor-uploaded row",
+          rows_by_question["Synthetic needs-fix question two"].get("uploader_name") == "Synthetic Contractor",
+          rows_by_question["Synthetic needs-fix question two"])
+    check("uploader_name is present (as None) for the admin-uploaded row, not just absent from the dict",
+          "uploader_name" in rows_by_question["Synthetic needs-fix question one"],
+          rows_by_question["Synthetic needs-fix question one"])
 
     # ---- PATCH /admin/mock-needs-fix/{id}: edit + resubmit, review_note stays ----
     fix_id = str(uuid.uuid4())

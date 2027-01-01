@@ -18102,7 +18102,7 @@ CONTRACTOR_FIX_COLUMNS = (
     "id,subject,chapter,class,year,question,option_a,option_b,option_c,option_d,correct_answer,"
     "has_diagram,diagram_url,option_a_diagram_url,option_b_diagram_url,option_c_diagram_url,"
     "option_d_diagram_url,source_pdf_filename,review_status,review_note,reviewed_at,uploaded_at,batch_id,"
-    "source,mock_name,mock_position"
+    "source,mock_name,mock_position,uploader_name"
 )
 CONTRACTOR_FIXABLE_FIELDS = ("subject", "chapter", "class", "year", "question", "option_a", "option_b", "option_c",
                              "option_d", "correct_answer", "has_diagram", "diagram_url", "option_a_diagram_url",
@@ -18148,7 +18148,17 @@ async def contractor_pyq_needs_fix(source: str = "pyq", _: None = Depends(verify
             "uploaded_by": "eq.contractor", "review_status": "eq.pending", "source": f"eq.{source}",
             "resubmitted_at": "not.is.null"
         }) if fix_cycle_on else 0
-        return {"rows": resp.json(), "pending_count": pending, "resubmitted_count": resubmitted}
+        # Both counts, always, regardless of which `source` was requested -- so the "Needs fix"
+        # badge can show PYQ and Mock side by side without a second round trip or going stale
+        # when the Content type toggle flips (it used to report only the active mode's count).
+        needs_fix_count_pyq = await _pyq_count({
+            "review_status": "eq.needs_fix", "source": "eq.pyq", "uploader_name": f"eq.{CONTRACTOR_UPLOADER_NAME}"
+        })
+        needs_fix_count_mock = await _pyq_count({
+            "review_status": "eq.needs_fix", "source": "eq.mock", "uploader_name": f"eq.{CONTRACTOR_UPLOADER_NAME}"
+        })
+        return {"rows": resp.json(), "pending_count": pending, "resubmitted_count": resubmitted,
+                "needs_fix_count_pyq": needs_fix_count_pyq, "needs_fix_count_mock": needs_fix_count_mock}
     except Exception as e:
         print(f"CONTRACTOR PYQ NEEDS FIX ERROR: {e}", flush=True)
         return {"error": "Something went wrong"}

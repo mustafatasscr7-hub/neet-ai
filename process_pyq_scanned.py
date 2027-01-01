@@ -127,9 +127,10 @@ as "(A)-(i), (B)-(iv), (C)-(iii), (D)-(ii)".
 Math and chemistry notation: wrap ONLY the mathematical part in single dollar signs using LaTeX,
 e.g. "a lower $O_{{2}}$ requirement", "$CO_{{2}}$", "$10^{{-3}}$". Plain words stay outside $...$.
 
-Never output a citation marker like "[cite: 18]" or a markdown code fence (```) anywhere in a
-question or option -- the scanned page has neither; if something resembling one appears in your
-own output, it is an artifact of generation, not part of the real question, and must be omitted.
+Never output a citation or grounding marker such as "[cite: 18]" or "[cite_start]", or a markdown
+code fence (```) anywhere in a question or option -- the scanned page has neither; if something
+resembling one appears in your own output, it is an artifact of generation, not part of the real
+question, and must be omitted.
 
 Transcribe exactly what is printed: do not correct wording, do not solve anything, and never
 supply an answer that is not printed in an answer key. Use "" for an option you cannot read. If
@@ -196,9 +197,10 @@ it from the question text itself; it does not belong in the question. Keep the f
 Math and chemistry notation: wrap ONLY the mathematical part in single dollar signs using LaTeX,
 e.g. "$CO_{{2}}$", "$10^{{-3}}$". Plain Hindi/English words stay outside $...$.
 
-Never output a citation marker like "[cite: 18]" or a markdown code fence (```) anywhere in a
-question or option -- the scanned page has neither; if something resembling one appears in your
-own output, it is an artifact of generation, not part of the real question, and must be omitted.
+Never output a citation or grounding marker such as "[cite: 18]" or "[cite_start]", or a markdown
+code fence (```) anywhere in a question or option -- the scanned page has neither; if something
+resembling one appears in your own output, it is an artifact of generation, not part of the real
+question, and must be omitted.
 
 Transcribe exactly what is printed: do not correct wording, do not solve anything, and never
 supply an answer. Use "" for an option you cannot read. If text is illegible or cut off at the
