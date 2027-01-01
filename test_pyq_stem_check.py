@@ -287,7 +287,7 @@ def test_bulk_create_repairs_a_fully_recoverable_wrap_and_leaves_a_broken_one_un
 def test_contractor_pyq_fix_applies_the_same_safety_net():
     print("\n# PATCH /contractor/pyq-fix/{id}: the same whole-wrap repair runs on resubmit")
     fake = setup()
-    row = pyq_row(review_status="needs_fix")
+    row = pyq_row(review_status="needs_fix", uploader_name=server.CONTRACTOR_UPLOADER_NAME)
     fake.tables["pyq"] = [row]
 
     async def run():

@@ -163,3 +163,47 @@ def repair_stem_math_wrap(text):
     if unwrapped != text:
         return unwrapped, False
     return text, False
+
+
+# ---------------------------------------------------------------------------------------------
+# Leaked AI-generation artifacts (2026-12-31 audit): a citation marker like "[cite: 18]" (from a
+# retrieval/grounding tool) or a stray triple-backtick code fence, neither of which has any place
+# in a question or option -- including inside a $$...$$/$...$ math span, since neither is
+# legitimate math notation either. A real example seen in the data: an option stored as
+#   $$Internal energy\n```[cite: 18]$$
+# Unlike repair_stem_math_wrap above, this never leaves the text unchanged and flags it instead --
+# removing an artifact that so plainly doesn't belong is always safe and always complete, there's
+# no "can't tell where it should go" ambiguity the way lost word-spacing has.
+_AI_CITE_RE = re.compile(r"\[cite:\s*[^\]]*\]", re.IGNORECASE)
+_AI_CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9]*")
+_TRAILING_WS_BEFORE_DOLLAR_RE = re.compile(r"[ \t\n]+(\${1,2})$")
+_LEADING_WS_AFTER_DOLLAR_RE = re.compile(r"^(\${1,2})[ \t\n]+")
+
+
+def has_ai_leak_artifacts(text) -> bool:
+    """True if `text` still contains a leaked citation marker or code fence -- used both before
+    strip_ai_leak_artifacts (to decide whether there's anything to clean) and by the read-only
+    "Check text" pill (_pyq_basic_warnings) to flag a row that still has one, whatever the reason."""
+    if not isinstance(text, str) or not text:
+        return False
+    return bool(_AI_CITE_RE.search(text) or _AI_CODE_FENCE_RE.search(text))
+
+
+def strip_ai_leak_artifacts(text):
+    """Removes every citation marker and code fence from `text`, then tidies the whitespace an
+    artifact removal typically leaves behind right where it sat (a blank line, or dangling
+    whitespace butted up against a math delimiter) -- never touches whitespace anywhere else in
+    the text. A no-op, returning `text` unchanged, when neither pattern is present."""
+    if not has_ai_leak_artifacts(text):
+        return text
+    cleaned = _AI_CITE_RE.sub("", text)
+    cleaned = _AI_CODE_FENCE_RE.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n[ \t\n]*\n", "\n", cleaned)
+    # A citation often sat directly before the sentence's own closing punctuation (e.g. "energy
+    # [cite: 1]?" -> "energy ?") -- closed up the same way as the math-delimiter cases above.
+    cleaned = re.sub(r"[ \t]+([?.,;:!])", r"\1", cleaned)
+    cleaned = _TRAILING_WS_BEFORE_DOLLAR_RE.sub(r"\1", cleaned)
+    cleaned = _LEADING_WS_AFTER_DOLLAR_RE.sub(r"\1", cleaned)
+    return cleaned.strip()

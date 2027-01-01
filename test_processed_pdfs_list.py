@@ -645,7 +645,10 @@ def test_cache_invalidation_hooks(client, fake):
         assert server._PROCESSED_PDFS_CACHE["base_rows"] is not None, "cache failed to warm"
 
     fake.tables["processed_pdfs"] = [pdf_row(700, "Invalidation.pdf", "processing", age_minutes=45)]
-    q = pyq_row("Invalidation.pdf", review_status="needs_fix")
+    # uploader_name=CONTRACTOR_UPLOADER_NAME: /contractor/pyq-fix below is now scoped to the
+    # contractor's own uploader_name (same rule /contractor/pyq-rejected already used), not just
+    # review_status/source -- a row with no uploader_name would otherwise be invisible to it.
+    q = pyq_row("Invalidation.pdf", review_status="needs_fix", uploader_name=server.CONTRACTOR_UPLOADER_NAME)
     fake.tables["pyq"] = [q]
 
     warm_cache()

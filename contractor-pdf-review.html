@@ -2965,7 +2965,7 @@
         <div class="q-field"><label>Images</label>
           <div class="fix-images">${FIX_IMAGE_FIELDS.map(([f, label]) => fixImageSlotHtml(r.id, f, label)).join('')}</div></div>
         <div class="q-block-footer">
-          <button type="button" class="save-btn" onclick="saveFix('${r.id}', this)">Save fix &amp; send for review</button>
+          <button type="button" class="save-btn" onclick="saveFix('${r.id}', this)">Done - send back for review</button>
           ${r.source === 'mock' && r.mock_position != null ? `
             <button type="button" class="mqa-add-btn" data-mock-name="${escapeHtml(r.mock_name || '')}" data-position="${r.mock_position}" onclick="openMockAddAbove(this)">Add question above</button>
             <button type="button" class="mqa-add-btn" data-mock-name="${escapeHtml(r.mock_name || '')}" data-position="${r.mock_position}" onclick="openMockAddBelow(this)">Add question below</button>
@@ -3076,7 +3076,7 @@
         msgEl.textContent = 'Save failed: ' + data.error;
         msgEl.className = 'q-dup-warning block';
         btnEl.disabled = false;
-        btnEl.textContent = 'Save fix & send for review';
+        btnEl.textContent = 'Done - send back for review';
         return;
       }
       // Stays in fixRows, marked resubmitted, instead of being removed -- so the contractor sees
@@ -3089,10 +3089,10 @@
       fixListResubmittedCount += 1;
       renderFixList();
     } catch (e) {
-      msgEl.textContent = 'Save failed — check connection.';
+      msgEl.textContent = 'Save failed - check connection.';
       msgEl.className = 'q-dup-warning block';
       btnEl.disabled = false;
-      btnEl.textContent = 'Save fix & send for review';
+      btnEl.textContent = 'Done - send back for review';
     }
   }
 

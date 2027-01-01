@@ -5117,6 +5117,15 @@
       return runs.some(r => r.length >= STEM_LONG_NO_SPACE_RUN_LENGTH);
     }
 
+    // JS port of server.py's has_ai_leak_artifacts (question_math_repair.py) -- same leaked
+    // citation-marker/code-fence pattern, for the same fallback views stemNeedsTextCheck covers.
+    const AI_CITE_RE = /\[cite:\s*[^\]]*\]/i;
+    const AI_CODE_FENCE_RE = /```[a-zA-Z0-9]*/;
+    function hasAiLeakArtifacts(text) {
+      if (!text) return false;
+      return AI_CITE_RE.test(text) || AI_CODE_FENCE_RE.test(text);
+    }
+
     function computeFlags(q) {
       const flags = [];
       if (!q.correct_answer || !['a', 'b', 'c', 'd'].includes(q.correct_answer.toLowerCase().trim())) {
@@ -5131,6 +5140,9 @@
       }
       if (stemNeedsTextCheck(q.question)) {
         flags.push('Check text -- looks like OCR wrapped the whole question in math and lost the spacing');
+      }
+      if (['question', 'option_a', 'option_b', 'option_c', 'option_d'].some(f => hasAiLeakArtifacts(q[f]))) {
+        flags.push('Check text -- looks like a leaked AI citation marker or code fence (e.g. [cite: 18] or ```)');
       }
       return flags;
     }

@@ -31,7 +31,10 @@ import re
 import shutil
 import socket
 from urllib.parse import urlsplit, urljoin
-from question_math_repair import repair_math_delimiters, repair_stem_math_wrap, stem_has_ocr_math_wrap_issue
+from question_math_repair import (
+    has_ai_leak_artifacts, repair_math_delimiters, repair_stem_math_wrap,
+    stem_has_ocr_math_wrap_issue, strip_ai_leak_artifacts,
+)
 from utils.lazy_client import LazyClient
 import subprocess
 import tempfile
@@ -16308,6 +16311,12 @@ def _pyq_basic_warnings(row: dict) -> list:
     if stem_has_ocr_math_wrap_issue(row.get("question")):
         warn("stem_text", "Check text -- looks like OCR wrapped the whole question in math and lost the spacing")
 
+    # A leaked AI citation marker or code fence that somehow still made it onto this row (a save
+    # from before this check existed, or any other gap) -- checked on the question AND every
+    # option, same scope strip_ai_leak_artifacts is applied at save time.
+    if any(has_ai_leak_artifacts(row.get(f)) for f in ("question", "option_a", "option_b", "option_c", "option_d")):
+        warn("ai_artifact", "Check text -- looks like a leaked AI citation marker or code fence (e.g. [cite: 18] or ```)")
+
     chapter = (row.get("chapter") or "").strip()
     subject = row.get("subject")
     norm = _norm_chapter(chapter)
@@ -18032,7 +18041,12 @@ async def contractor_pyq_needs_fix(source: str = "pyq", _: None = Depends(verify
         select_cols = CONTRACTOR_FIX_COLUMNS + (",fix_count,resubmitted_at,last_fix_at" if fix_cycle_on else "")
         resp = await async_client.get(
             f"{SUPABASE_URL}/rest/v1/pyq", headers=ADMIN_HEADERS,
+            # uploader_name=CONTRACTOR_UPLOADER_NAME baked in server-side, never taken from the
+            # request -- same rule /contractor/pyq-rejected already follows, see its own comment.
+            # This used to filter on review_status/source only ("regardless of uploader"), which
+            # would hand this contractor's queue an Admin-uploaded needs_fix row too.
             params={"review_status": "eq.needs_fix", "source": f"eq.{source}",
+                    "uploader_name": f"eq.{CONTRACTOR_UPLOADER_NAME}",
                     "select": select_cols, "order": "reviewed_at.desc", "limit": 500}
         )
         if resp.status_code >= 400:
@@ -18140,6 +18154,9 @@ async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, source: str = 
     for name in ("question", "option_a", "option_b", "option_c", "option_d"):
         if name in fields and fields[name]:
             fields[name] = repair_math_delimiters(fields[name])
+            # Leaked AI citation markers/code fences (question_math_repair.py) -- question and
+            # every option, same as every other save path below.
+            fields[name] = strip_ai_leak_artifacts(fields[name])
     # Same "whole stem wrapped in $$...$$" safety net as /admin/pyq-bulk-create -- see its
     # comment. question only (question_math_repair.py's own scope), not the options.
     if "question" in fields and fields["question"]:
@@ -18159,12 +18176,15 @@ async def contractor_pyq_fix(pyq_id: str, body: ContractorPyqFix, source: str = 
         select_cols += ",fix_count,resubmitted_at,last_fix_at"
     try:
         # The filter makes this a no-op unless the row is still marked needs_fix for the caller's
-        # own source (mock callers can never touch a pyq row or vice versa) -- an approved row
-        # can't be touched from here either. Any uploader (contractor or admin) can be sent back.
+        # own source (mock callers can never touch a pyq row or vice versa), and -- same rule
+        # contractor_pyq_needs_fix's own GET now follows, see its comment -- only for a row this
+        # contractor uploaded. An approved row, or another uploader's (e.g. Admin's) needs_fix
+        # row, can't be touched from here at all.
         resp = await async_client.patch(
             f"{SUPABASE_URL}/rest/v1/pyq",
             headers={**ADMIN_HEADERS, "Content-Type": "application/json", "Prefer": "return=representation"},
             params={"id": f"eq.{pyq_id}", "review_status": "eq.needs_fix", "source": f"eq.{source}",
+                    "uploader_name": f"eq.{CONTRACTOR_UPLOADER_NAME}",
                     "select": select_cols},
             json=fields
         )
@@ -18248,6 +18268,7 @@ async def admin_mock_needs_fix_update(pyq_id: str, body: ContractorPyqFix, _: No
     for name in ("question", "option_a", "option_b", "option_c", "option_d"):
         if name in fields and fields[name]:
             fields[name] = repair_math_delimiters(fields[name])
+            fields[name] = strip_ai_leak_artifacts(fields[name])
     # Same whole-stem-$$-wrap safety net as /admin/pyq-bulk-create -- see its comment.
     if "question" in fields and fields["question"]:
         fields["question"], _ = repair_stem_math_wrap(fields["question"])
@@ -18315,6 +18336,7 @@ async def admin_pyq_update(pyq_id: str, body: AdminPyqUpdate, _: None = Depends(
     for name in ("question", "option_a", "option_b", "option_c", "option_d"):
         if update_fields.get(name):
             update_fields[name] = repair_math_delimiters(update_fields[name])
+            update_fields[name] = strip_ai_leak_artifacts(update_fields[name])
     # Same whole-stem-$$-wrap safety net as /admin/pyq-bulk-create -- see its comment.
     if update_fields.get("question"):
         update_fields["question"], _ = repair_stem_math_wrap(update_fields["question"])
@@ -21573,15 +21595,24 @@ async def admin_pyq_bulk_create(body: PyqBulkCreate, role: str = Depends(verify_
         # half-fixed guess) -- /admin/pyq-stem-check-count and admin-pyq-preview.html's "Check
         # text" badge both recompute stem_has_ocr_math_wrap_issue from this same stored text on
         # every read, so there's nothing else to keep in sync here.
-        question_text, _ = repair_stem_math_wrap(q.question)
+        # Leaked AI citation markers/code fences (question_math_repair.py) -- same cleanup as
+        # every other save path, run before the whole-stem-wrap repair below so a citation sitting
+        # right at the end of a $$...$$-wrapped stem (the real example: "$$Internal energy\n```
+        # [cite: 18]$$") doesn't throw off that check's own lead/tail-$$ reading.
+        question_text = strip_ai_leak_artifacts(q.question)
+        question_text, _ = repair_stem_math_wrap(question_text)
+        option_a = strip_ai_leak_artifacts(q.option_a)
+        option_b = strip_ai_leak_artifacts(q.option_b)
+        option_c = strip_ai_leak_artifacts(q.option_c)
+        option_d = strip_ai_leak_artifacts(q.option_d)
         item = {
             "subject": q.subject,
             "chapter": q.chapter,
             "question": question_text,
-            "option_a": q.option_a,
-            "option_b": q.option_b,
-            "option_c": q.option_c,
-            "option_d": q.option_d,
+            "option_a": option_a,
+            "option_b": option_b,
+            "option_c": option_c,
+            "option_d": option_d,
             "correct_answer": q.correct_answer,
             "question_type": q.question_type,
             "year": q.year,
@@ -22236,6 +22267,13 @@ async def _mock_question_add_row(body: MockQuestionAddRequest, uploaded_by: str,
     options = {l: (getattr(body, f"option_{l}") or "").strip() for l in "abcd"}
     if any(not v for v in options.values()):
         return {"error": "All four options are required"}
+    # Leaked AI citation markers/code fences, and a stem wrapped whole in $$...$$ with its
+    # spacing lost (question_math_repair.py) -- same cleanup as every other path that writes
+    # pyq.question/option_a-d, run before the "must be different" check below so it compares the
+    # questions' real intended content, not citation-number noise.
+    question = strip_ai_leak_artifacts(question)
+    question, _ = repair_stem_math_wrap(question)
+    options = {l: strip_ai_leak_artifacts(v) for l, v in options.items()}
     if len(set(options.values())) < 4:
         return {"error": "Options must be different from each other"}
     # Optional -- a blank answer is allowed (stored as "", never null) so a question can be saved
